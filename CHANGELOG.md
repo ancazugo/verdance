@@ -7,16 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- 2026-11-25 — Hardened packaging, CI and Docker: anchored Hatchling sdist includes in `pyproject.toml` so untracked venvs are never packaged, updated `CITATION.cff` to `0.4.0`, trimmed `.dockerignore`, removed stale PostGIS jar references from `Dockerfile` and `docker/warmup.py`, and added a tag-vs-`__version__` check in `.github/workflows/release.yml`.
-- 2026-11-25 — Hardened core pipeline, config validation, CLI/API and DGGS: deferred heavy imports in `cli.py`, fixed `api.py`/`cli.py` parameter validation and DGGS vector-Visibility `overlay_path`, made `load_tables(..., load_buildings_gdf=False)` skip unused building reads, added strict `bool`/non-metric CRS/path-safety validation in `config/loader.py`, added cgroup-aware Spark memory sizing (`utils/sedona_config.py`), atomic/mergeable run manifests (`utils/manifest.py`), and fixed DGGS intersection/tie-breaking/S2 `LPAD`/A5 `MultiPolygon`/rHEALPix polar-cap coverage (`dggs/`).
-- 2026-11-25 — Fixed analysis & merge correctness: collision-free ASCII `view_suffix`, `.gpkg` + cross-CRS + 3D GeoParquet bounds in `utils/data_processing.py`, safe 0/1-row RDDs in `utils/sedona_rdd.py`, atomic CSV/Parquet writes across `t3.py`, `t30.py`, `t30_buildings.py`, `t300.py`, `tree_count.py`, `merge.py`, `pipeline.py`; binarised-before-reprojection & RAM checks in `t30.py`; removed wasted SpatialRDD round-trip in `t30_buildings.py`; preserved `sindex` and 0-building merges in `t300.py`; evaluated null park distances as `meets_300 = False` when `osm.fetch_buffer >= 300` and fixed `aggregate_t30` / leading-zero ID preservation in `merge.py`.
-- 2026-11-25 — Fixed heights, data sources, optional modules and map viewer: GEE retry/error classification and tile-union filtering (`heights/`, `terrain.py`, `utils/gee.py`, `open_buildings.py`), sub-pixel zonal heights fallback (`heights/match.py`), `parse_osm_height` units & entrance filtering (`osm.py`), Overture geometry/column guards (`overture.py`), thread-safe atomic CHM/canopy/segmentation caches & `dalponte2016`/`detect_treetops`/`box_iou` fixes (`optional/`), `end_skip=0`/`facade_offset=0`/multi-segment ray fixes (`optional/visibility/`), and DuckDB thread safety, NaN JSON sanitisation, XYZ validation, route decoding & UI race fixes (`viz/`).
-- 2026-11-25 — Updated documentation, API reference pages, example configs (`examples/generic.yaml`, `examples/osm.yaml`, `examples/open_buildings.yaml`), schema/class/method docstrings, and added regression tests (`tests/test_review_regressions.py`, extended `tests/test_docs_consistency.py`).
-- 2026-11-25 — Committed the audit as `codebase-audit-fixes` and fixed the project-memory references in `AGENTS.md` (lowercase `project.md`/`status.md`/`decisions.md`/`changelog.md` did not resolve to the root `PROJECT.md`/`STATUS.md`/`DECISIONS.md`/`CHANGELOG.md`).
-- 2026-11-26 — Settled the release mechanics: corrected `date-released` in `CITATION.cff` to the real tag date, recorded that `v*` tags go to `sdgresearch/verdance` as the sole exception to the `origin`-only branch rule (`AGENTS.md`, `docs/development.md`, `.github/workflows/release.yml`), and added a `CITATION.cff` version/future-date check to the release workflow so the citation metadata cannot drift from the tag again.
-- 2026-11-26 — Fixed `.github/workflows/ci.yml`, which had been an invalid workflow since it was added: `${{ runner.temp }}` in the job-level `env:` block is not a valid context there, so every run failed at startup before any job began and the test suite had never actually run on GitHub. The cache and temp paths now come from `$RUNNER_TEMP` via `$GITHUB_ENV`.
-
-## [0.4.0] - 2026-11-16
+## [0.4.0] - 2026-11-26
 
 ### Added
 
@@ -26,7 +17,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   code; the README is now a landing page rather than the manual.
 - A logo set (`assets/logo/`) in icon, wordmark and full-logo variants, each in
   light, dark and monochrome, as SVG and PNG.
-
 - `verdance.run(config, process, ...)` — a programmatic entry point mirroring the
   CLI for notebooks and scripts — plus `verdance.load_config` and
   `verdance.VerdanceConfig` as public exports (`import verdance` stays lightweight).
@@ -37,7 +27,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   regions unfinished instead of silently consolidating an incomplete table.
 - Continuous integration (GitHub Actions, Python 3.12/3.13 with Java 17, ruff),
   a trusted-publishing release workflow, `CITATION.cff`, `CONTRIBUTING.md`,
-  a `py.typed` marker, and ruff configuration.
+  a `py.typed` marker, and ruff configuration. The release workflow checks the
+  tag against both `__version__` and `CITATION.cff`, and refuses a
+  `date-released` in the future, so the citation metadata cannot drift from the
+  release it describes.
+- A regression test for every fix listed below
+  (`tests/test_review_regressions.py`), plus docs-consistency tests that hold
+  the documented config keys and CLI flags against the code.
 
 ### Changed
 
@@ -58,6 +54,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Google Earth Engine downloads retry transient errors with backoff, and
   initialisation fails with a clear "run `earthengine authenticate`" message
   instead of blocking on an interactive flow.
+- `load_tables` no longer reads the full buildings `GeoDataFrame` by default
+  (`load_buildings_gdf=False`). Nothing in the package consumed it, and it cost
+  roughly a gigabyte of driver memory on country-scale runs; pass
+  `load_buildings_gdf=True` to get it back.
+- The Spark driver heap is sized from the container's cgroup limit rather than
+  the host's total memory, so a run inside Docker or under a scheduler no
+  longer asks for memory it cannot have.
+- `verdance --help` and `verdance validate` no longer import Spark, rasterio or
+  geopandas, so they return immediately.
+- Writes that could be observed half-finished — per-geo CSVs, Parquet tables,
+  run manifests and the map-viewer store — now go to a temporary sibling file
+  and are renamed into place, and Spark temporary views are dropped even when a
+  module raises.
+- `docs/development.md` states that version tags are pushed to the canonical
+  repository, since that is where the release workflow and the PyPI trusted
+  publisher are configured; a tag pushed to a fork publishes nothing.
 
 ### Performance
 
@@ -94,6 +106,54 @@ Validated against a full England run (23.9M buildings, 308 districts):
   `save_temp_file` fails loudly rather than dropping rows when asked to coalesce
   more than one partition.
 - Setting up logging no longer removes an embedding application's own loguru sinks.
+- Weighted canopy averages in `aggregate_t30` were biased low: pixel counts were
+  summed over rows whose `canopy_cover` was `NULL`, which `SUM` skipped in the
+  numerator. Both sides now ignore the same rows.
+- The DGGS grid builder ranked cell/unit pairs before filtering to the pairs
+  that actually intersect, so a cell whose best-ranked unit did not intersect it
+  was dropped from the grid altogether. S2 cell IDs are padded to a fixed width,
+  A5 `MultiPolygon` cells are kept whole, and rHEALPix polar caps are covered.
+- Zonal building heights read each axis's pixel size separately instead of
+  deriving both from the x resolution, reject rotated rasters rather than
+  sampling them incorrectly, and fall back to a per-footprint pass so
+  footprints smaller than one coarse pixel no longer overwrite each other.
+- Spark view names derived from geo codes are ASCII and collision-free; an
+  accented code such as `Bogotá` previously produced an invalid view name.
+- A buffer of `0` is a real buffer: `filter_buffer_geometries` treated it as "no
+  buffer" and skipped creating the view its callers then queried.
+- The vector visibility engine no longer divides by zero as a ray approaches its
+  target, and `facade_offset = 0` and `end_skip = 0` work: an observer on the
+  façade no longer registers its own building as the blocker, and a ray crossing
+  several wall segments is followed to the end.
+- A building with no park within the search radius evaluates as
+  `meets_300 = False` rather than null, when `osm.fetch_buffer` is at least the
+  300 m threshold and the absence is therefore conclusive.
+- Leading zeros in geo identifiers survive the CSV round-trip.
+- Config loading also rejects non-boolean values for boolean flags, and paths
+  that resolve outside the configured output directory.
+- `verdance.run` and the CLI require a DGGS system and resolution to be given
+  together instead of silently ignoring one of them, and the vector visibility
+  engine receives the overlay file on DGGS runs.
+- Vector inputs in `.gpkg` files, inputs whose CRS differs from the project CRS,
+  and GeoParquet files carrying 3-D bounding boxes are all discovered correctly;
+  spatial RDDs built from zero or one row no longer fail.
+- `t300` keeps its spatial index and merges correctly when a geo code contains no
+  buildings, and `t30` binarises canopy before reprojecting it, so resampling
+  cannot turn the 0/1 mask into intermediate values.
+- OSM `height` tags carrying unit suffixes are parsed instead of discarded, and
+  Overture reads guard against missing geometry and attribute columns.
+- The canopy-height, canopy-cover and segmentation caches are written atomically
+  and are safe to share between threads, and tree detection handles non-square
+  pixels and zero-area boxes.
+- In the map viewer, DuckDB connections are per-thread, `NaN` values no longer
+  produce invalid JSON, tile coordinates are validated before use, encoded URL
+  routes are decoded correctly, and a race in the UI is fixed.
+- Source distributions no longer pick up untracked virtualenvs that happen to
+  sit in the working tree, and the Docker image no longer references PostGIS
+  jars it never used.
+- `ci.yml` was an invalid workflow file — `${{ runner.temp }}` is not available
+  in a job-level `env:` block — so every run failed at startup and the test
+  suite had never actually run on GitHub.
 
 ## [0.3.0] - 2026-11-10
 

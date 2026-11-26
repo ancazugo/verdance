@@ -36,7 +36,12 @@ Read at the start of every session: PROJECT.md, STATUS.md.
 Read when relevant: DECISIONS.md; only the latest entries of CHANGELOG.md.
 
 Update rules (each fact lives in one place):
-- CHANGELOG.md — append one dated line per meaningful change (what changed, which files).
+- CHANGELOG.md — follow Keep a Changelog, since this file is the public release
+  notes: add the entry under `## [Unreleased]`, in the right `### Added` /
+  `### Changed` / `### Fixed` subsection, written for someone reading the notes
+  (what changed and why it matters, not which files were touched). At release
+  time the section is retitled with the version and the date. Dated one-line
+  work-log entries do not belong here; per-session state goes in STATUS.md.
 - DECISIONS.md — append when choosing between alternatives (method, parameter,
   dataset, model, framing). Format: date · decision · alternatives · reason.
 - STATUS.md — rewrite (don't append) at the end of each session: current state,

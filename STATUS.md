@@ -2,7 +2,7 @@
 
 ## Current state
 - `master` is synced with `upstream/master` at `e598f98` — PR #8 merged the three audit commits cleanly (merge tree identical to the branch tip, nothing dropped). Docs are deployed and <https://sdgresearch.github.io/verdance/> serves 200.
-- Branch: `ci-runner-temp-fix`, off `master`, one commit: `ci.yml` had been an **invalid workflow file** since `159b1a4` (`${{ runner.temp }}` in the job-level `env:` block — the `runner` context is not available there), so every CI run failed at startup with zero jobs and **the test suite has never run on GitHub**. A startup failure produces no check run, which is why PRs looked green with only the `docs` check.
+- Branches: `ci-runner-temp-fix` (the CI fix) and `release-0.4.0` stacked on it (the changelog unification). `ci.yml` had been an **invalid workflow file** since `159b1a4` (`${{ runner.temp }}` in the job-level `env:` block — the `runner` context is not available there), so every CI run failed at startup with zero jobs and **the test suite has never run on GitHub**. A startup failure produces no check run, which is why PRs looked green with only the `docs` check.
 - `v0.4.0` is not tagged; PyPI still has only `0.3.0`. `CITATION.cff` is correct (`0.4.0`, `2026-11-26`).
 - `examples/booth_london.yaml` is deliberately left uncommitted (local Booth study edits), as are the untracked local study files listed below.
 - Local verification (this HPC only): `pytest` 396 passed, `ruff check .` clean, `mkdocs build --strict` clean, `uv build --sdist` clean.
@@ -21,6 +21,7 @@
 - Untracked local study files, keep out of commits: `chm_processing.R`, `requests_wms.py`, `tree-data-2024-11.csv`, `examples/{bogota,cambridge_local,cambridge_local_residential,cambridge_osm,cambridge_osm_residential,kolkata}.yaml`, `scripts/prepare_{bogota_boundaries,booth_trees,kolkata_wards}.py`.
 
 ## Next steps
-1. Merge the `ci-runner-temp-fix` PR and get CI green on `master` — including the 3.13 leg — before tagging anything.
-2. Then release 0.4.0 from `sdgresearch/verdance`: decide how the `[Unreleased]` CHANGELOG entries fold under `## [0.4.0]` (its heading still says `2026-11-16` while `CITATION.cff` says `2026-11-26`), confirm the PyPI Trusted Publisher exists (project `verdance`, owner `sdgresearch`, workflow `release.yml`, environment `pypi`) or the publish job fails after a successful build, then `git tag -a v0.4.0 -m "verdance 0.4.0" && git push upstream v0.4.0`.
-3. Follow-up commits for the small items above: the `conftest.py` fallback, `unit_table()` collisions, the `t30.py` threshold decision entry, and the `gdal` dev pin with a refreshed `uv.lock`.
+1. Merge the `ci-runner-temp-fix` PR and get CI green on `master` — including the 3.13 leg, which has never run anywhere — before tagging anything.
+2. Merge the `release-0.4.0` PR (stacked on the CI fix): it folds the `[Unreleased]` entries into `## [0.4.0] - 2026-11-26`, matching `CITATION.cff`, and leaves `[Unreleased]` empty.
+3. Confirm the PyPI Trusted Publisher exists on `sdgresearch/verdance` (project `verdance`, owner `sdgresearch`, workflow `release.yml`, environment `pypi`) — without it the build succeeds and the publish job fails — then `git tag -a v0.4.0 -m "verdance 0.4.0" && git push upstream v0.4.0`.
+4. Follow-ups: the `conftest.py` Sedona fallback, `unit_table()` collisions, the `t30.py` threshold decision entry, and the `gdal` dev pin with a refreshed `uv.lock`.
