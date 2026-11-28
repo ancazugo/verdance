@@ -52,20 +52,94 @@ def _access(points):
     )
 
 
+def _attach(row):
+    """The two ends of the edge a point snapped to, and the walk to each.
+
+    Derived here from the snap columns rather than imported, so the reference
+    stays independent of the implementation it checks.
+    """
+    return [
+        (row.snap_edge_u, row.snap_offset + row.snap_pos),
+        (row.snap_edge_v, row.snap_offset + row.snap_edge_length - row.snap_pos),
+    ]
+
+
 def _brute_force(graph, buildings, access):
     rows = []
     for b in buildings.itertuples():
         best, best_id = float("inf"), None
         for a in access.itertuples():
-            try:
-                d = nx.shortest_path_length(graph, a.nearest_road_node, b.nearest_road_node, weight="road_edge_length")
-            except nx.NetworkXNoPath:
-                continue
-            d += a.nearest_road_node_distance + b.nearest_road_node_distance
-            if d < best:
-                best, best_id = d, a.park_id
+            candidates = []
+            for b_node, b_cost in _attach(b):
+                for a_node, a_cost in _attach(a):
+                    try:
+                        d = nx.shortest_path_length(graph, a_node, b_node, weight="road_edge_length")
+                    except nx.NetworkXNoPath:
+                        continue
+                    candidates.append(d + a_cost + b_cost)
+            # both on the same street: walk straight along it
+            if (b.snap_edge_u, b.snap_edge_v, b.snap_edge_key) == (a.snap_edge_u, a.snap_edge_v, a.snap_edge_key):
+                candidates.append(b.snap_offset + a.snap_offset + abs(b.snap_pos - a.snap_pos))
+            if candidates and min(candidates) < best:
+                best, best_id = min(candidates), a.park_id
         rows.append((b.building_id, best_id, None if best == float("inf") else round(best, 1)))
     return pd.DataFrame(rows, columns=["building_id", "closest_park_access_id", "distance_manhattan"])
+
+
+def _single_edge_network(length=1000.0):
+    """One straight street with no intermediate nodes, as canonical edges/nodes."""
+    edges = gpd.GeoDataFrame(geometry=[LineString([(0.0, 0.0), (length, 0.0)])], crs=CRS)
+    edges["road_edge_length"] = [length]
+    edges, nodes = _derive_road_nodes(edges)
+    edges = edges.rename(columns={"road_edge_start": "u", "road_edge_end": "v"})
+    edges["key"] = edges.groupby(["u", "v"]).cumcount()
+    edges = edges.set_index(["u", "v", "key"])
+    nodes = nodes.set_index("road_node_id")
+    nodes["x"], nodes["y"] = nodes.geometry.x, nodes.geometry.y
+    return nodes, edges
+
+
+def test_walk_along_one_edge_is_not_routed_via_its_endpoints():
+    """A home and a park gate 50 m apart on the same street are 50 m apart.
+
+    Snapping both to the nearest *node* sends the walk out to the end of the
+    street and back: 200 m + 250 m = 450 m for a 50 m stroll, which fails the
+    300 m criterion for no reason but the position of a graph vertex.
+    """
+    nodes, edges = _single_edge_network()
+    buildings = _buildings([(200.0, 0.0)])
+    access = _access([(250.0, 0.0)])
+    graph, access, buildings = get_road_graph_distances(nodes, edges, access, buildings)
+
+    got = get_closest_park_manhattan(graph, buildings, access)
+    assert got.loc[0, "distance_manhattan"] == pytest.approx(50.0, abs=0.1)
+    assert got.loc[0, "closest_park_access_id"] == "A0"
+
+
+def test_walk_along_one_edge_includes_the_off_network_approach():
+    """The distance off the street at each end is added to the along-street walk."""
+    nodes, edges = _single_edge_network()
+    buildings = _buildings([(200.0, 5.0)])
+    access = _access([(250.0, -3.0)])
+    graph, access, buildings = get_road_graph_distances(nodes, edges, access, buildings)
+
+    got = get_closest_park_manhattan(graph, buildings, access)
+    # 5 m to the street + 50 m along it + 3 m off the far end
+    assert got.loc[0, "distance_manhattan"] == pytest.approx(58.0, abs=0.1)
+
+
+def test_walk_round_a_corner_still_uses_the_network():
+    """A gate on a different street is reached through the network, not across country."""
+    nodes, edges = _single_edge_network()
+    # the only street runs along y = 0; a gate 400 m off it must not be reached
+    # by a straight line, so the walk is 200 m along the street plus the 400 m
+    # approach from its far end.
+    buildings = _buildings([(200.0, 0.0)])
+    access = _access([(0.0, 400.0)])
+    graph, access, buildings = get_road_graph_distances(nodes, edges, access, buildings)
+
+    got = get_closest_park_manhattan(graph, buildings, access)
+    assert got.loc[0, "distance_manhattan"] == pytest.approx(600.0, abs=0.1)
 
 
 def test_multi_source_matches_brute_force():
