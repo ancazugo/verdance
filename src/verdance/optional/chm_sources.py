@@ -42,6 +42,7 @@ from pyproj import CRS
 from shapely.geometry import box
 
 from ..utils.data_processing import is_chm_tile
+from ..utils.geo import antimeridian_total_bounds
 
 _TILE_LOCKS_GUARD = threading.Lock()
 _TILE_LOCKS: dict[str, threading.Lock] = {}
@@ -163,10 +164,18 @@ def quadkey(x: int, y: int, zoom: int) -> str:
 
 
 def quadkeys_for_bounds(west: float, south: float, east: float, north: float, zoom: int = META_ZOOM) -> list[str]:
-    """Quadkeys of the web-mercator tiles covering a lon/lat box."""
+    """Quadkeys of the web-mercator tiles covering a lon/lat box.
+
+    A box with west > east crosses the antimeridian (RFC 7946 section 5.2):
+    its x range wraps round the edge of the tile grid instead of running back
+    across the globe, which at zoom 9 is the difference between 2 tiles and
+    the 512 of a whole row.
+    """
+    n = 2**zoom
     x0, y0 = _tile_xy(west, north, zoom)
     x1, y1 = _tile_xy(east, south, zoom)
-    return [quadkey(x, y, zoom) for y in range(y0, y1 + 1) for x in range(x0, x1 + 1)]
+    xs = list(range(x0, x1 + 1)) if west <= east else [*range(x0, n), *range(0, x1 + 1)]
+    return [quadkey(x, y, zoom) for y in range(y0, y1 + 1) for x in xs]
 
 
 def download_meta_tiles(
@@ -187,7 +196,7 @@ def download_meta_tiles(
     spec = META_VERSIONS[version]
     out_dir = Path(cache_dir) / spec["dir"]
     out_dir.mkdir(parents=True, exist_ok=True)
-    bounds = boundary_gdf.to_crs("EPSG:4326").total_bounds
+    bounds = antimeridian_total_bounds(boundary_gdf)
     if np.isnan(bounds).any():
         return []
     keys = quadkeys_for_bounds(*bounds, zoom=spec["zoom"])

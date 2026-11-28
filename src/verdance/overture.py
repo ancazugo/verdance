@@ -14,27 +14,38 @@ import geopandas as gpd
 from loguru import logger
 from shapely.geometry import Polygon, MultiPolygon
 
+from .utils.geo import antimeridian_bboxes
+
 
 def _read_overture(overture_type: str, polygon_4326: Polygon | MultiPolygon) -> gpd.GeoDataFrame:
     """Features of one Overture type intersecting the polygon (EPSG:4326)."""
     from overturemaps import core
 
-    reader = core.record_batch_reader(overture_type, polygon_4326.bounds)
-    if reader is None:
-        raise ValueError(f"Could not open the Overture Maps {overture_type} dataset — check network access to S3")
-    table = reader.read_all()
-
-    try:
-        gdf = gpd.GeoDataFrame.from_arrow(table)
-    except ValueError:
-        # older releases without geoarrow metadata: geometry column is plain WKB
-        import shapely
-        df = table.to_pandas()
-        gdf = gpd.GeoDataFrame(df, geometry=shapely.from_wkb(df["geometry"]), crs="EPSG:4326")
+    frames = []
+    # A study area crossing the antimeridian needs one read either side of the
+    # line; its plain bounds would ask S3 for everything in between.
+    for bbox in antimeridian_bboxes(polygon_4326):
+        reader = core.record_batch_reader(overture_type, bbox)
+        if reader is None:
+            raise ValueError(f"Could not open the Overture Maps {overture_type} dataset — check network access to S3")
+        frames.append(_arrow_to_gdf(reader.read_all()))
+    gdf = frames[0] if len(frames) == 1 else gpd.GeoDataFrame(pd.concat(frames, ignore_index=True), crs="EPSG:4326")
     if gdf.crs is None:
         gdf = gdf.set_crs("EPSG:4326")
     # the S3 read is bbox-based, so trim to the actual study-area polygon
     return gdf[gdf.geometry.intersects(polygon_4326)]
+
+
+def _arrow_to_gdf(table) -> gpd.GeoDataFrame:
+    """One Overture Arrow table as a GeoDataFrame, with or without geoarrow metadata."""
+    try:
+        return gpd.GeoDataFrame.from_arrow(table)
+    except ValueError:
+        # older releases without geoarrow metadata: geometry column is plain WKB
+        import shapely
+
+        df = table.to_pandas()
+        return gpd.GeoDataFrame(df, geometry=shapely.from_wkb(df["geometry"]), crs="EPSG:4326")
 
 
 def fetch_overture_buildings(polygon_4326: Polygon | MultiPolygon, crs: str) -> gpd.GeoDataFrame:
