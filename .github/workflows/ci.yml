@@ -27,12 +27,6 @@ jobs:
       matrix:
         python-version: ["3.12", "3.13"]
     env:
-      # Keep caches and temp files on the runner's scratch disk, as the
-      # project expects (never under $HOME or the repo).
-      TMPDIR: ${{ runner.temp }}
-      VERDANCE_CACHE_DIR: ${{ runner.temp }}/verdance_cache
-      VERDANCE_IVY_DIR: ${{ runner.temp }}/ivy2
-      VERDANCE_DUCKDB_EXTENSIONS: ${{ runner.temp }}/duckdb-ext
       # Spark runs locally on the runner; keep its heap modest.
       SPARK_DRIVER_MEMORY: 3g
     steps:
@@ -50,8 +44,20 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Create cache directories
-        run: mkdir -p "$VERDANCE_CACHE_DIR" "$VERDANCE_IVY_DIR" "$VERDANCE_DUCKDB_EXTENSIONS"
+      # Keep caches and temp files on the runner's scratch disk, as the project
+      # expects (never under $HOME or the repo). These cannot go in the
+      # job-level `env:` block: the `runner` context is not available there,
+      # which made this workflow invalid and failed every run before any job
+      # started. $RUNNER_TEMP is the same directory, exported by the runner.
+      - name: Point caches at the runner temp disk
+        run: |
+          {
+            echo "TMPDIR=$RUNNER_TEMP"
+            echo "VERDANCE_CACHE_DIR=$RUNNER_TEMP/verdance_cache"
+            echo "VERDANCE_IVY_DIR=$RUNNER_TEMP/ivy2"
+            echo "VERDANCE_DUCKDB_EXTENSIONS=$RUNNER_TEMP/duckdb-ext"
+          } >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/verdance_cache" "$RUNNER_TEMP/ivy2" "$RUNNER_TEMP/duckdb-ext"
 
       - name: Install the project and dev dependencies
         run: uv sync --python ${{ matrix.python-version }} --dev
