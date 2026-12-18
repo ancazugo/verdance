@@ -2,18 +2,16 @@
 
 verdance (formerly greenpy; PyPI name `verdance`, import `verdance`, command `verdance`) calculates the 3-30-300 rule for any city that has the necessary data.
 
-## Commands
+## Environment
 
 ```bash
 source /maps/acz25/envs/greenpy/bin/activate
 ```
 
-## Environment
-
 - **Python 3.12**, managed with **uv**
 - Optional `.env` in the working directory: `JDK_HOME` (Java 17 at `/usr/lib/jvm/java-17-openjdk-amd64`), `GEE_PROJECT_NAME`
 - Caches and temp files go under /scratch/acz25 (never /home or the repo): `source /scratch/acz25/greenpy_env.sh` sets `TMPDIR`, `VERDANCE_CACHE_DIR`, `VERDANCE_DUCKDB_EXTENSIONS`, `UV_CACHE_DIR`
-- Installing a dependency with uv needs the --active flag as the environment folder is located in a different path
+- The environment lives outside the repo, so dependency commands need `--active`: `uv add --active <package>`, `uv sync --active`. `uv pip install` has no `--active` flag (uv 0.6.14) — set `VIRTUAL_ENV` to the environment instead.
 
 ## Git workflow
 
