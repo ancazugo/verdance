@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 2026-11-25 — Committed the audit as `codebase-audit-fixes` and fixed the project-memory references in `AGENTS.md` (lowercase `project.md`/`status.md`/`decisions.md`/`changelog.md` did not resolve to the root `PROJECT.md`/`STATUS.md`/`DECISIONS.md`/`CHANGELOG.md`).
 - 2026-11-26 — Settled the release mechanics: corrected `date-released` in `CITATION.cff` to the real tag date, recorded that `v*` tags go to `sdgresearch/verdance` as the sole exception to the `origin`-only branch rule (`AGENTS.md`, `docs/development.md`, `.github/workflows/release.yml`), and added a `CITATION.cff` version/future-date check to the release workflow so the citation metadata cannot drift from the tag again.
 - 2026-11-26 — Fixed `.github/workflows/ci.yml`, which had been an invalid workflow since it was added: `${{ runner.temp }}` in the job-level `env:` block is not a valid context there, so every run failed at startup before any job began and the test suite had never actually run on GitHub. The cache and temp paths now come from `$RUNNER_TEMP` via `$GITHUB_ENV`.
+- 2026-12-18 — Removed the unused `gdal==3.10.0` dev pin and re-locked. gdal publishes only an sdist, so `uv sync --dev` built it from source and failed on `ubuntu-latest` for want of GDAL headers — which is what kept the newly-running CI red on both Python 3.12 and 3.13. Nothing in `src/` or `tests/` imports `osgeo`/`gdal` (`pyproject.toml`, `uv.lock`).
 
 ## [0.4.0] - 2026-11-16
 
