@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- 2026-12-19 — Released 0.4.0: pushed the `v0.4.0` tag to `sdgresearch/verdance`, which built and published `verdance 0.4.0` to PyPI via the Trusted Publisher; deleted the merged fork branches, archived the superseded `release-0.4.0` branch as the local tag `archive/release-0.4.0-superseded`, and rewrote `STATUS.md` for the post-release state.
+
 ## [0.4.0] - 2026-12-19
 
 - 2026-11-25 — Hardened packaging, CI and Docker: anchored Hatchling sdist includes in `pyproject.toml` so untracked venvs are never packaged, updated `CITATION.cff` to `0.4.0`, trimmed `.dockerignore`, removed stale PostGIS jar references from `Dockerfile` and `docker/warmup.py`, and added a tag-vs-`__version__` check in `.github/workflows/release.yml`.
