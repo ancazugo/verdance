@@ -26,4 +26,5 @@
 
 1. Plan item 1 is **blocked on a decision**: what the output schema should carry (status/evidence columns, and how eligible denominators are reported when a regional job fails partway).
 2. Small follow-up commits: the `conftest.py` Sedona fallback, `unit_table()` collisions, and a DECISIONS.md entry for the `t30.py` threshold filter.
-3. Org-repo settings on `sdgresearch/verdance` are still unset: Pages source -> `gh-pages`, Actions write access, and a social preview image.
+3. `v0.4.0` has no GitHub Release yet. Once the release-step PR is merged, run **Actions -> Release -> Run workflow** against `v0.4.0` once to create it; every later tag is automatic.
+4. Org-repo settings on `sdgresearch/verdance` are still unset: Pages source -> `gh-pages`, Actions write access, and a social preview image.

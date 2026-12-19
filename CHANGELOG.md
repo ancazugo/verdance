@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 - 2026-12-19 — Released 0.4.0: pushed the `v0.4.0` tag to `sdgresearch/verdance`, which built and published `verdance 0.4.0` to PyPI via the Trusted Publisher; deleted the merged fork branches, archived the superseded `release-0.4.0` branch as the local tag `archive/release-0.4.0-superseded`, and rewrote `STATUS.md` for the post-release state.
+- 2026-12-19 — Added a GitHub Release step to `.github/workflows/release.yml`: a new `github-release` job cuts a release for each `v*` tag with the version's `CHANGELOG.md` section as its notes (extracted by the new `scripts/release_notes.py`) and the sdist and wheel attached, and a `workflow_dispatch` `tag` input re-runs the build and release for an existing tag without re-uploading to PyPI. Documented in `docs/development.md`.
 
 ## [0.4.0] - 2026-12-19
 
