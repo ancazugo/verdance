@@ -9,6 +9,9 @@ data:
   parks_access: /maps/acz25/phd-thesis-data/output/greenpy/Booth/input/ohm_parks_access.parquet
   roads: /maps/acz25/phd-thesis-data/output/greenpy/Booth/input/ohm_road_edges.parquet
   census_boundaries: /maps/acz25/phd-thesis-data/output/greenpy/Booth/input/booth_boundary.parquet
+  # tree-classified map patches (Remi patch-classification layer), prepared by
+  # scripts/prepare_booth_trees.py — one feature per ~18 m patch, not per tree
+  trees_dir: /maps/acz25/phd-thesis-data/output/greenpy/Booth/input/booth_trees_tree_eq1.parquet
 
 columns:
   building_id: building_id
@@ -18,6 +21,12 @@ columns:
 
   park_id: park_id
   park_access_ref_col: park_access_ref
+
+  # patches carry no height: `height` is a constant placeholder, so the
+  # T3 --tree_height filter is a no-op over this layer
+  tree_height_col: height
+  tree_area_col: area
+  tree_id_col: tree_id
 
   # single synthetic study-area unit
   geo_levels:

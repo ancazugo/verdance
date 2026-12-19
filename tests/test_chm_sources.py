@@ -11,7 +11,15 @@ import yaml
 from shapely.geometry import box
 
 from verdance.config.loader import load_config
-from verdance.optional.chm_sources import build_vrt, chm_mosaic, quadkeys_for_bounds, raster_index, tiles_for_boundary
+from verdance.optional.chm_sources import (
+    antimeridian_total_bounds,
+    build_vrt,
+    chm_mosaic,
+    quadkey,
+    quadkeys_for_bounds,
+    raster_index,
+    tiles_for_boundary,
+)
 from verdance.optional.tree_segmentation import process_geo_code, segment_raster, get_params
 from verdance.utils.data_processing import load_trees_gdf
 from test_tree_segmentation import _random_forest, write_tif
@@ -24,6 +32,45 @@ def test_meta_quadkeys():
     assert quadkeys_for_bounds(0.10, 52.18, 0.15, 52.22) == ["120202000"]
     # a box straddling a tile edge needs both tiles
     assert len(quadkeys_for_bounds(-0.01, 52.18, 0.01, 52.22)) == 2
+
+
+def test_meta_quadkeys_antimeridian():
+    """A narrow box across 180 degrees covers the two tiles either side, not a whole row.
+
+    RFC 7946 section 5.2: a bounding box crossing the antimeridian has
+    west > east. Enumerating x from west to east without wrapping walks the
+    long way round the globe — 512 tiles per row at zoom 9 instead of 2.
+    """
+    keys = quadkeys_for_bounds(179.9, 0.01, -179.9, 0.05, zoom=9)
+    assert keys == [quadkey(511, 255, 9), quadkey(0, 255, 9)]
+    # Same box, same tiles, whichever way it is handed over: splitting it at
+    # the antimeridian and processing the halves separately must agree.
+    halves = quadkeys_for_bounds(179.9, 0.01, 180.0, 0.05, zoom=9) + quadkeys_for_bounds(
+        -180.0, 0.01, -179.9, 0.05, zoom=9
+    )
+    assert set(keys) == set(halves)
+
+
+def test_antimeridian_total_bounds_detects_the_crossing():
+    """A multipart boundary either side of 180 degrees reports west > east."""
+    pacific = gpd.GeoDataFrame(
+        geometry=[box(179.8, 0.01, 180.0, 0.05), box(-180.0, 0.01, -179.8, 0.05)], crs="EPSG:4326"
+    )
+    west, south, east, north = antimeridian_total_bounds(pacific)
+    assert west > east, "a dateline-crossing extent must be reported as west > east"
+    assert (west, east) == pytest.approx((179.8, -179.8))
+    assert (south, north) == pytest.approx((0.01, 0.05))
+    # And the tiles that follow are the two either side, not the whole row.
+    assert len(quadkeys_for_bounds(west, south, east, north, zoom=9)) == 2
+
+
+def test_antimeridian_total_bounds_leaves_ordinary_extents_alone():
+    """An extent that does not cross 180 degrees is plain total_bounds."""
+    cambridge = gpd.GeoDataFrame(geometry=[box(0.10, 52.18, 0.15, 52.22)], crs="EPSG:4326")
+    assert antimeridian_total_bounds(cambridge) == pytest.approx((0.10, 52.18, 0.15, 52.22))
+    # A genuinely wide extent is not mistaken for a crossing.
+    wide = gpd.GeoDataFrame(geometry=[box(-100.0, -10.0, 60.0, 10.0)], crs="EPSG:4326")
+    assert antimeridian_total_bounds(wide) == pytest.approx((-100.0, -10.0, 60.0, 10.0))
 
 
 def test_vrt_mosaic_later_tiles_win(tmp_path):
