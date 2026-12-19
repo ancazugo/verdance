@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 2026-12-17 — Clarified the uv dependency instruction in `AGENTS.md`: `--active` is accepted by `uv add` and `uv sync` but rejected by `uv pip install` (uv 0.6.14), so the unqualified "installing a dependency with uv needs the --active flag" sent sessions to a command that errors. Also merged the empty `## Commands` heading into `## Environment` (`AGENTS.md`).
 - 2026-11-26 — Fixed `.github/workflows/ci.yml`, which had been an invalid workflow since it was added: `${{ runner.temp }}` in the job-level `env:` block is not a valid context there, so every run failed at startup before any job began and the test suite had never actually run on GitHub. The cache and temp paths now come from `$RUNNER_TEMP` via `$GITHUB_ENV`.
 - 2026-12-18 — Removed the unused `gdal==3.10.0` dev pin and re-locked. gdal publishes only an sdist, so `uv sync --dev` built it from source and failed on `ubuntu-latest` for want of GDAL headers — which is what kept the newly-running CI red on both Python 3.12 and 3.13. Nothing in `src/` or `tests/` imports `osgeo`/`gdal` (`pyproject.toml`, `uv.lock`).
+- 2026-12-19 — Moved `overturemaps` off the yanked 1.0.1: every release up to 2.1.1 is yanked for "Vuln to orjson CVEs", so the constraint is now `>=2.1.2` and the lock resolves 2.2.0, which replaces `orjson` with `msgspec`. `core.record_batch_reader(overture_type, bbox)` is unchanged, so no call site moved (`pyproject.toml`, `uv.lock`).
 
 ## [0.4.0] - 2026-11-16
 
