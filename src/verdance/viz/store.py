@@ -20,7 +20,7 @@ from loguru import logger
 
 from .catalog import BUILDING_KEY, CRITERIA_MET, RULE_FLAGS, T3_METRICS, Catalog, Source, UnitLayer, describe
 
-STORE_VERSION = 8
+STORE_VERSION = 9  # 9: unit_table() hashes non-identifier layer names
 # building columns holding a census unit's name, e.g. "name:ADM3_code"
 NAME_PREFIX = "name:"
 N_CLASSES = 7
@@ -59,8 +59,21 @@ def _dumps_json(obj) -> str:
 
 
 def unit_table(layer_name: str) -> str:
-    """DuckDB table name holding a geo level's units, derived from the layer name."""
-    return "units_" + re.sub(r"[^a-z0-9_]", "_", layer_name.lower())
+    """DuckDB table name holding a geo level's units, derived from the layer name.
+
+    Mirrors `utils.data_processing.view_suffix`: a name that is not already a
+    lowercase ASCII identifier gets a short hash appended, so distinct layers
+    cannot land on one table. Without it both the substitution (`"A-1"` and
+    `"A 1"`, `"Bogotá"` and `"Bogotä"`) and the case fold (`"Ward"` and
+    `"ward"`) collapse different names onto the same table, and the second
+    layer written silently replaces the first.
+    """
+    raw = str(layer_name)
+    cleaned = re.sub(r"[^a-z0-9_]", "_", raw.lower())
+    if cleaned != raw:
+        digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
+        return f"units_{cleaned}_{digest}"
+    return f"units_{cleaned}"
 
 
 def fingerprint(catalog: Catalog, include_trees: bool) -> str:

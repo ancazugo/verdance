@@ -12,10 +12,8 @@
 ## What's broken / watch out for
 
 - **Nothing exercises the Overture reader.** `_read_overture` needs live S3, so neither the suite nor CI covers the `overturemaps` 2.x path — compatibility rests on a signature check against the 2.2.0 wheel.
-- `tests/conftest.py` swallows the Sedona session failure (`except Exception: return None`) and falls back to a plain Spark session, turning a missing Ivy dir into a confusing `Cannot resolve function ST_Buffer`. Should log instead.
-- `viz/store.py`'s `unit_table()` sanitises layer names with `[^a-z0-9_]` but without the collision hash `view_suffix()` got, so distinct names can still collide.
 - `merge_t3_and_t300` drops the inner `JOIN buildings` when there are no extra columns, which also drops that join's row-filtering side effect.
-- `t30.py` filters vector trees by `low_threshold`/`high_threshold` — results-changing, and still not recorded in DECISIONS.md.
+- **Open question** in `t30.py`'s vector tree-height filter (now recorded in DECISIONS.md): a missing or non-numeric `tree_height` coerces to `NaN`, and `NaN >= 3` is `False`, so crowns of *unknown* height are dropped. That understates canopy where `tree_height` is sparse, and is asymmetric with the raster paths, which drop nodata from the denominator too. Needs a call on whether unknown-height crowns should count.
 - `binarise_tiles` closes the source arrays in `finally` before `binary` is computed, relying on `merge_arrays` having materialised the data. No test covers it.
 - `/home` is a shared 212 G volume that other users keep filling. Always `source /scratch/acz25/greenpy_env.sh`; caches and temp files belong under `/scratch/acz25`, never `/home` or the repo.
 - `mkdocs` is not on the env's PATH: `uvx --with mkdocs-material --with mkdocstrings-python mkdocs build --strict`.
@@ -25,6 +23,6 @@
 ## Next steps
 
 1. Plan item 1 is **blocked on a decision**: what the output schema should carry (status/evidence columns, and how eligible denominators are reported when a regional job fails partway).
-2. Small follow-up commits: the `conftest.py` Sedona fallback, `unit_table()` collisions, and a DECISIONS.md entry for the `t30.py` threshold filter.
-3. `v0.4.0` has no GitHub Release yet. Once the release-step PR is merged, run **Actions -> Release -> Run workflow** against `v0.4.0` once to create it; every later tag is automatic.
+2. Give the Overture reader a test with a mocked `record_batch_reader` — nothing exercises that path today, so the `overturemaps` 2.x bump rests on a signature check alone.
+3. `v0.4.0` has no GitHub Release yet. The automation is merged, so one manual run of **Actions -> Release -> Run workflow** against `v0.4.0` creates it (the PyPI job is skipped on a manual run); every later tag is automatic. `v0.3.0` cannot be backfilled this way — it predates `CITATION.cff`, so the build job's citation gate fails on the missing file.
 4. Org-repo settings on `sdgresearch/verdance` are still unset: Pages source -> `gh-pages`, Actions write access, and a social preview image.

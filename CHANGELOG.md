@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - 2026-12-19 — Released 0.4.0: pushed the `v0.4.0` tag to `sdgresearch/verdance`, which built and published `verdance 0.4.0` to PyPI via the Trusted Publisher; deleted the merged fork branches, archived the superseded `release-0.4.0` branch as the local tag `archive/release-0.4.0-superseded`, and rewrote `STATUS.md` for the post-release state.
 - 2026-12-19 — Added a GitHub Release step to `.github/workflows/release.yml`: a new `github-release` job cuts a release for each `v*` tag with the version's `CHANGELOG.md` section as its notes (extracted by the new `scripts/release_notes.py`) and the sdist and wheel attached, and a `workflow_dispatch` `tag` input re-runs the build and release for an existing tag without re-uploading to PyPI. Documented in `docs/development.md`.
+- 2026-12-19 — Cleared three follow-ups: `tests/conftest.py` now says why it fell back to a plain Spark session instead of swallowing the Sedona failure, `viz/store.py`'s `unit_table()` appends a collision hash to non-identifier layer names (mirroring `view_suffix`) with `STORE_VERSION` bumped to 9 so existing stores rebuild, covered by a new regression test in `tests/test_viz_store.py`, and the `t30.py` vector tree-height filter is recorded in `DECISIONS.md`.
 
 ## [0.4.0] - 2026-12-19
 

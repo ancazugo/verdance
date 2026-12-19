@@ -8,7 +8,7 @@ import pytest
 pytest.importorskip("duckdb")
 
 from verdance.viz.catalog import build_catalog
-from verdance.viz.store import connect, ensure_store, read_meta
+from verdance.viz.store import connect, ensure_store, read_meta, unit_table
 from verdance.viz.tiles import TileStore
 
 from viz_fixtures import make_config, make_outputs, make_trees
@@ -265,3 +265,26 @@ def test_visibility_metrics_and_both_rules(tmp_path):
         assert medians[:2] == ["tree_count_50m", "visible_trees_50m"]
     finally:
         ts.close()
+
+
+def test_unit_table_names_do_not_collide():
+    """Distinct layer names must not share a units table.
+
+    Both the non-identifier substitution and the case fold used to collapse
+    different names onto one table, so the second layer written replaced the
+    first. Mirrors test_view_suffix_unicode_and_punctuation_collision.
+    """
+    assert unit_table("A-1") != unit_table("A 1")
+    assert unit_table("Bogotá") != unit_table("Bogotä")
+    assert unit_table("Ward") != unit_table("ward")
+
+    # Still a valid, lowercase ASCII identifier in every case.
+    for name in ("A-1", "Bogotá", "Ward", "lsoa21cd"):
+        table = unit_table(name)
+        assert table.isascii()
+        assert table.islower() or table.replace("_", "").isdigit()
+        assert table.replace("_", "").isalnum()
+
+    # A name that is already a plain identifier is left alone, so the common
+    # case stays readable and stable across versions.
+    assert unit_table("lsoa21cd") == "units_lsoa21cd"

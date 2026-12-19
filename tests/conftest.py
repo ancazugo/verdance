@@ -26,6 +26,7 @@ with production, so the classpath cannot drift.
 
 import os
 import sys
+import warnings
 
 import pytest
 
@@ -40,13 +41,34 @@ TEST_SPARK_CONF = {
 }
 
 
+def _warn_plain_session(reason: str) -> None:
+    """Say loudly why the suite is about to run without Sedona.
+
+    Silence here is expensive: the Sedona-backed tests go on to fail with
+    `Cannot resolve function ST_Buffer`, which reads like a code fault and not
+    like the environment problem it almost always is.
+    """
+    message = (
+        f"Sedona is unavailable, falling back to a plain Spark session: {reason}. "
+        "Tests needing Sedona SQL will fail with errors such as "
+        "'Cannot resolve function ST_Buffer' — that is this fallback, not the code. "
+        "On a shared machine the usual cause is a full home volume blocking the Ivy "
+        "jar download; set VERDANCE_IVY_DIR to a writable path and re-run."
+    )
+    # Printed as well as warned: a session-scoped fixture's warnings surface in
+    # pytest's end-of-run summary, long after the confusing failures.
+    print(f"\nWARNING: {message}\n", file=sys.stderr, flush=True)
+    warnings.warn(message, RuntimeWarning, stacklevel=2)
+
+
 def _sedona_session():
-    """A Sedona-enabled session, or None when Sedona is not installed."""
+    """A Sedona-enabled session, or None when Sedona is unavailable."""
     try:
         from sedona.spark import SedonaContext
 
         from verdance.utils.sedona_config import SEDONA_PACKAGES, SEDONA_REPOSITORIES
-    except Exception:
+    except Exception as exc:
+        _warn_plain_session(f"it could not be imported ({exc!r})")
         return None
 
     builder = (
@@ -62,7 +84,10 @@ def _sedona_session():
         builder = builder.config(key, value)
     try:
         return SedonaContext.create(builder.getOrCreate())
-    except Exception:
+    except Exception as exc:
+        _warn_plain_session(
+            f"it is installed but its Spark session could not be created ({exc!r})"
+        )
         return None
 
 
