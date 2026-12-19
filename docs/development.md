@@ -59,8 +59,20 @@ so no API token is stored anywhere. To cut one:
    git push <remote-for-sdgresearch> v<version>   # `upstream`, when working from a fork
    ```
 
-The tag triggers `.github/workflows/release.yml`, which builds the sdist and wheel and
-uploads them. To check a build locally first:
+The tag triggers `.github/workflows/release.yml`, which builds the sdist and wheel,
+uploads them to PyPI, and then cuts a GitHub Release for the tag. The release notes are
+the version's section of `CHANGELOG.md`, extracted by `scripts/release_notes.py`, and the
+built sdist and wheel are attached to it. A version whose changelog section is missing
+still gets a release, with a generic note and a workflow warning.
+
+Because the notes are read from the default branch rather than from the tag, a changelog
+correction can be published without re-tagging: run the workflow manually
+(**Actions -> Release -> Run workflow**) and give it the existing tag. A manual run
+rebuilds the tag, refreshes its GitHub Release and re-uploads the attachments, but skips
+the PyPI job — PyPI refuses to re-upload a version it already serves. That manual path is
+also how a tag cut before this step existed gets a release.
+
+To check a build locally first:
 
 ```bash
 rm -rf dist && uv build                   # dist/verdance-<version>.tar.gz and .whl
