@@ -730,10 +730,29 @@ def merge_t30_and_spectral(sedona: SparkSession, geo_level: str, sub_geo_level: 
 def merge_t3_and_t300(
     sedona: SparkSession, t3_buffer_lst: list[int], zero_fill_buffers: set[int] | None = None,
 ) -> DataFrame:
-    """Join per-building T300 distances with T3 tree counts (one column per buffer).
+    """One row per eligible building, with its T300 distances and T3 tree counts.
+
+    The row set comes from `boundaries_buildings_overlay` — every building
+    assigned to a unit — and T300 is joined onto it, not the other way round.
+    Starting from T300 made the table describe *the run* rather than the city:
+    a region T300 failed on contributed no rows at all, so its buildings
+    vanished from the per-building output and from the denominator of every
+    percentage computed over it, with nothing anywhere saying they had gone.
+    They are now present, with null measurements and a status column that says
+    why (see `attach_criterion_status`).
+
+    The overlay holds exactly one row per building (both `_build_overlay` and
+    the DGGS `build_buildings_overlay` drop duplicates on `building_id`), so
+    leading with it cannot multiply rows. Its geo codes are carried through, so
+    every building knows which unit it belongs to whether or not any module
+    reached it — which is what lets an unmeasured building still count in its
+    unit's denominator.
 
     Optional building attributes (distance_water, map_use, building_area) are
-    included only when present in the buildings dataset.
+    included only when present in the buildings dataset, and that join is now a
+    LEFT JOIN. As an inner join it also filtered the row set, so whether a
+    building appeared in the output depended on which optional attributes the
+    buildings dataset happened to carry.
 
     `zero_fill_buffers` names the buffers whose absent tree counts are a
     measurement of zero, as `merge.warn_on_unlicensed_zero_fill` determines from
@@ -746,15 +765,28 @@ def merge_t3_and_t300(
     zero_fill_buffers = set() if zero_fill_buffers is None else set(zero_fill_buffers)
     extra_cols = [c for c in ("distance_water", "map_use", "building_area") if c in sedona.table("buildings").columns]
     extra_sel = "".join(f", b.{c}" for c in extra_cols)
-    bldg_join = "JOIN buildings b ON t300.building_id = b.building_id" if extra_cols else ""
+    bldg_join = "LEFT JOIN buildings b ON o.building_id = b.building_id" if extra_cols else ""
+    # Geo codes come from the overlay, which has one for every building. Taking
+    # them from T300 (as `t300.*` did) left them null for any building T300 did
+    # not reach, which would then aggregate into a null unit instead of its own.
+    overlay_cols = [c for c in sedona.table("boundaries_buildings_overlay").columns if c != "building_id"]
+    overlay_sel = "".join(f", o.{c}" for c in overlay_cols)
+    # Every column T300 measured, minus the join key and anything the overlay
+    # already supplies. Named rather than `t300.*` because the row set no longer
+    # comes from T300.
+    t300_sel = "".join(
+        f", t300.{c}" for c in sedona.table("t300").columns
+        if c != "building_id" and c not in overlay_cols
+    )
     tree_sel = "".join(f", t3_{b}m.tree_count_{b}m" for b in t3_buffer_lst)
     joins = "\n".join([
-        f"LEFT JOIN t3_{b}m ON t300.building_id = t3_{b}m.building_id"
+        f"LEFT JOIN t3_{b}m ON o.building_id = t3_{b}m.building_id"
         for b in t3_buffer_lst
     ])
     query = f"""
-    SELECT t300.*{extra_sel}{tree_sel}
-    FROM t300
+    SELECT o.building_id{overlay_sel}{t300_sel}{extra_sel}{tree_sel}
+    FROM boundaries_buildings_overlay o
+    LEFT JOIN t300 ON o.building_id = t300.building_id
     {bldg_join}
     {joins}
     """
@@ -769,7 +801,10 @@ def merge_t3_and_t300(
 def aggregate_t3_300_by_boundaries(sedona: SparkSession, geo_level: str, t3_buffer_lst: list[int]) -> DataFrame:
     """Average per-building T3/T300 metrics up to geo_level via the buildings overlay."""
     if geo_level in sedona.table("t3_300").columns:
-        # geo_level == sub_geo_level (e.g. DGGS cells): already attached per building
+        # The usual path since `merge_t3_and_t300` leads with the overlay: every
+        # building already carries its codes, and they are non-null even where no
+        # module reached it. The join below remains for a `t3_300` built without
+        # them.
         t3_300_boundaries = sedona.table("t3_300")
     else:
         t3_300_boundaries = sedona.sql(f"""
@@ -872,11 +907,14 @@ def warn_on_unlicensed_zero_fill(base_dir: Path, t3_buffer_lst: list[int]) -> li
     absent building there is an identifier or join mismatch and a zero invents a
     measurement for it.
 
-    This reports; it does not yet change the fill. The fill becomes conditional
-    with the per-building status columns, which are what will tell a reader why
-    a count is absent instead of silently turning a published zero into a null.
+    Returns the buffers whose zero-filling is unlicensed; `process_data` passes
+    the complement to `merge_t3_and_t300` and `fill_unit_counts`, which fill
+    only those. The warning therefore says what was *not* filled and why.
 
-    Returns the buffers whose zero-filling is unlicensed.
+    Known limitation: the licence is per run, not per region. A run that used
+    `rdd` licenses the fill for every region it covers, including one it failed
+    on, whose buildings are then filled with a zero their per-building
+    `t3_status` simultaneously reports as `failed`.
     """
     unlicensed = []
     for buffer in t3_buffer_lst:
@@ -891,9 +929,9 @@ def warn_on_unlicensed_zero_fill(base_dir: Path, t3_buffer_lst: list[int]) -> li
         else:
             why = f"it ran with query_method={status.query_method!r}, which writes every building"
         logger.warning(
-            f"T3 ({buffer}m): absent tree counts are still being filled with zero, but {why}. "
-            "A building missing from that run is an unknown rather than a measured zero, so "
-            f"tree_count_{buffer}m may report zeros it never measured."
+            f"T3 ({buffer}m): absent tree counts are left null rather than filled with zero, because {why}. "
+            "A building missing from that run is an unknown rather than a measured zero. "
+            f"tree_count_{buffer}m is null for those buildings and their t3_status reads 'incomplete'."
         )
     return unlicensed
 
