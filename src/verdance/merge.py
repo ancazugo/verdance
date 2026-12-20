@@ -18,7 +18,8 @@ from pyspark.sql.session import SparkSession
 from .config.schema import VerdanceConfig
 from .pipeline import build_buildings_overlay, ensure_dggs_files, unit_output_name
 from .utils.data_processing import save_temp_file
-from .utils.manifest import warn_on_incomplete_runs
+from .utils.manifest import read_module_status, warn_on_incomplete_runs
+from .utils.run_status import SPARSE_QUERY_METHOD
 
 
 def merge_output_csv(
@@ -649,6 +650,42 @@ def fill_unit_counts(result_df: pd.DataFrame, t3_buffer_lst: list[int]) -> pd.Da
     return result_df
 
 
+def warn_on_unlicensed_zero_fill(base_dir: Path, t3_buffer_lst: list[int]) -> list[int]:
+    """Warn for each T3 buffer whose run does not license reading absent rows as zero.
+
+    `merge_t3_and_t300` and `fill_unit_counts` both fill a missing tree count
+    with zero. That is only a measurement when the run omitted the rows it
+    measured as zero, which is true of `query_method="rdd"` and false of the
+    default `sql` — `sql` returns every building with `tree_count = 0`, so an
+    absent building there is an identifier or join mismatch and a zero invents a
+    measurement for it.
+
+    This reports; it does not yet change the fill. The fill becomes conditional
+    with the per-building status columns, which are what will tell a reader why
+    a count is absent instead of silently turning a published zero into a null.
+
+    Returns the buffers whose zero-filling is unlicensed.
+    """
+    unlicensed = []
+    for buffer in t3_buffer_lst:
+        status = read_module_status(base_dir / "T3", f"{buffer}m")
+        if status.query_method == SPARSE_QUERY_METHOD:
+            continue
+        unlicensed.append(buffer)
+        if not status.recorded:
+            why = "its run was never recorded in a manifest"
+        elif status.query_method is None:
+            why = "its run predates query_method being recorded"
+        else:
+            why = f"it ran with query_method={status.query_method!r}, which writes every building"
+        logger.warning(
+            f"T3 ({buffer}m): absent tree counts are still being filled with zero, but {why}. "
+            "A building missing from that run is an unknown rather than a measured zero, so "
+            f"tree_count_{buffer}m may report zeros it never measured."
+        )
+    return unlicensed
+
+
 def process_data(
     sedona: SparkSession,
     cfg: VerdanceConfig,
@@ -680,6 +717,7 @@ def process_data(
     logger.info("Starting merge pipeline")
 
     tables = read_parquet_files(sedona, cfg, t3_buffer_lst, dggs=dggs, dggs_resolution=dggs_resolution)
+    warn_on_unlicensed_zero_fill(Path(cfg.output.base_dir), t3_buffer_lst)
     try:
         aggregate_t30(sedona, geo_level, sub_geo_level)
         aggregate_t30_buildings(sedona, geo_level, tables["t30_buildings_buffers"])
