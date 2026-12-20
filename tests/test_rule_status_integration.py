@@ -27,18 +27,20 @@ def _cfg(tmp_path, geo_levels):
                           columns=ColumnMapping(geo_levels=geo_levels), output=OutputPaths(str(tmp_path)))
 
 
-def _run(base, process, *, geo_level, succeeded=(), failed=(), query_method=None):
+def _run(base, process, *, geo_level, succeeded=(), failed=(), query_method=None, buffer=None):
     directory = base / process
     directory.mkdir(parents=True, exist_ok=True)
     extra = {"geo_level": geo_level}
     if query_method is not None:
         extra["query_method"] = query_method
+    if buffer is not None:
+        extra["buffer"] = buffer
     write_run_manifest(
         directory, process,
         attempted=list(succeeded) + list(failed), succeeded=list(succeeded), failed=list(failed), extra=extra,
     )
     for code in succeeded:
-        region_output_path(directory, process, code).write_text("building_id,value\n1,1\n")
+        region_output_path(directory, process, code, buffer).write_text("building_id,value\n1,1\n")
 
 
 def test_a_failed_t300_region_is_unknown_not_a_failure(spark, tmp_path):
@@ -111,3 +113,54 @@ def test_status_works_when_a_module_ran_at_a_coarser_level(spark, tmp_path):
     out = pd.read_parquet(tmp_path / "database" / "T3_30_300_buildings.parquet").set_index("building_id")
 
     assert out.loc["a", "t300_status"] == MEASURED, "T300's region-level codes must still be resolvable"
+
+
+def test_a_superseded_measurement_does_not_publish_a_flag(spark, tmp_path):
+    """A value can be present and still not be one the run stands behind.
+
+    Modules write their per-region CSV only on success, and the manifest moves a
+    region out of `succeeded` when a retry fails it — so a region that succeeded
+    once and failed later keeps the earlier CSV on disk, which the merge
+    consolidates. The building then carries a real number measured under a
+    configuration the run has since superseded, beside a status saying the
+    latest attempt failed. "The flag follows from the value" does not reach
+    that case: the value is from a run that no longer stands.
+    """
+    _view(spark, "t3_300", pd.DataFrame({
+        "building_id": ["a", "b"], "tree_count_50m": [5, 5],
+        "distance_euclidean": [100.0, 100.0],  # b's distance is left over from an earlier run
+    }))
+    _view(spark, "boundaries_buildings_overlay", pd.DataFrame({
+        "building_id": ["a", "b"], "unit": ["U", "V"],
+    }))
+    _view(spark, "t30", pd.DataFrame({"unit": ["U", "V"], "canopy_cover": [40.0, 40.0]}))
+    _run(tmp_path, "T300", geo_level="unit", succeeded=["U"], failed=["V"])
+
+    compute_compliance(spark, _cfg(tmp_path, ["unit"]), "unit", "unit", [50], [], rule_t3_buffer=50)
+    out = pd.read_parquet(tmp_path / "database" / "T3_30_300_buildings.parquet").set_index("building_id")
+
+    assert bool(out.loc["a", "meets_300"]), "the region that did finish is unaffected"
+    assert out.loc["b", "t300_status"] == FAILED
+    assert pd.isna(out.loc["b", "meets_300"]), "a failed region publishes no pass or fail, value or no value"
+    assert pd.isna(out.loc["b", "meets_3_30_300"])
+
+
+def test_a_failed_t3_region_does_not_publish_meets_3(spark, tmp_path):
+    """The same reasoning, for the criterion whose value is a count."""
+    _view(spark, "t3_300", pd.DataFrame({
+        "building_id": ["a", "b"], "tree_count_50m": [5, 1],
+        "distance_euclidean": [100.0, 100.0],
+    }))
+    _view(spark, "boundaries_buildings_overlay", pd.DataFrame({
+        "building_id": ["a", "b"], "unit": ["U", "V"],
+    }))
+    _view(spark, "t30", pd.DataFrame({"unit": ["U", "V"], "canopy_cover": [40.0, 40.0]}))
+    _run(tmp_path, "T3", geo_level="unit", succeeded=["U"], failed=["V"], query_method="sql", buffer=50)
+    _run(tmp_path, "T300", geo_level="unit", succeeded=["U", "V"])
+
+    compute_compliance(spark, _cfg(tmp_path, ["unit"]), "unit", "unit", [50], [], rule_t3_buffer=50)
+    out = pd.read_parquet(tmp_path / "database" / "T3_30_300_buildings.parquet").set_index("building_id")
+
+    assert bool(out.loc["a", "meets_3"]), "the region that did finish is unaffected"
+    assert pd.isna(out.loc["b", "meets_3"]), "1 tree is not a measured failure if T3 failed on that region"
+    assert pd.isna(out.loc["b", "meets_3_30_300"])

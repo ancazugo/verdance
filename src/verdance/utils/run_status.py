@@ -106,11 +106,18 @@ def region_evidence(
 def _absent_means_zero(status: ModuleStatus, process: str) -> bool:
     """Whether this module omits rows it measured as zero, rather than writing them.
 
-    Only T3 has a defined answer, and only when the run recorded which join it
-    used. Every other process returns False: none of them is known to leave out
-    a row it measured, so an absent row there is a missing observation and
-    filling it would invent one.
+    Two modules do. Tree_count always does: it counts through
+    `utils.sedona_rdd.count_trees_rdd`, whose join is inner-join by
+    construction, so a unit containing no tree is absent from its output rather
+    than written as a zero — it has no `query_method` alternative that would
+    write one. T3 does only when the run recorded that it used the sparse join.
+
+    Every other process returns False: none of them is known to leave out a row
+    it measured, so an absent row there is a missing observation and filling it
+    would invent one.
     """
+    if process == "Tree_count":
+        return True
     if process != "T3":
         return False
     if status.query_method is None:

@@ -158,11 +158,32 @@ def test_unrecorded_query_method_may_not_zero_fill(tmp_path):
 
 def test_no_other_module_licenses_zero_filling(tmp_path):
     """None of them is known to omit a row it measured."""
-    for process in ("T30", "T300", "Tree_count"):
+    for process in ("T30", "T300"):
         status = _finished(tmp_path, process, ["A"], query_method="rdd")
         _write_output(tmp_path, process, "A")
 
         assert region_evidence(status, tmp_path, process, "A").may_read_absent_as_zero is False
+
+
+def test_tree_count_always_licenses_zero_filling(tmp_path):
+    """`count_trees_rdd` joins inner-join by construction, so a unit holding no
+    tree is absent from the output rather than written as a zero — and unlike
+    T3 there is no query_method that would write one. Without this, every unit
+    Tree_count found no tree in read as unmeasured."""
+    status = _finished(tmp_path, "Tree_count", ["A"], query_method=None)
+    _write_output(tmp_path, "Tree_count", "A")
+
+    assert region_evidence(status, tmp_path, "Tree_count", "A").may_read_absent_as_zero is True
+
+
+def test_tree_count_licenses_nothing_for_a_region_whose_output_has_gone(tmp_path):
+    """The manifest's word is not enough for Tree_count either."""
+    status = _finished(tmp_path, "Tree_count", ["A"])
+
+    evidence = region_evidence(status, tmp_path, "Tree_count", "A")
+
+    assert evidence.status == INCOMPLETE
+    assert evidence.may_read_absent_as_zero is False
 
 
 def test_zero_fill_needs_the_output_as_well_as_the_method(tmp_path):

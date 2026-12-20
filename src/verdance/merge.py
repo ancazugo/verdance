@@ -21,6 +21,7 @@ from .config.schema import VerdanceConfig
 from .pipeline import build_buildings_overlay, ensure_dggs_files, unit_output_name
 from .utils.data_processing import save_temp_file, sql_str
 from .utils.manifest import (
+    FAILED,
     INCOMPLETE,
     MEASURED,
     UNREACHABLE,
@@ -513,10 +514,12 @@ def _resolve_status(
     return status, reason
 
 
-def mask_flags_by_status(
-    df: pd.DataFrame, distance_col: str | None, tree_cols_by_metric: dict | None = None,
-) -> pd.DataFrame:
-    """Null any rule flag that a null measurement turned into a `False`.
+#: The rule flag each criterion's status column stands behind.
+CRITERION_FLAGS = {"t3": "meets_3", "t30": "meets_30", "t300": "meets_300"}
+
+
+def mask_flags_by_status(df: pd.DataFrame, sources: "list[CriterionSource]") -> pd.DataFrame:
+    """Null any rule flag the recorded run does not stand behind.
 
     `evaluate_rule` leaves a criterion null when its value is null, with one
     deliberate exception: under `null_distance_fails` a null park distance
@@ -529,28 +532,59 @@ def mask_flags_by_status(
 
     So a *null* distance keeps `meets_300 = False` only where `t300_status` is
     `unreachable` — the documented absence. A null distance on a failed or
-    unattempted region becomes null again. A building that has a distance is
-    left alone whatever its status says: the flag follows from the value, and
-    the value is there. The combined flags are recomputed afterwards, since
-    they are only meaningful where all three criteria are known.
+    unattempted region becomes null again.
+
+    A value that is *present* is trusted, with one exception: a region whose
+    recorded status is `failed`. Modules write their per-region CSV only on
+    success, and the manifest moves a region out of `succeeded` when a retry
+    fails it, so a region that succeeded once and failed on a later run keeps
+    the earlier run's CSV on disk — which the merge consolidates. The building
+    then carries a real number measured under a configuration the run has since
+    superseded, beside a status saying the latest attempt failed. Publishing a
+    pass or fail from it asserts more than the run knows, so every criterion's
+    flag is nulled where its own status reads `failed`.
+
+    `incomplete` is deliberately not masked. A run from before manifests existed
+    records nothing, so every region reads `incomplete`, and masking on that
+    would strip the flags off a whole legacy study whose measurements are
+    perfectly good.
+
+    The combined flags are recomputed afterwards, since they are only meaningful
+    where all three criteria are known. Which combined flags exist is read off
+    the frame rather than passed in: a caller that omitted the per-metric map
+    left `meets_3_30_300_proximity` stale while its components had changed.
     """
-    if "t300_status" not in df.columns or "meets_300" not in df.columns:
-        return df
-    if distance_col is None or distance_col not in df.columns:
-        return df
     df = df.copy()
-    unmeasured = pd.to_numeric(df[distance_col], errors="coerce").isna() & (df["t300_status"] != UNREACHABLE)
-    df["meets_300"] = df["meets_300"].mask(unmeasured)
+    for source in sources:
+        flag = CRITERION_FLAGS.get(source.name)
+        status_col = f"{source.name}_status"
+        if flag is None or flag not in df.columns or status_col not in df.columns:
+            continue
+        mask = df[status_col] == FAILED
+        if source.value_col and source.value_col in df.columns:
+            mask |= pd.to_numeric(df[source.value_col], errors="coerce").isna() & (df[status_col] != UNREACHABLE)
+        df[flag] = df[flag].mask(mask)
+        # The per-metric flag of whichever metric the rule was evaluated on
+        # shares this status; the other metric's module has no status column, so
+        # its flag is left to `evaluate_rule`'s own null handling.
+        per_metric = [
+            c for c in df.columns
+            if c.startswith(f"{flag}_") and not c.startswith("meets_3_30_300")
+        ]
+        for metric_flag in per_metric:
+            df[metric_flag] = df[metric_flag].mask(df[status_col] == FAILED)
 
     def _all_known(cols: list[str]) -> pd.Series:
         parts = df[cols]
         return parts.all(axis=1).astype("boolean").mask(parts.isna().any(axis=1))
 
-    if {"meets_3", "meets_30"} <= set(df.columns):
+    if {"meets_3", "meets_30", "meets_300"} <= set(df.columns):
         df["meets_3_30_300"] = _all_known(["meets_3", "meets_30", "meets_300"])
-    for metric in tree_cols_by_metric or {}:
-        if {f"meets_3_{metric}", "meets_30"} <= set(df.columns):
-            df[f"meets_3_30_300_{metric}"] = _all_known([f"meets_3_{metric}", "meets_30", "meets_300"])
+    for combined in [c for c in df.columns if c.startswith("meets_3_30_300_")]:
+        metric = combined[len("meets_3_30_300_"):]
+        parts = [f"meets_3_{metric}", "meets_30", "meets_300"]
+        if set(parts) <= set(df.columns):
+            df[combined] = _all_known(parts)
     return df
 
 
@@ -644,6 +678,10 @@ def compute_compliance(
     overlay_levels = [c for c in sedona.table("boundaries_buildings_overlay").columns if c != "building_id"]
     levels = list(dict.fromkeys([geo_level, sub_geo_level, *overlay_levels]))
     level_sel = ", ".join(f"o.{c}" for c in levels)
+    # The DISTINCT no longer guards against repeated building_ids
+    # (`_reject_duplicate_buildings` rejects those outright); it still guards the
+    # `t30` join, whose per-area rows can repeat a sub_geo_level when CSVs from
+    # two runs sit in one directory.
     buildings_df = sedona.sql(f"""
         SELECT DISTINCT t.building_id, {level_sel}{tree_sel}, t.{distance_col}{canopy_sel}
         FROM t3_300 t
@@ -680,7 +718,7 @@ def compute_compliance(
         dggs=dggs, dggs_resolution=dggs_resolution,
         null_distance_fails=null_distance_fails,
     )
-    evaluated = mask_flags_by_status(evaluated, distance_col, by_metric)
+    evaluated = mask_flags_by_status(evaluated, sources)
 
     db_dir = Path(cfg.output.base_dir) / "database"
     write_rule_parquet(evaluated, db_dir / f"{out_name}.parquet", {
@@ -815,12 +853,20 @@ def merge_t3_and_t300(
     licences = dict(zero_fill_regions or {})
     extra_cols = [c for c in ("distance_water", "map_use", "building_area") if c in sedona.table("buildings").columns]
     extra_sel = "".join(f", b.{c}" for c in extra_cols)
-    # Join keys are compared as strings. `merge_output_csv` forces building_id to
-    # StringType in the module parquets while the overlay keeps whatever dtype
-    # the buildings file had, and Spark resolves `long = string` by casting both
-    # to double — which collides for ids above 2^53 and cross-joins them.
+    # Join keys are compared as Spark resolves them, with no cast of our own.
+    # `merge_output_csv` forces building_id to StringType in the module parquets
+    # while the overlay keeps whatever dtype the buildings file had, so the
+    # comparison is usually `<numeric> = <string>` — which Spark resolves by
+    # casting the *string side* to the numeric type, exactly and without
+    # precision loss even past 2^53 (verified on Spark 3.5: the plan reads
+    # `bid#29L = cast(bid#31 as bigint)`, not a cast of both sides to double).
+    #
+    # `CAST(... AS STRING)` on both sides looked safer and was worse: a buildings
+    # file with numeric ids and any null gives the overlay a DoubleType
+    # building_id, whose cast is '1001.0' against the module's '1001', and the
+    # join then matches nothing at all — every measurement in the city null.
     bldg_join = (
-        "LEFT JOIN buildings b ON CAST(o.building_id AS STRING) = CAST(b.building_id AS STRING)"
+        "LEFT JOIN buildings b ON o.building_id = b.building_id"
         if extra_cols else ""
     )
     # Geo codes come from the overlay, which has one for every building. Taking
@@ -838,26 +884,64 @@ def merge_t3_and_t300(
         f", t300.{c}" for c in sedona.table("t300").columns
         if c.lower() != "building_id" and c.lower() not in overlay_lower
     )
-    tree_sel = "".join(_tree_count_select(b, licences.get(b)) for b in t3_buffer_lst)
+    # Dtypes decide how the licence compares codes and whether the count needs a
+    # numeric cast; see `_code_match_sql` and `_tree_count_select`.
+    overlay_float = {
+        f.name for f in sedona.table("boundaries_buildings_overlay").schema.fields
+        if f.dataType.typeName() in ("double", "float", "decimal")
+    }
+    tree_sel = "".join(
+        _tree_count_select(
+            b, licences.get(b),
+            level_is_float=(licences.get(b) is not None and licences[b].level in overlay_float),
+            count_is_string=_is_string_column(sedona, f"t3_{b}m", f"tree_count_{b}m"),
+        )
+        for b in t3_buffer_lst
+    )
     joins = "\n".join([
-        f"LEFT JOIN t3_{b}m ON CAST(o.building_id AS STRING) = CAST(t3_{b}m.building_id AS STRING)"
+        f"LEFT JOIN t3_{b}m ON o.building_id = t3_{b}m.building_id"
         for b in t3_buffer_lst
     ])
     query = f"""
     SELECT o.building_id{overlay_sel}{t300_sel}{extra_sel}{tree_sel},
            t300.building_id IS NOT NULL AS t300_reached
     FROM boundaries_buildings_overlay o
-    LEFT JOIN t300 ON CAST(o.building_id AS STRING) = CAST(t300.building_id AS STRING)
+    LEFT JOIN t300 ON o.building_id = t300.building_id
     {bldg_join}
     {joins}
     """
     t3_300 = sedona.sql(query)
     t3_300.createOrReplaceTempView("t3_300")
-    _warn_on_duplicate_buildings(sedona)
+    _reject_duplicate_buildings(sedona, t3_buffer_lst, joined_buildings=bool(extra_cols))
     return t3_300
 
 
-def _tree_count_select(buffer: int, licence) -> str:
+def _is_string_column(sedona: SparkSession, table: str, column: str) -> bool:
+    """Whether `table.column` is a string type (absent columns are not)."""
+    return any(f.name == column and f.dataType.typeName() == "string" for f in sedona.table(table).schema.fields)
+
+
+def _code_match_sql(col_expr: str, is_float: bool) -> str:
+    """`col_expr` as the string the manifest records its codes by.
+
+    `manifest._code_str` strips the trailing `.0` from an integral float, so a
+    census code stored as float64 `1001.0` is recorded as `"1001"`. Spark's
+    `CAST(1001.0D AS STRING)` gives `'1001.0'`, which matches none of them: a
+    licensed region was then filled nowhere while `attach_criterion_status`,
+    which normalises the same code through `_code_str`, reported it `measured`.
+
+    Only floating-point columns get the normalisation. Applied to a string
+    column it would turn the code `'001'` into `'1'`.
+    """
+    if not is_float:
+        return f"CAST({col_expr} AS STRING)"
+    return (
+        f"CASE WHEN {col_expr} = FLOOR({col_expr}) THEN CAST(CAST({col_expr} AS BIGINT) AS STRING)"
+        f" ELSE CAST({col_expr} AS STRING) END"
+    )
+
+
+def _tree_count_select(buffer: int, licence, level_is_float: bool = False, count_is_string: bool = False) -> str:
     """SELECT fragment for one buffer's tree count, filling only licensed regions.
 
     An absent building is a measured zero only where the run both used a join
@@ -865,39 +949,89 @@ def _tree_count_select(buffer: int, licence) -> str:
     whole-run licence filled the regions the run failed on too, and — once the
     row set came from the overlay rather than from T300 — every region the run
     never attempted, publishing zeros across an unrun city.
+
+    `count_is_string` casts the count to a number first. A study area with no
+    trees at all, run with the sparse join, writes header-only per-region CSVs,
+    and `merge_output_csv` infers a string column from those — whereupon
+    `COALESCE(<string>, 0)` yields the *string* `'0'` and the published column
+    is text. The cast is applied whether or not the region is filled: a tree
+    count is a number either way.
     """
     col = f"tree_count_{buffer}m"
+    value = f"t3_{buffer}m.{col}"
+    if count_is_string:
+        value = f"CAST({value} AS DOUBLE)"
     if licence is None or not licence.codes:
-        return f", t3_{buffer}m.{col}"
+        return f", {value} AS {col}"
     codes = ", ".join(sql_str(c) for c in sorted(licence.codes))
     return (
-        f", CASE WHEN CAST(o.{licence.level} AS STRING) IN ({codes})"
-        f" THEN COALESCE(t3_{buffer}m.{col}, 0) ELSE t3_{buffer}m.{col} END AS {col}"
+        f", CASE WHEN {_code_match_sql(f'o.{licence.level}', level_is_float)} IN ({codes})"
+        f" THEN COALESCE({value}, 0) ELSE {value} END AS {col}"
     )
 
 
-def _warn_on_duplicate_buildings(sedona: SparkSession) -> int:
-    """Warn if `t3_300` holds a building more than once, and say by how much.
+def _duplicate_building_ids(sedona: SparkSession, table: str) -> int:
+    """How many rows of `table` repeat a building_id another row already has.
+
+    `COUNT(building_id)`, not `COUNT(*)`: `COUNT(DISTINCT col)` ignores nulls
+    while `COUNT(*)` counts them, so the difference reported a lone null
+    building_id as a duplicate.
+    """
+    row = sedona.sql(
+        f"SELECT COUNT(building_id) AS n, COUNT(DISTINCT building_id) AS d FROM {table}"
+    ).collect()[0]
+    return row["n"] - row["d"]
+
+
+def _reject_duplicate_buildings(sedona: SparkSession, t3_buffer_lst: list[int], joined_buildings: bool) -> None:
+    """Raise if `t3_300` holds a building more than once, naming the tables responsible.
 
     The overlay leads and holds one row per building, so a duplicate can only
     come from a joined table: a `buildings` file with repeated ids, or module
     CSVs consolidated from runs at two different geo levels (both
     `T300_<district>.csv` and `T300_<region>.csv` left in the directory). Those
-    rows then double-weight every unit average. Until this change the `SELECT
-    DISTINCT` in `aggregate_t3_300_by_boundaries` collapsed identical duplicates
-    on census runs and hid the problem; leading with the overlay takes that
-    branch out of the pipeline, so the condition is reported instead.
+    rows double-weight every unit average.
+
+    This used to warn. Warning was not enough, for a reason that only appeared
+    once the row set came from the overlay: `compute_compliance` still selects
+    `DISTINCT`, so the per-building table collapses identical duplicates to one
+    row while `aggregate_t3_300_by_boundaries` averages over both — the two
+    published parquets then describe the same run differently, and a log line
+    under `logs/Merge_processing.log` is invisible to anyone reading them. A
+    repeated id on a one-to-one join key is a breached invariant, so merge
+    stops. It stops cheaply: every module has already run, and re-running merge
+    after clearing the directory costs minutes.
+
+    Null building_ids are a separate fault and only warned about: they are
+    dropped downstream by `compute_compliance`'s overlay join (SQL `NULL = NULL`
+    is false) rather than miscounted.
     """
-    row = sedona.sql("SELECT COUNT(*) AS n, COUNT(DISTINCT building_id) AS d FROM t3_300").collect()[0]
-    extra = row["n"] - row["d"]
-    if extra:
+    row = sedona.sql("""
+        SELECT COUNT(building_id) AS n, COUNT(DISTINCT building_id) AS d,
+               SUM(CASE WHEN building_id IS NULL THEN 1 ELSE 0 END) AS nulls
+        FROM t3_300
+    """).collect()[0]
+    if row["nulls"]:
         logger.warning(
-            f"t3_300 holds {row['n']} rows for {row['d']} buildings ({extra} duplicates). "
-            "A joined table repeats a building_id — check for duplicate ids in buildings.parquet, or for "
-            "per-region CSVs from two different --geo_level runs left in the same module directory. "
-            "Unit averages double-weight those buildings."
+            f"t3_300 holds {row['nulls']} buildings with a null building_id. They carry no measurements that "
+            "can be joined and are dropped from the per-building rule output; check the buildings dataset."
         )
-    return extra
+    extra = row["n"] - row["d"]
+    if not extra:
+        return
+
+    candidates = ["boundaries_buildings_overlay", "t300", *(f"t3_{b}m" for b in t3_buffer_lst)]
+    if joined_buildings:
+        candidates.append("buildings")
+    culprits = {t: n for t in candidates if (n := _duplicate_building_ids(sedona, t))}
+    named = ", ".join(f"{t} ({n} duplicate ids)" for t, n in culprits.items()) or "no single joined table"
+    raise ValueError(
+        f"t3_300 holds {row['n']} rows for {row['d']} buildings ({extra} duplicates), from: {named}. "
+        "Unit averages would double-weight those buildings while the per-building output collapses them, so "
+        "the two outputs would disagree about the same run. Check for duplicate ids in buildings.parquet, or "
+        "for per-region CSVs from two different --geo_level runs left in the same module directory, then "
+        "re-run the merge."
+    )
 
 
 def aggregate_t3_300_by_boundaries(sedona: SparkSession, geo_level: str, t3_buffer_lst: list[int]) -> DataFrame:
@@ -920,14 +1054,27 @@ def aggregate_t3_300_by_boundaries(sedona: SparkSession, geo_level: str, t3_buff
         ",\n    ROUND(AVG(distance_water), 2) as water_distance"
         if "distance_water" in t3_300_boundaries.columns else ""
     )
-    # A unit earns a row here only if T300 reached at least one of its
+    # A unit earns a row here only if *some* module reached at least one of its
     # buildings, which is what this table meant before the per-building row set
     # came from the overlay. Without it a unit no module ever ran on arrives
-    # with every average null, `merge_all` admits it as `has_buildings`, and
-    # `fill_unit_counts` publishes total_trees = 0 for a unit nothing measured.
+    # with every average null and is published as a measured unit.
+    #
+    # Keyed on T300 alone, this dropped a unit whose T3 run succeeded and whose
+    # T300 run failed — and `merge_all` still gave that unit a row through
+    # `t30_spectral` and `compliance_agg`, so it was published with
+    # `pct_meets_3 = 95%` beside `tree_count_50m` null: the pass rate computed
+    # over buildings whose mean had just been withheld. Every building metric
+    # counts as reaching the unit, so a unit keeps the averages it has.
     # Counting eligible-but-unmeasured units is a separate column, not a row.
+    reached = [
+        f"CASE WHEN {c} IS NOT NULL THEN 1 ELSE 0 END"
+        for c in (f"tree_count_{b}m" for b in t3_buffer_lst)
+        if c in t3_300_boundaries.columns
+    ]
     having = (
-        "\n    HAVING SUM(CASE WHEN t300_reached THEN 1 ELSE 0 END) > 0"
+        "\n    HAVING SUM(CASE WHEN t300_reached THEN 1 ELSE 0 END"
+        + "".join(f" + {r}" for r in reached)
+        + ") > 0"
         if "t300_reached" in t3_300_boundaries.columns else ""
     )
     t3_300_agg = sedona.sql(f"""
@@ -945,6 +1092,7 @@ def merge_all(
     sedona: SparkSession, geo_level: str,
     t30_buildings_buffers: list[int] | None = None,
     visibility_buffers: list[int] | None = None,
+    tree_licence: "ZeroFillLicence | None" = None,
 ) -> DataFrame:
     """Join the building-level aggregates with canopy cover, spectral indices, tree totals and rule pass rates.
 
@@ -952,7 +1100,26 @@ def merge_all(
     without buildings (a forest, a park) still reports its canopy and tree
     total, with the building metrics left null. `has_buildings` marks units
     with building aggregates.
+
+    `tree_licence` says which units Tree_count finished, as
+    `merge.tree_count_licence` reads them from its manifest, and is carried
+    through as the `tree_count_measured` marker for `fill_unit_counts` to fill
+    `total_trees` by. None — no Tree_count manifest — marks every unit, which is
+    what the fill assumed unconditionally before. The marker is computed as an
+    aggregate over `boundaries` rather than selected from it, because
+    Tree_count's geo level may be finer than this one and selecting it would
+    multiply the unit rows.
     """
+    if tree_licence is None:
+        tree_measured = "TRUE AS tree_count_measured"
+    else:
+        codes = ", ".join(sql_str(c) for c in sorted(tree_licence.codes)) or "NULL"
+        boundaries_float = {
+            f.name for f in sedona.table("boundaries").schema.fields
+            if f.dataType.typeName() in ("double", "float", "decimal")
+        }
+        code_expr = _code_match_sql(tree_licence.level, tree_licence.level in boundaries_float)
+        tree_measured = f"MAX(CASE WHEN {code_expr} IN ({codes}) THEN 1 ELSE 0 END) = 1 AS tree_count_measured"
     ts_cols = [c for c in sedona.table("t30_spectral").columns if c != geo_level]
     sel = "".join(f", ts.{c}" for c in ts_cols)
     agg_cols = [c for c in sedona.table("t3_300_agg").columns if c != geo_level]
@@ -969,8 +1136,9 @@ def merge_all(
     comp_sel = "".join(f", ca.{c}" for c in comp_cols)
     result = sedona.sql(f"""
     SELECT u.{geo_level}{agg_sel}{sel}{extra_sel}, tca.total_trees{comp_sel},
-           t3_300_agg.{geo_level} IS NOT NULL AS has_buildings
-    FROM (SELECT DISTINCT {geo_level} FROM boundaries WHERE {geo_level} IS NOT NULL) u
+           t3_300_agg.{geo_level} IS NOT NULL AS has_buildings, u.tree_count_measured
+    FROM (SELECT {geo_level}, {tree_measured} FROM boundaries WHERE {geo_level} IS NOT NULL
+          GROUP BY {geo_level}) u
     LEFT JOIN t3_300_agg ON u.{geo_level} = t3_300_agg.{geo_level}
     LEFT JOIN t30_spectral ts ON u.{geo_level} = ts.{geo_level}
     LEFT JOIN tree_count_agg tca ON u.{geo_level} = tca.{geo_level}
@@ -983,21 +1151,29 @@ def merge_all(
 
 
 def fill_unit_counts(result_df: pd.DataFrame, t3_buffer_lst: list[int]) -> pd.DataFrame:
-    """Zero-fill total_trees where it is missing because it is zero, and drop merge_all's has_buildings marker.
+    """Zero-fill total_trees where it is missing because it is zero, and drop merge_all's marker columns.
 
-    Units with no tree at all are absent from Tree_count's CSVs, so a null
-    total_trees there is a measured zero. `t3_buffer_lst` is accepted for a
-    stable signature and no longer used: the per-buffer tree means are not
-    filled here at all.
+    Units with no tree at all are absent from Tree_count's output — its spatial
+    join is inner-join by construction — so a null total_trees there is a
+    measured zero. Only where Tree_count finished that unit's region, which is
+    what `merge_all`'s `tree_count_measured` marker records. A unit in a region
+    Tree_count failed on, or never attempted, keeps its null and the column is
+    nullable `Int64` rather than `int64`: filling it published a hard
+    `total_trees = 0` for districts nothing had counted, beside a canopy figure
+    that made the row look measured.
 
-    They used to be. The fill now happens per building in `merge_t3_and_t300`,
-    where the licence can be checked against the region the building is in, and
-    the unit mean follows from the filled building values. Repeating it here
-    would fill the mean of a unit whose region was never measured, which is
-    exactly what the per-region licence exists to prevent.
+    `t3_buffer_lst` is accepted for a stable signature and no longer used: the
+    per-buffer tree means are not filled here at all. They used to be. The fill
+    now happens per building in `merge_t3_and_t300`, where the licence can be
+    checked against the region the building is in, and the unit mean follows
+    from the filled building values. Repeating it here would fill the mean of a
+    unit whose region was never measured, which is exactly what the per-region
+    licence exists to prevent.
     """
     result_df = result_df.copy()
-    result_df["total_trees"] = result_df["total_trees"].fillna(0).astype("int64")
+    measured = result_df.pop("tree_count_measured") if "tree_count_measured" in result_df.columns else True
+    total = result_df["total_trees"].astype("Int64")
+    result_df["total_trees"] = total.mask(total.isna() & measured, 0)
     result_df.pop("has_buildings")
     return result_df
 
@@ -1017,6 +1193,14 @@ def zero_fill_licences(
     buildings (`query_method="rdd"`), recorded a geo level the overlay carries,
     and finished at least one region — and then only for the regions it finished.
     Everything else is left out, so `merge_t3_and_t300` leaves those counts null.
+
+    "Finished" is `region_evidence`, not the manifest's word alone. The manifest
+    says what the run did; the CSV on disk says whether its result is still
+    there. Reading `status.succeeded` raw filled every building in a region
+    whose output had since been deleted or truncated with a zero, while
+    `attach_criterion_status` — which does consult the disk — stamped those same
+    rows `t3_status = incomplete`. One output cannot both measure a region at
+    zero and report that its measurement is missing.
     """
     licences = {}
     for buffer in t3_buffer_lst:
@@ -1031,8 +1215,45 @@ def zero_fill_licences(
                 "be identified."
             )
             continue
-        licences[buffer] = ZeroFillLicence(status.geo_level, frozenset(status.succeeded))
+        codes = frozenset(
+            code for code in status.succeeded
+            if region_evidence(status, base_dir / "T3", "T3", code, buffer).may_read_absent_as_zero
+        )
+        licences[buffer] = ZeroFillLicence(status.geo_level, codes)
     return licences
+
+
+def tree_count_licence(base_dir: Path, boundary_cols: set[str]) -> "ZeroFillLicence | None":
+    """The regions whose absent `total_trees` may be read as zero, or None for "all of them".
+
+    Tree_count counts through an inner spatial join, so a unit containing no
+    tree is absent from its output rather than written as a zero — which is why
+    `fill_unit_counts` fills it. That is a measurement only for a region the run
+    actually finished: a unit in a region Tree_count failed on, or never
+    attempted, was published as `total_trees = 0` for want of anyone asking.
+
+    None means no Tree_count manifest was found, and the fill falls back to what
+    it did before manifests existed. A run that recorded nothing says nothing
+    about which regions it covered, and withholding the fill on that basis would
+    empty the column for every pre-manifest study. An empty `codes` is the
+    opposite case and means exactly what it says: a run was recorded and
+    finished nothing.
+    """
+    status = read_module_status(base_dir / "Tree_count")
+    if not status.recorded:
+        return None
+    if not status.geo_level or status.geo_level not in boundary_cols:
+        logger.warning(
+            f"Tree_count recorded geo_level={status.geo_level!r}, which is not a column of the boundaries. "
+            "Units absent from its output are filled with total_trees = 0 as before, because the regions it "
+            "finished cannot be matched to units."
+        )
+        return None
+    codes = frozenset(
+        code for code in status.succeeded
+        if region_evidence(status, base_dir / "Tree_count", "Tree_count", code).may_read_absent_as_zero
+    )
+    return ZeroFillLicence(status.geo_level, codes)
 
 
 def warn_on_unlicensed_zero_fill(base_dir: Path, t3_buffer_lst: list[int]) -> list[int]:
@@ -1108,6 +1329,7 @@ def process_data(
     warn_on_unlicensed_zero_fill(Path(cfg.output.base_dir), t3_buffer_lst)
     overlay_cols = set(sedona.table("boundaries_buildings_overlay").columns)
     zero_fill_regions = zero_fill_licences(Path(cfg.output.base_dir), t3_buffer_lst, overlay_cols)
+    tree_licence = tree_count_licence(Path(cfg.output.base_dir), set(sedona.table("boundaries").columns))
     try:
         aggregate_t30(sedona, geo_level, sub_geo_level)
         aggregate_t30_buildings(sedona, geo_level, tables["t30_buildings_buffers"])
@@ -1123,7 +1345,10 @@ def process_data(
             rule_t3_metric=rule_t3_metric, visibility_buffers=tables["visibility_buffers"],
             dggs=dggs, dggs_resolution=dggs_resolution,
         )
-        result_sdf = merge_all(sedona, geo_level, tables["t30_buildings_buffers"], tables["visibility_buffers"])
+        result_sdf = merge_all(
+            sedona, geo_level, tables["t30_buildings_buffers"], tables["visibility_buffers"],
+            tree_licence=tree_licence,
+        )
 
         result_df = fill_unit_counts(result_sdf.toPandas(), t3_buffer_lst)
         tree_cols = [f"tree_count_{b}m" for b in t3_buffer_lst]
