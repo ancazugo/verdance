@@ -36,12 +36,19 @@ def region_output_path(output_dir: Path, process: str, geo_code, buffer: int | N
     set that keys their manifests, imported rather than restated so the two
     cannot drift — stating that rule twice is what produced the
     `_manifest_100m.json` regression.
+
+    The code is normalised exactly as `ModuleStatus.status_for` normalises it.
+    Interpolating it raw made a float64 `1001.0` look for `T300_1001.0.csv`
+    while the module had written `T300_1001.csv`, so a finished region was
+    reported as one whose output had gone. Census codes reach here as floats
+    whenever the overlay carries numeric codes and any of them is null.
     """
+    code = _code_str(geo_code)
     if process in BUFFERED_PROCESSES:
         if buffer is None:
             raise ValueError(f"{process} writes per-buffer outputs, so a buffer is required")
-        return Path(output_dir) / f"{process}_{geo_code}_{buffer}m.csv"
-    return Path(output_dir) / f"{process}_{geo_code}.csv"
+        return Path(output_dir) / f"{process}_{code}_{buffer}m.csv"
+    return Path(output_dir) / f"{process}_{code}.csv"
 
 
 @dataclass(frozen=True)

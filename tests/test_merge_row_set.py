@@ -7,14 +7,26 @@ per-building output and the denominator of every percentage over it, silently.
 
 import pandas as pd
 import pytest
+from loguru import logger
 
 pyspark = pytest.importorskip("pyspark")
 
-from verdance.merge import merge_t3_and_t300
+from verdance.merge import ZeroFillLicence, merge_t3_and_t300
 
 
 def _view(spark, name, df):
     spark.createDataFrame(df).createOrReplaceTempView(name)
+
+
+def _warnings_during(fn):
+    """loguru does not propagate to caplog, so capture its sink directly."""
+    captured = []
+    sink = logger.add(captured.append, level="WARNING", format="{message}")
+    try:
+        result = fn()
+    finally:
+        logger.remove(sink)
+    return result, [str(m) for m in captured]
 
 
 def _views(spark, *, t300_ids=("a", "b"), t3_ids=("a", "b"), overlay_ids=("a", "b", "c"),
@@ -86,11 +98,73 @@ def test_tree_counts_are_not_filled_without_a_licence(spark):
     assert pd.isna(out.loc["b", "tree_count_50m"]) and pd.isna(out.loc["c", "tree_count_50m"])
 
 
-def test_tree_counts_are_filled_where_the_run_licenses_it(spark):
+def test_tree_counts_are_filled_where_the_run_licenses_the_region(spark):
     _views(spark, t3_ids=("a",))
-    out = merge_t3_and_t300(spark, [50], zero_fill_buffers={50}).toPandas().set_index("building_id")
+    licence = {50: ZeroFillLicence("unit", frozenset({"U"}))}
+    out = merge_t3_and_t300(spark, [50], licence).toPandas().set_index("building_id")
 
     assert out.loc["b", "tree_count_50m"] == 0 and out.loc["c", "tree_count_50m"] == 0
+
+
+def test_a_region_outside_the_licence_is_not_filled(spark):
+    """The licence is per region. A run that used `rdd` still failed, or never
+    attempted, some regions — and once the row set comes from the overlay those
+    regions are present, so a whole-run licence would fill an unrun city with
+    zeros while its status column said `incomplete`.
+    """
+    overlay = pd.DataFrame({"building_id": ["a", "b"], "unit": ["U", "V"]})
+    _view(spark, "boundaries_buildings_overlay", overlay)
+    _view(spark, "t300", pd.DataFrame({
+        "building_id": ["a", "b"], "distance_euclidean": [100.0, 100.0], "distance_manhattan": [150.0, 150.0],
+    }))
+    _view(spark, "t3_50m", pd.DataFrame({"building_id": ["a"], "tree_count_50m": [5]}))
+    _view(spark, "buildings", pd.DataFrame({"building_id": ["a", "b"]}))
+
+    # U finished; V did not.
+    licence = {50: ZeroFillLicence("unit", frozenset({"U"}))}
+    out = merge_t3_and_t300(spark, [50], licence).toPandas().set_index("building_id")
+
+    assert out.loc["a", "tree_count_50m"] == 5
+    assert pd.isna(out.loc["b", "tree_count_50m"]), "V was never measured, so its absence is not a zero"
+
+
+def test_building_ids_of_different_dtypes_still_join(spark):
+    """The overlay keeps the buildings file's dtype; the module parquets are
+    forced to string. Spark resolves `long = string` by casting both to double,
+    which collides for ids above 2^53 — so the keys are compared as strings.
+    """
+    _view(spark, "boundaries_buildings_overlay", pd.DataFrame({
+        "building_id": [9007199254740992, 9007199254740993], "unit": ["U", "U"],
+    }))
+    _view(spark, "t300", pd.DataFrame({
+        "building_id": ["9007199254740992", "9007199254740993"],
+        "distance_euclidean": [100.0, 200.0], "distance_manhattan": [150.0, 250.0],
+    }))
+    _view(spark, "t3_50m", pd.DataFrame({"building_id": ["9007199254740992"], "tree_count_50m": [5]}))
+    _view(spark, "buildings", pd.DataFrame({"building_id": ["9007199254740992", "9007199254740993"]}))
+
+    out = merge_t3_and_t300(spark, [50]).toPandas()
+    assert len(out) == 2, "two ids a double cast would collapse into one"
+    out = out.set_index(out["building_id"].astype(str))
+    assert out.loc["9007199254740992", "distance_euclidean"] == 100.0
+    assert out.loc["9007199254740993", "distance_euclidean"] == 200.0
+
+
+def test_a_duplicated_building_is_reported(spark):
+    """The overlay cannot duplicate, so a repeat comes from a joined table —
+    module CSVs consolidated from two different --geo_level runs, say. Those
+    rows double-weight every unit average, and the `SELECT DISTINCT` that used
+    to hide the condition is no longer in the pipeline's path.
+    """
+    _views(spark)
+    _view(spark, "t300", pd.DataFrame({
+        "building_id": ["a", "a", "b"],
+        "distance_euclidean": [100.0, 100.0, 101.0], "distance_manhattan": [150.0, 150.0, 151.0],
+    }))
+    df, warnings = _warnings_during(lambda: merge_t3_and_t300(spark, [50]))
+
+    assert len(df.toPandas()) == 4
+    assert any("duplicates" in w for w in warnings)
 
 
 def test_optional_building_attributes_no_longer_filter_the_row_set(spark):
@@ -100,3 +174,28 @@ def test_optional_building_attributes_no_longer_filter_the_row_set(spark):
 
     assert sorted(out.index) == ["a", "b", "c"]
     assert out.loc["c", "map_use"] == "res"
+
+
+def test_a_unit_no_module_reached_gets_no_unit_row(spark):
+    """Every building is in `t3_300` now, including those nothing measured.
+
+    The unit table must not follow: a unit no module ran on would arrive with
+    every average null, `merge_all` would admit it as `has_buildings`, and
+    `fill_unit_counts` would publish `total_trees = 0` for a unit nothing
+    measured. Counting eligible-but-unmeasured units is a column, not a row.
+    """
+    from verdance.merge import aggregate_t3_300_by_boundaries
+
+    _view(spark, "boundaries_buildings_overlay", pd.DataFrame({
+        "building_id": ["a", "b"], "unit": ["U", "V"],
+    }))
+    _view(spark, "t300", pd.DataFrame({
+        "building_id": ["a"], "distance_euclidean": [100.0], "distance_manhattan": [150.0],
+    }))
+    _view(spark, "t3_50m", pd.DataFrame({"building_id": ["a"], "tree_count_50m": [5]}))
+    _view(spark, "buildings", pd.DataFrame({"building_id": ["a", "b"]}))
+
+    merge_t3_and_t300(spark, [50])
+    agg = aggregate_t3_300_by_boundaries(spark, "unit", [50]).toPandas()
+
+    assert agg["unit"].tolist() == ["U"], "V has a building but no measurement of any kind"

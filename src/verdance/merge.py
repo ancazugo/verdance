@@ -19,7 +19,7 @@ from pyspark.sql.session import SparkSession
 
 from .config.schema import VerdanceConfig
 from .pipeline import build_buildings_overlay, ensure_dggs_files, unit_output_name
-from .utils.data_processing import save_temp_file
+from .utils.data_processing import save_temp_file, sql_str
 from .utils.manifest import (
     INCOMPLETE,
     MEASURED,
@@ -513,6 +513,47 @@ def _resolve_status(
     return status, reason
 
 
+def mask_flags_by_status(
+    df: pd.DataFrame, distance_col: str | None, tree_cols_by_metric: dict | None = None,
+) -> pd.DataFrame:
+    """Null any rule flag that a null measurement turned into a `False`.
+
+    `evaluate_rule` leaves a criterion null when its value is null, with one
+    deliberate exception: under `null_distance_fails` a null park distance
+    becomes `meets_300 = False`, because T300 searched at least 300 m and found
+    nothing. That reasoning holds only where T300 actually searched. Once the
+    row set came from the buildings overlay rather than from T300's own output,
+    buildings in a region T300 failed on — or never attempted — arrived with a
+    null distance too, and were published as `meets_300 = False`: a district
+    T300 crashed on reported 0 % compliance instead of "not measured".
+
+    So a *null* distance keeps `meets_300 = False` only where `t300_status` is
+    `unreachable` — the documented absence. A null distance on a failed or
+    unattempted region becomes null again. A building that has a distance is
+    left alone whatever its status says: the flag follows from the value, and
+    the value is there. The combined flags are recomputed afterwards, since
+    they are only meaningful where all three criteria are known.
+    """
+    if "t300_status" not in df.columns or "meets_300" not in df.columns:
+        return df
+    if distance_col is None or distance_col not in df.columns:
+        return df
+    df = df.copy()
+    unmeasured = pd.to_numeric(df[distance_col], errors="coerce").isna() & (df["t300_status"] != UNREACHABLE)
+    df["meets_300"] = df["meets_300"].mask(unmeasured)
+
+    def _all_known(cols: list[str]) -> pd.Series:
+        parts = df[cols]
+        return parts.all(axis=1).astype("boolean").mask(parts.isna().any(axis=1))
+
+    if {"meets_3", "meets_30"} <= set(df.columns):
+        df["meets_3_30_300"] = _all_known(["meets_3", "meets_30", "meets_300"])
+    for metric in tree_cols_by_metric or {}:
+        if {f"meets_3_{metric}", "meets_30"} <= set(df.columns):
+            df[f"meets_3_30_300_{metric}"] = _all_known([f"meets_3_{metric}", "meets_30", "meets_300"])
+    return df
+
+
 def summarise_rule(evaluated_df: pd.DataFrame, geo_level: str) -> pd.DataFrame:
     """Per geo_level unit, % of buildings meeting each criterion (over buildings where it is known)."""
     flags = ["meets_3", "meets_30", "meets_300", "meets_3_30_300"]
@@ -595,7 +636,13 @@ def compute_compliance(
         canopy_sel = f", c.canopy_cover AS {canopy_col}"
         canopy_join = f"LEFT JOIN t30_buildings_{rule_t30_buffer}m c ON t.building_id = c.building_id"
 
-    levels = list(dict.fromkeys([geo_level, sub_geo_level]))
+    # Every code column the overlay carries, not just the two Merge aggregates
+    # at. A module can run at a coarser level than Merge (T3 per region, Merge
+    # per LSOA), and `attach_criterion_status` looks its codes up by the level
+    # the module recorded — dropping the coarser columns here made every
+    # building in such a run read as `incomplete`.
+    overlay_levels = [c for c in sedona.table("boundaries_buildings_overlay").columns if c != "building_id"]
+    levels = list(dict.fromkeys([geo_level, sub_geo_level, *overlay_levels]))
     level_sel = ", ".join(f"o.{c}" for c in levels)
     buildings_df = sedona.sql(f"""
         SELECT DISTINCT t.building_id, {level_sel}{tree_sel}, t.{distance_col}{canopy_sel}
@@ -633,6 +680,7 @@ def compute_compliance(
         dggs=dggs, dggs_resolution=dggs_resolution,
         null_distance_fails=null_distance_fails,
     )
+    evaluated = mask_flags_by_status(evaluated, distance_col, by_metric)
 
     db_dir = Path(cfg.output.base_dir) / "database"
     write_rule_parquet(evaluated, db_dir / f"{out_name}.parquet", {
@@ -728,7 +776,7 @@ def merge_t30_and_spectral(sedona: SparkSession, geo_level: str, sub_geo_level: 
 
 
 def merge_t3_and_t300(
-    sedona: SparkSession, t3_buffer_lst: list[int], zero_fill_buffers: set[int] | None = None,
+    sedona: SparkSession, t3_buffer_lst: list[int], zero_fill_regions: dict[int, "ZeroFillLicence"] | None = None,
 ) -> DataFrame:
     """One row per eligible building, with its T300 distances and T3 tree counts.
 
@@ -754,48 +802,102 @@ def merge_t3_and_t300(
     building appeared in the output depended on which optional attributes the
     buildings dataset happened to carry.
 
-    `zero_fill_buffers` names the buffers whose absent tree counts are a
-    measurement of zero, as `merge.warn_on_unlicensed_zero_fill` determines from
-    each run's recorded `query_method`. A buffer left out keeps its nulls: under
-    the default `sql` join T3 writes every building with `tree_count = 0`, so an
-    absent building is an identifier mismatch and filling it would invent a
-    measurement. Defaults to filling none, because nothing may be filled on the
-    strength of an assumption.
+    `zero_fill_regions` maps a buffer to the regions whose absent tree counts
+    are a measurement of zero — a `ZeroFillLicence` of the level column to look
+    up and the codes that buffer's run finished, as
+    `merge.zero_fill_licences` reads them from the manifests. A buffer left out,
+    or a region left out of its codes, keeps its nulls: under the default `sql`
+    join T3 writes every building with `tree_count = 0`, so an absent building
+    is an identifier mismatch and filling it would invent a measurement.
+    Defaults to filling none, because nothing may be filled on the strength of
+    an assumption.
     """
-    zero_fill_buffers = set() if zero_fill_buffers is None else set(zero_fill_buffers)
+    licences = dict(zero_fill_regions or {})
     extra_cols = [c for c in ("distance_water", "map_use", "building_area") if c in sedona.table("buildings").columns]
     extra_sel = "".join(f", b.{c}" for c in extra_cols)
-    bldg_join = "LEFT JOIN buildings b ON o.building_id = b.building_id" if extra_cols else ""
+    # Join keys are compared as strings. `merge_output_csv` forces building_id to
+    # StringType in the module parquets while the overlay keeps whatever dtype
+    # the buildings file had, and Spark resolves `long = string` by casting both
+    # to double — which collides for ids above 2^53 and cross-joins them.
+    bldg_join = (
+        "LEFT JOIN buildings b ON CAST(o.building_id AS STRING) = CAST(b.building_id AS STRING)"
+        if extra_cols else ""
+    )
     # Geo codes come from the overlay, which has one for every building. Taking
     # them from T300 (as `t300.*` did) left them null for any building T300 did
     # not reach, which would then aggregate into a null unit instead of its own.
     overlay_cols = [c for c in sedona.table("boundaries_buildings_overlay").columns if c != "building_id"]
     overlay_sel = "".join(f", o.{c}" for c in overlay_cols)
+    # Spark resolves names case-insensitively, so a `t300` column differing only
+    # in case would survive the exclusion below and make the reference ambiguous.
+    overlay_lower = {c.lower() for c in overlay_cols}
     # Every column T300 measured, minus the join key and anything the overlay
     # already supplies. Named rather than `t300.*` because the row set no longer
     # comes from T300.
     t300_sel = "".join(
         f", t300.{c}" for c in sedona.table("t300").columns
-        if c != "building_id" and c not in overlay_cols
+        if c.lower() != "building_id" and c.lower() not in overlay_lower
     )
-    tree_sel = "".join(f", t3_{b}m.tree_count_{b}m" for b in t3_buffer_lst)
+    tree_sel = "".join(_tree_count_select(b, licences.get(b)) for b in t3_buffer_lst)
     joins = "\n".join([
-        f"LEFT JOIN t3_{b}m ON o.building_id = t3_{b}m.building_id"
+        f"LEFT JOIN t3_{b}m ON CAST(o.building_id AS STRING) = CAST(t3_{b}m.building_id AS STRING)"
         for b in t3_buffer_lst
     ])
     query = f"""
-    SELECT o.building_id{overlay_sel}{t300_sel}{extra_sel}{tree_sel}
+    SELECT o.building_id{overlay_sel}{t300_sel}{extra_sel}{tree_sel},
+           t300.building_id IS NOT NULL AS t300_reached
     FROM boundaries_buildings_overlay o
-    LEFT JOIN t300 ON o.building_id = t300.building_id
+    LEFT JOIN t300 ON CAST(o.building_id AS STRING) = CAST(t300.building_id AS STRING)
     {bldg_join}
     {joins}
     """
     t3_300 = sedona.sql(query)
-    fillable = [b for b in t3_buffer_lst if b in zero_fill_buffers]
-    if fillable:
-        t3_300 = t3_300.fillna({f"tree_count_{b}m": 0 for b in fillable})
     t3_300.createOrReplaceTempView("t3_300")
+    _warn_on_duplicate_buildings(sedona)
     return t3_300
+
+
+def _tree_count_select(buffer: int, licence) -> str:
+    """SELECT fragment for one buffer's tree count, filling only licensed regions.
+
+    An absent building is a measured zero only where the run both used a join
+    that omits zero-tree buildings *and* finished that building's region. A
+    whole-run licence filled the regions the run failed on too, and — once the
+    row set came from the overlay rather than from T300 — every region the run
+    never attempted, publishing zeros across an unrun city.
+    """
+    col = f"tree_count_{buffer}m"
+    if licence is None or not licence.codes:
+        return f", t3_{buffer}m.{col}"
+    codes = ", ".join(sql_str(c) for c in sorted(licence.codes))
+    return (
+        f", CASE WHEN CAST(o.{licence.level} AS STRING) IN ({codes})"
+        f" THEN COALESCE(t3_{buffer}m.{col}, 0) ELSE t3_{buffer}m.{col} END AS {col}"
+    )
+
+
+def _warn_on_duplicate_buildings(sedona: SparkSession) -> int:
+    """Warn if `t3_300` holds a building more than once, and say by how much.
+
+    The overlay leads and holds one row per building, so a duplicate can only
+    come from a joined table: a `buildings` file with repeated ids, or module
+    CSVs consolidated from runs at two different geo levels (both
+    `T300_<district>.csv` and `T300_<region>.csv` left in the directory). Those
+    rows then double-weight every unit average. Until this change the `SELECT
+    DISTINCT` in `aggregate_t3_300_by_boundaries` collapsed identical duplicates
+    on census runs and hid the problem; leading with the overlay takes that
+    branch out of the pipeline, so the condition is reported instead.
+    """
+    row = sedona.sql("SELECT COUNT(*) AS n, COUNT(DISTINCT building_id) AS d FROM t3_300").collect()[0]
+    extra = row["n"] - row["d"]
+    if extra:
+        logger.warning(
+            f"t3_300 holds {row['n']} rows for {row['d']} buildings ({extra} duplicates). "
+            "A joined table repeats a building_id — check for duplicate ids in buildings.parquet, or for "
+            "per-region CSVs from two different --geo_level runs left in the same module directory. "
+            "Unit averages double-weight those buildings."
+        )
+    return extra
 
 
 def aggregate_t3_300_by_boundaries(sedona: SparkSession, geo_level: str, t3_buffer_lst: list[int]) -> DataFrame:
@@ -818,12 +920,22 @@ def aggregate_t3_300_by_boundaries(sedona: SparkSession, geo_level: str, t3_buff
         ",\n    ROUND(AVG(distance_water), 2) as water_distance"
         if "distance_water" in t3_300_boundaries.columns else ""
     )
+    # A unit earns a row here only if T300 reached at least one of its
+    # buildings, which is what this table meant before the per-building row set
+    # came from the overlay. Without it a unit no module ever ran on arrives
+    # with every average null, `merge_all` admits it as `has_buildings`, and
+    # `fill_unit_counts` publishes total_trees = 0 for a unit nothing measured.
+    # Counting eligible-but-unmeasured units is a separate column, not a row.
+    having = (
+        "\n    HAVING SUM(CASE WHEN t300_reached THEN 1 ELSE 0 END) > 0"
+        if "t300_reached" in t3_300_boundaries.columns else ""
+    )
     t3_300_agg = sedona.sql(f"""
     SELECT {geo_level}{avg_tree_sel},
     ROUND(AVG(distance_manhattan), 2) as park_distance_manhattan,
     ROUND(AVG(distance_euclidean), 2) as park_distance_euclidean{water_col}
     FROM t3_300_boundaries
-    GROUP BY {geo_level}
+    GROUP BY {geo_level}{having}
     """)
     t3_300_agg.createOrReplaceTempView("t3_300_agg")
     return t3_300_agg
@@ -870,31 +982,57 @@ def merge_all(
     return result
 
 
-def fill_unit_counts(
-    result_df: pd.DataFrame, t3_buffer_lst: list[int], zero_fill_buffers: set[int] | None = None,
-) -> pd.DataFrame:
-    """Zero-fill counts that are missing because they are zero, and drop merge_all's has_buildings marker.
+def fill_unit_counts(result_df: pd.DataFrame, t3_buffer_lst: list[int]) -> pd.DataFrame:
+    """Zero-fill total_trees where it is missing because it is zero, and drop merge_all's has_buildings marker.
 
-    Units with no tree at all are absent from Tree_count's CSVs (total_trees = 0);
-    the mean trees per building is 0 where the unit has buildings and stays
-    null where it has none.
+    Units with no tree at all are absent from Tree_count's CSVs, so a null
+    total_trees there is a measured zero. `t3_buffer_lst` is accepted for a
+    stable signature and no longer used: the per-buffer tree means are not
+    filled here at all.
 
-    `zero_fill_buffers` gates the per-buffer T3 means for the same reason it
-    gates `merge_t3_and_t300`: a mean over counts that were filled rather than
-    measured is not a mean of anything. `total_trees` is not gated — Tree_count
-    omits a unit only when it holds no tree, which is a measurement.
+    They used to be. The fill now happens per building in `merge_t3_and_t300`,
+    where the licence can be checked against the region the building is in, and
+    the unit mean follows from the filled building values. Repeating it here
+    would fill the mean of a unit whose region was never measured, which is
+    exactly what the per-region licence exists to prevent.
     """
-    zero_fill_buffers = set() if zero_fill_buffers is None else set(zero_fill_buffers)
     result_df = result_df.copy()
     result_df["total_trees"] = result_df["total_trees"].fillna(0).astype("int64")
-    has_buildings = result_df.pop("has_buildings").astype(bool)
-    tree_cols = [
-        c for c in (f"tree_count_{b}m" for b in t3_buffer_lst if b in zero_fill_buffers)
-        if c in result_df.columns
-    ]
-    if tree_cols:
-        result_df.loc[has_buildings, tree_cols] = result_df.loc[has_buildings, tree_cols].fillna(0)
+    result_df.pop("has_buildings")
     return result_df
+
+
+#: The regions one T3 buffer's run licenses reading an absent building as a
+#: measured zero: the overlay column holding its codes, and the codes it
+#: finished. Both are needed — the codes alone do not say what they are codes of.
+ZeroFillLicence = namedtuple("ZeroFillLicence", "level codes")
+
+
+def zero_fill_licences(
+    base_dir: Path, t3_buffer_lst: list[int], overlay_cols: set[str],
+) -> dict[int, ZeroFillLicence]:
+    """Per buffer, the regions whose absent tree counts may be read as zero.
+
+    A buffer earns a licence only if its run used a join that omits zero-tree
+    buildings (`query_method="rdd"`), recorded a geo level the overlay carries,
+    and finished at least one region — and then only for the regions it finished.
+    Everything else is left out, so `merge_t3_and_t300` leaves those counts null.
+    """
+    licences = {}
+    for buffer in t3_buffer_lst:
+        status = read_module_status(base_dir / "T3", f"{buffer}m")
+        if status.query_method != SPARSE_QUERY_METHOD:
+            continue
+        if not status.geo_level or status.geo_level not in overlay_cols:
+            logger.warning(
+                f"T3 ({buffer}m) ran with query_method={SPARSE_QUERY_METHOD!r}, which omits the buildings it "
+                f"measured as zero, but it recorded geo_level={status.geo_level!r}, which is not a column of the "
+                "buildings overlay. Its absent counts are left null rather than filled for regions that cannot "
+                "be identified."
+            )
+            continue
+        licences[buffer] = ZeroFillLicence(status.geo_level, frozenset(status.succeeded))
+    return licences
 
 
 def warn_on_unlicensed_zero_fill(base_dir: Path, t3_buffer_lst: list[int]) -> list[int]:
@@ -967,14 +1105,15 @@ def process_data(
     logger.info("Starting merge pipeline")
 
     tables = read_parquet_files(sedona, cfg, t3_buffer_lst, dggs=dggs, dggs_resolution=dggs_resolution)
-    unlicensed = warn_on_unlicensed_zero_fill(Path(cfg.output.base_dir), t3_buffer_lst)
-    zero_fill_buffers = {b for b in t3_buffer_lst if b not in unlicensed}
+    warn_on_unlicensed_zero_fill(Path(cfg.output.base_dir), t3_buffer_lst)
+    overlay_cols = set(sedona.table("boundaries_buildings_overlay").columns)
+    zero_fill_regions = zero_fill_licences(Path(cfg.output.base_dir), t3_buffer_lst, overlay_cols)
     try:
         aggregate_t30(sedona, geo_level, sub_geo_level)
         aggregate_t30_buildings(sedona, geo_level, tables["t30_buildings_buffers"])
         aggregate_tree_count(sedona, geo_level, sub_geo_level)
         merge_t30_and_spectral(sedona, geo_level, sub_geo_level, tables["has_spectral"])
-        merge_t3_and_t300(sedona, t3_buffer_lst, zero_fill_buffers)
+        merge_t3_and_t300(sedona, t3_buffer_lst, zero_fill_regions)
         aggregate_t3_300_by_boundaries(sedona, geo_level, t3_buffer_lst)
         aggregate_visibility(sedona, geo_level, tables["visibility_buffers"])
         compute_compliance(
@@ -986,7 +1125,7 @@ def process_data(
         )
         result_sdf = merge_all(sedona, geo_level, tables["t30_buildings_buffers"], tables["visibility_buffers"])
 
-        result_df = fill_unit_counts(result_sdf.toPandas(), t3_buffer_lst, zero_fill_buffers)
+        result_df = fill_unit_counts(result_sdf.toPandas(), t3_buffer_lst)
         tree_cols = [f"tree_count_{b}m" for b in t3_buffer_lst]
 
         leading = [geo_level, "total_trees"] + tree_cols + ["canopy_cover"] + [

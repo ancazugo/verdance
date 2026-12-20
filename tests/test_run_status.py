@@ -1,5 +1,7 @@
 """Corroborating a module's recorded run against the outputs it describes."""
 
+from pathlib import Path
+
 import pytest
 
 from verdance.utils.manifest import FAILED, INCOMPLETE, MEASURED, read_module_status, write_run_manifest
@@ -208,3 +210,15 @@ def test_merge_warns_for_a_module_with_no_manifest(tmp_path):
     (tmp_path / "T3").mkdir()
 
     assert warn_on_unlicensed_zero_fill(tmp_path, [50]) == [50]
+
+
+def test_a_float_geo_code_finds_the_file_the_module_wrote():
+    """`status_for` normalises a code; the output path has to agree.
+
+    Census codes arrive as float64 whenever the overlay carries numeric codes
+    and any one of them is null, so a finished region was looked for at
+    `T300_1001.0.csv` while the module had written `T300_1001.csv` — and the
+    region was reported as one whose output had gone.
+    """
+    assert region_output_path(Path("/tmp/x"), "T300", 1001.0).name == "T300_1001.csv"
+    assert region_output_path(Path("/tmp/x"), "T3", 1001.0, 50).name == "T3_1001_50m.csv"
