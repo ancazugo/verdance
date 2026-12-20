@@ -1,5 +1,7 @@
 """Corroborating a module's recorded run against the outputs it describes."""
 
+from pathlib import Path
+
 import pytest
 
 from verdance.utils.manifest import FAILED, INCOMPLETE, MEASURED, read_module_status, write_run_manifest
@@ -156,11 +158,32 @@ def test_unrecorded_query_method_may_not_zero_fill(tmp_path):
 
 def test_no_other_module_licenses_zero_filling(tmp_path):
     """None of them is known to omit a row it measured."""
-    for process in ("T30", "T300", "Tree_count"):
+    for process in ("T30", "T300"):
         status = _finished(tmp_path, process, ["A"], query_method="rdd")
         _write_output(tmp_path, process, "A")
 
         assert region_evidence(status, tmp_path, process, "A").may_read_absent_as_zero is False
+
+
+def test_tree_count_always_licenses_zero_filling(tmp_path):
+    """`count_trees_rdd` joins inner-join by construction, so a unit holding no
+    tree is absent from the output rather than written as a zero — and unlike
+    T3 there is no query_method that would write one. Without this, every unit
+    Tree_count found no tree in read as unmeasured."""
+    status = _finished(tmp_path, "Tree_count", ["A"], query_method=None)
+    _write_output(tmp_path, "Tree_count", "A")
+
+    assert region_evidence(status, tmp_path, "Tree_count", "A").may_read_absent_as_zero is True
+
+
+def test_tree_count_licenses_nothing_for_a_region_whose_output_has_gone(tmp_path):
+    """The manifest's word is not enough for Tree_count either."""
+    status = _finished(tmp_path, "Tree_count", ["A"])
+
+    evidence = region_evidence(status, tmp_path, "Tree_count", "A")
+
+    assert evidence.status == INCOMPLETE
+    assert evidence.may_read_absent_as_zero is False
 
 
 def test_zero_fill_needs_the_output_as_well_as_the_method(tmp_path):
@@ -208,3 +231,15 @@ def test_merge_warns_for_a_module_with_no_manifest(tmp_path):
     (tmp_path / "T3").mkdir()
 
     assert warn_on_unlicensed_zero_fill(tmp_path, [50]) == [50]
+
+
+def test_a_float_geo_code_finds_the_file_the_module_wrote():
+    """`status_for` normalises a code; the output path has to agree.
+
+    Census codes arrive as float64 whenever the overlay carries numeric codes
+    and any one of them is null, so a finished region was looked for at
+    `T300_1001.0.csv` while the module had written `T300_1001.csv` — and the
+    region was reported as one whose output had gone.
+    """
+    assert region_output_path(Path("/tmp/x"), "T300", 1001.0).name == "T300_1001.csv"
+    assert region_output_path(Path("/tmp/x"), "T3", 1001.0, 50).name == "T3_1001_50m.csv"

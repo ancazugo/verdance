@@ -36,12 +36,19 @@ def region_output_path(output_dir: Path, process: str, geo_code, buffer: int | N
     set that keys their manifests, imported rather than restated so the two
     cannot drift — stating that rule twice is what produced the
     `_manifest_100m.json` regression.
+
+    The code is normalised exactly as `ModuleStatus.status_for` normalises it.
+    Interpolating it raw made a float64 `1001.0` look for `T300_1001.0.csv`
+    while the module had written `T300_1001.csv`, so a finished region was
+    reported as one whose output had gone. Census codes reach here as floats
+    whenever the overlay carries numeric codes and any of them is null.
     """
+    code = _code_str(geo_code)
     if process in BUFFERED_PROCESSES:
         if buffer is None:
             raise ValueError(f"{process} writes per-buffer outputs, so a buffer is required")
-        return Path(output_dir) / f"{process}_{geo_code}_{buffer}m.csv"
-    return Path(output_dir) / f"{process}_{geo_code}.csv"
+        return Path(output_dir) / f"{process}_{code}_{buffer}m.csv"
+    return Path(output_dir) / f"{process}_{code}.csv"
 
 
 @dataclass(frozen=True)
@@ -99,11 +106,18 @@ def region_evidence(
 def _absent_means_zero(status: ModuleStatus, process: str) -> bool:
     """Whether this module omits rows it measured as zero, rather than writing them.
 
-    Only T3 has a defined answer, and only when the run recorded which join it
-    used. Every other process returns False: none of them is known to leave out
-    a row it measured, so an absent row there is a missing observation and
-    filling it would invent one.
+    Two modules do. Tree_count always does: it counts through
+    `utils.sedona_rdd.count_trees_rdd`, whose join is inner-join by
+    construction, so a unit containing no tree is absent from its output rather
+    than written as a zero — it has no `query_method` alternative that would
+    write one. T3 does only when the run recorded that it used the sparse join.
+
+    Every other process returns False: none of them is known to leave out a row
+    it measured, so an absent row there is a missing observation and filling it
+    would invent one.
     """
+    if process == "Tree_count":
+        return True
     if process != "T3":
         return False
     if status.query_method is None:
