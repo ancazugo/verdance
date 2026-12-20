@@ -7,7 +7,7 @@
 - Only `master` and `gh-pages` exist locally and on `origin`. The superseded release branch is kept as the local tag `archive/release-0.4.0-superseded` (`806ca9a`) and nowhere else — delete it once you are sure nothing on it is wanted.
 - Docs are deployed; <https://sdgresearch.github.io/verdance/> serves 200.
 - The worldwide 3-30-300 review plan is at [docs/superpowers/plans/2026-11-28-global-3-30-300-review.md](docs/superpowers/plans/2026-11-28-global-3-30-300-review.md). Section 1 of 9 is most of the way done; the remaining eight sections and independent field validation are pending.
-- Local verification on this HPC: `pytest` 512 passed, `ruff check .` clean, `mkdocs build --strict` clean.
+- Local verification on this HPC: `pytest` 513 passed, `ruff check .` clean, `mkdocs build --strict` clean.
 
 ## What's broken / watch out for
 
@@ -27,7 +27,7 @@
 
 ## Next steps
 
-1. **The join rewrite is on `feat/plan-1-join-rewrite`, reviewed three times.** Round one found six defects, round two seven, round three seven more — four of those in round two's own fixes, including a per-metric flag mask that wiped Visibility's flag when T3 failed, and a `MAX` that should have been `MIN`. The round-two revert was the important one: the `CAST(... AS STRING)` join keys were written against a 2^53 collision Spark does not produce, and broke the join outright for a DoubleType `building_id`. The reviewer confirmed both points by probe and conceded its original claim. The branch is ready to merge; what is left is recorded above as known-unfixed, not pending.
+1. **The join rewrite is on `feat/plan-1-join-rewrite`, with a PR open into `sdgresearch/verdance`, reviewed four times.** Round one found six defects, round two seven, round three seven more — four of those in round two's own fixes, including a per-metric flag mask that wiped Visibility's flag when T3 failed, and a `MAX` that should have been `MIN`. Round four found no regressions and no merge blockers. The round-two revert was the important one: the `CAST(... AS STRING)` join keys were written against a 2^53 collision Spark does not produce, and broke the join outright for a DoubleType `building_id`. The reviewer confirmed both points by probe and conceded its original claim. Merge it; what is left is recorded above as known-unfixed, not pending.
 2. Then the rest of plan item 1: eligible/evaluated/pass/fail/unknown summary counts, denominator labelling in the exports and the map, a detectable partial-run outcome for automated callers, and the two-district acceptance fixture.
 3. Implement the T30 heightless-crown decision: mark the unit `incomplete` and record the share of crowns with no recorded height.
 4. Give the Overture reader a test with a mocked `record_batch_reader` — nothing exercises that path today.

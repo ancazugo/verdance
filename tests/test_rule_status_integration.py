@@ -199,3 +199,39 @@ def test_a_failed_t3_does_not_wipe_the_visibility_flag(spark, tmp_path):
     assert pd.isna(out.loc["b", "meets_3_proximity"]), "T3 failed on V, so its own count publishes no flag"
     assert bool(out.loc["b", "meets_3_visibility"]), "Visibility succeeded on V and is not T3's to wipe"
     assert bool(out.loc["b", "meets_3_30_300_visibility"])
+
+
+def test_a_failed_visibility_does_not_wipe_the_proximity_flag(spark, tmp_path):
+    """The same masking, with the rule metric the other way round.
+
+    `mask_flags_by_status` picks the one flag to mask from `source.process`:
+    `"Visibility" -> visibility, else proximity`. The proximity direction was
+    covered; this is the mirror, where Visibility is the rule metric and the
+    module that failed, and T3's own count must survive it. Without the
+    `source.process` check both directions wipe both flags.
+    """
+    _view(spark, "t3_300", pd.DataFrame({
+        "building_id": ["a", "b"], "tree_count_50m": [5, 5],
+        "distance_euclidean": [100.0, 100.0],
+    }))
+    _view(spark, "boundaries_buildings_overlay", pd.DataFrame({
+        "building_id": ["a", "b"], "unit": ["U", "V"],
+    }))
+    _view(spark, "t30", pd.DataFrame({"unit": ["U", "V"], "canopy_cover": [40.0, 40.0]}))
+    _view(spark, "visibility_50m", pd.DataFrame({
+        "building_id": ["a", "b"], "visible_trees": [7, 7], "candidate_trees": [9, 9],
+    }))
+    _run(tmp_path, "T3", geo_level="unit", succeeded=["U", "V"], query_method="sql", buffer=50)
+    _run(tmp_path, "T300", geo_level="unit", succeeded=["U", "V"])
+    _run(tmp_path, "Visibility", geo_level="unit", succeeded=["U"], failed=["V"], buffer=50)
+
+    compute_compliance(
+        spark, _cfg(tmp_path, ["unit"]), "unit", "unit", [50], [], rule_t3_buffer=50,
+        rule_t3_metric="visibility", visibility_buffers=[50],
+    )
+    out = pd.read_parquet(tmp_path / "database" / "T3_30_300_buildings.parquet").set_index("building_id")
+
+    assert pd.isna(out.loc["b", "meets_3_visibility"]), "Visibility failed on V, so it publishes no flag"
+    assert bool(out.loc["b", "meets_3_proximity"]), "T3 succeeded on V and is not Visibility's to wipe"
+    assert pd.isna(out.loc["b", "meets_3_30_300_visibility"])
+    assert bool(out.loc["b", "meets_3_30_300_proximity"])
