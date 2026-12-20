@@ -11,12 +11,22 @@ of what actually completed.
 import json
 import os
 import threading
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from datetime import datetime, timezone
 from hashlib import sha1
 from pathlib import Path
 
 from loguru import logger
+
+# Processing status of one criterion for one building or unit. `measured` is the
+# only value that may be read as an observation; the other three say why there is
+# no observation, so a reader never mistakes an unknown for a zero.
+MEASURED = "measured"
+UNREACHABLE = "unreachable"
+INCOMPLETE = "incomplete"
+FAILED = "failed"
+
+STATUSES = (MEASURED, UNREACHABLE, INCOMPLETE, FAILED)
 
 
 def config_hash(cfg) -> str:
@@ -138,3 +148,76 @@ def warn_on_incomplete_runs(base_dir: Path, module_dirs: dict[str, Path]) -> lis
                 "Re-run that module before trusting the output."
             )
     return incomplete
+
+
+@dataclass(frozen=True)
+class ModuleStatus:
+    """What a module's last run did to each geo code, as its manifest recorded it.
+
+    `recorded` is False when no manifest was found at all — a module that ran
+    before manifests existed, or never ran. That is deliberately not the same as
+    an empty manifest: without a record we cannot claim a region completed, so
+    every code reads as `INCOMPLETE` and nothing is zero-filled on its behalf.
+    """
+
+    succeeded: frozenset[str]
+    failed: frozenset[str]
+    attempted: frozenset[str]
+    recorded: bool
+
+    def status_for(self, geo_code) -> str:
+        """`MEASURED`, `FAILED` or `INCOMPLETE` for one geo code.
+
+        `MEASURED` means only that the region finished — whether a particular
+        building then has a value is a separate question, and the caller
+        resolves an absent value on a finished region into a true zero or an
+        `UNREACHABLE`.
+        """
+        if not self.recorded:
+            return INCOMPLETE
+        code = str(geo_code)
+        if code in self.failed:
+            return FAILED
+        if code in self.succeeded:
+            return MEASURED
+        # Attempted but neither recorded as finished nor as failed: the run was
+        # cut short (killed, out of memory) after the attempt was logged.
+        return INCOMPLETE
+
+    def completed(self, geo_code) -> bool:
+        """True when this region finished, so its absent values are real zeros."""
+        return self.status_for(geo_code) == MEASURED
+
+
+#: A module whose manifest is missing entirely — nothing is known, nothing is filled.
+UNRECORDED = ModuleStatus(frozenset(), frozenset(), frozenset(), recorded=False)
+
+
+def read_module_status(output_dir: Path) -> ModuleStatus:
+    """Read one module's manifest into a `ModuleStatus`.
+
+    A manifest that exists but lists no codes still counts as recorded: the
+    module ran and attempted nothing, which is a fact, unlike a missing file.
+    """
+    manifest = read_run_manifest(output_dir)
+    if manifest is None:
+        return UNRECORDED
+
+    def codes(key: str) -> frozenset[str]:
+        value = manifest.get(key) or []
+        if not isinstance(value, (list, tuple, set)):
+            logger.warning(f"Manifest {output_dir}/_manifest.json has a non-list '{key}' — ignoring it")
+            return frozenset()
+        return frozenset(str(c) for c in value)
+
+    succeeded = codes("succeeded")
+    failed = codes("failed")
+    attempted = codes("attempted") | succeeded | failed
+    # A code in both lists is contradictory; treat it as failed, the safer read.
+    succeeded -= failed
+    return ModuleStatus(succeeded, failed, attempted, recorded=True)
+
+
+def read_module_statuses(module_dirs: dict[str, Path]) -> dict[str, ModuleStatus]:
+    """`read_module_status` for each named module directory."""
+    return {name: read_module_status(directory) for name, directory in module_dirs.items()}
