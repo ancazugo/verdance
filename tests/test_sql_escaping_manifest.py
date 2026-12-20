@@ -1,6 +1,8 @@
 """SQL literal escaping (quotes in census codes) and per-module run manifests."""
 
 
+import json
+
 import pandas as pd
 
 from verdance.utils.data_processing import sql_str
@@ -150,3 +152,21 @@ def test_read_module_statuses_keeps_modules_independent(tmp_path):
 
     assert statuses["T3"].status_for("B") == MEASURED
     assert statuses["T300"].status_for("B") == FAILED
+
+
+def test_malformed_manifest_lists_are_ignored_not_trusted(tmp_path):
+    """A non-list `succeeded` must not crash, and must not vouch for any region.
+
+    Covers the guard in read_module_status: a hand-edited or truncated manifest
+    degrades to "nothing is known", never to a silent measured zero.
+    """
+    (tmp_path / "_manifest.json").write_text(
+        json.dumps({"process": "t3", "succeeded": "A", "failed": None, "attempted": ["A"]})
+    )
+    status = read_module_status(tmp_path)
+
+    # Recorded, because the file exists and parsed — but it proves nothing.
+    assert status.recorded is True
+    assert status.succeeded == frozenset()
+    assert status.status_for("A") == INCOMPLETE
+    assert status.completed("A") is False
