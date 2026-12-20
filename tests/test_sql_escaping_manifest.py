@@ -154,19 +154,84 @@ def test_read_module_statuses_keeps_modules_independent(tmp_path):
     assert statuses["T300"].status_for("B") == FAILED
 
 
-def test_malformed_manifest_lists_are_ignored_not_trusted(tmp_path):
-    """A non-list `succeeded` must not crash, and must not vouch for any region.
+def test_malformed_failed_list_does_not_vouch_for_the_region(tmp_path):
+    """A corrupt `failed` field must not promote a failed region to MEASURED.
 
-    Covers the guard in read_module_status: a hand-edited or truncated manifest
-    degrades to "nothing is known", never to a silent measured zero.
+    Regression: `codes()` used to return an empty set for an unparseable field.
+    For `failed` that failed *open* — the codes stayed in `succeeded`, so
+    status_for returned MEASURED and licensed zero-filling for a region that had
+    actually failed. An unparseable manifest must prove nothing at all.
     """
     (tmp_path / "_manifest.json").write_text(
-        json.dumps({"process": "t3", "succeeded": "A", "failed": None, "attempted": ["A"]})
+        json.dumps({"process": "T3", "n_failed": 1, "succeeded": ["A", "B"], "failed": "B", "attempted": ["A", "B"]})
     )
     status = read_module_status(tmp_path)
 
-    # Recorded, because the file exists and parsed — but it proves nothing.
-    assert status.recorded is True
-    assert status.succeeded == frozenset()
-    assert status.status_for("A") == INCOMPLETE
+    assert status.recorded is False
+    assert status.status_for("B") == INCOMPLETE
+    assert status.completed("B") is False
+    # The region that really did succeed is not trusted either: one bad field
+    # makes the whole file unusable, which is the safe reading.
     assert status.completed("A") is False
+
+
+def test_malformed_succeeded_list_is_also_distrusted(tmp_path):
+    """The same rule in the direction that already failed safe."""
+    (tmp_path / "_manifest.json").write_text(
+        json.dumps({"process": "t3", "succeeded": "A", "failed": [], "attempted": ["A"]})
+    )
+    status = read_module_status(tmp_path)
+
+    assert status.recorded is False
+    assert status.status_for("A") == INCOMPLETE
+
+
+def test_failed_as_a_mapping_is_distrusted(tmp_path):
+    """A plausible future schema change (failed -> {code: reason}) must not fail open."""
+    (tmp_path / "_manifest.json").write_text(
+        json.dumps({"process": "t3", "succeeded": ["A", "B"], "failed": {"B": "OOM"}, "attempted": ["A", "B"]})
+    )
+    status = read_module_status(tmp_path)
+
+    assert status.recorded is False
+    assert status.completed("B") is False
+
+
+def test_non_scalar_code_entries_are_distrusted(tmp_path):
+    (tmp_path / "_manifest.json").write_text(
+        json.dumps({"process": "t3", "succeeded": ["A", {"code": "B"}], "failed": [], "attempted": ["A", "B"]})
+    )
+    assert read_module_status(tmp_path).recorded is False
+
+
+def test_count_disagreeing_with_its_list_is_distrusted(tmp_path):
+    """A truncated list is detectable only by its count; nothing else catches it."""
+    (tmp_path / "_manifest.json").write_text(
+        json.dumps({"process": "t3", "n_failed": 2, "succeeded": ["A"], "failed": [], "attempted": ["A", "B", "C"]})
+    )
+    status = read_module_status(tmp_path)
+
+    assert status.recorded is False
+    assert status.completed("A") is False
+
+
+def test_duplicate_codes_do_not_distrust_a_valid_manifest(tmp_path):
+    """The count check compares raw list length, so a repeated code is tolerated."""
+    (tmp_path / "_manifest.json").write_text(
+        json.dumps({"process": "t3", "n_succeeded": 3, "n_failed": 0, "n_attempted": 3,
+                    "succeeded": ["A", "A", "B"], "failed": [], "attempted": ["A", "A", "B"]})
+    )
+    status = read_module_status(tmp_path)
+
+    assert status.recorded is True
+    assert status.status_for("A") == MEASURED
+    assert status.status_for("B") == MEASURED
+
+
+def test_empty_dict_manifest_fails_closed(tmp_path):
+    """A manifest with no keys at all vouches for nothing."""
+    (tmp_path / "_manifest.json").write_text(json.dumps({}))
+    status = read_module_status(tmp_path)
+
+    assert status.completed("A") is False
+    assert status.status_for("A") == INCOMPLETE

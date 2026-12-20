@@ -180,12 +180,32 @@ class ModuleStatus:
             return FAILED
         if code in self.succeeded:
             return MEASURED
-        # Attempted but neither recorded as finished nor as failed: the run was
-        # cut short (killed, out of memory) after the attempt was logged.
+        # Listed as attempted but in neither result list. The writer cannot
+        # currently produce this: it records attempts only after the whole
+        # region loop finishes, so a killed run leaves the *previous* manifest
+        # in place rather than a half-written one. Handled anyway, because a
+        # hand-edited or future incrementally-written manifest can show it.
         return INCOMPLETE
 
     def completed(self, geo_code) -> bool:
-        """True when this region finished, so its absent values are real zeros."""
+        """True when this region's last recorded run finished.
+
+        Necessary but *not* sufficient for reading an absent value as a real
+        zero, and callers must not use it alone for that. Three things it does
+        not establish:
+
+        - **Which outputs exist.** Nothing here corroborates the manifest
+          against the files it describes, so a deleted or truncated CSV in a
+          finished region still reads as finished.
+        - **Whether absent rows are meaningful.** T3's default `query_method`
+          is `sql`, which returns every building with `tree_count = 0`; only
+          the `rdd` path omits buildings with no tree in range. So in the
+          default mode an absent building is an ID or join mismatch, not a
+          measured zero. This type does not record `query_method`.
+        - **Coverage.** A region can finish with most of its canopy raster as
+          nodata, or with crowns of unknown height, and still be recorded as
+          succeeded.
+        """
         return self.status_for(geo_code) == MEASURED
 
 
@@ -203,16 +223,53 @@ def read_module_status(output_dir: Path) -> ModuleStatus:
     if manifest is None:
         return UNRECORDED
 
-    def codes(key: str) -> frozenset[str]:
-        value = manifest.get(key) or []
-        if not isinstance(value, (list, tuple, set)):
-            logger.warning(f"Manifest {output_dir}/_manifest.json has a non-list '{key}' — ignoring it")
-            return frozenset()
-        return frozenset(str(c) for c in value)
+    path = Path(output_dir) / "_manifest.json"
 
-    succeeded = codes("succeeded")
-    failed = codes("failed")
-    attempted = codes("attempted") | succeeded | failed
+    def codes(key: str) -> frozenset[str] | None:
+        """The codes under `key`, or None when the field is unusable.
+
+        None propagates to UNRECORDED rather than to an empty set. Returning an
+        empty set here would fail *open* for `failed`: the codes would stay in
+        `succeeded`, so a region that failed would read as MEASURED and license
+        zero-filling. A manifest we cannot parse has to prove nothing at all.
+        """
+        value = manifest.get(key)
+        if value is None:
+            return frozenset()
+        if not isinstance(value, (list, tuple, set)):
+            logger.warning(f"Manifest {path} has a non-list '{key}' ({type(value).__name__}) — distrusting the whole file")
+            return None
+        out = set()
+        for code in value:
+            # bool is an int subclass, and a dict/list code means a different
+            # schema than the one this reads.
+            if isinstance(code, bool) or not isinstance(code, (str, int, float)):
+                logger.warning(f"Manifest {path} has a non-scalar entry in '{key}' ({code!r}) — distrusting the whole file")
+                return None
+            out.add(str(code))
+        return frozenset(out)
+
+    parsed = {key: codes(key) for key in ("succeeded", "failed", "attempted")}
+    if any(value is None for value in parsed.values()):
+        return UNRECORDED
+
+    succeeded, failed, attempted = parsed["succeeded"], parsed["failed"], parsed["attempted"]
+
+    # The counts are written from the same lists, so a disagreement means the
+    # file was truncated or hand-edited. Cheap integrity check, and the only
+    # signal that a list lost entries rather than being the wrong type.
+    for count_key, list_key in (("n_succeeded", "succeeded"), ("n_failed", "failed"), ("n_attempted", "attempted")):
+        expected = manifest.get(count_key)
+        # Against the raw list, not the deduplicated set: a manifest holding a
+        # duplicate code is odd but not corrupt, and must not distrust itself.
+        actual = len(manifest.get(list_key) or [])
+        if isinstance(expected, int) and not isinstance(expected, bool) and expected != actual:
+            logger.warning(
+                f"Manifest {path} says {count_key}={expected} but '{list_key}' holds {actual} — distrusting the whole file"
+            )
+            return UNRECORDED
+
+    attempted = attempted | succeeded | failed
     # A code in both lists is contradictory; treat it as failed, the safer read.
     succeeded -= failed
     return ModuleStatus(succeeded, failed, attempted, recorded=True)
