@@ -189,7 +189,10 @@ def run(
     write_run_manifest(
         output_dir, process, codes, [c for c in codes if c not in failed], failed,
         cfg=cfg, duration_s=time.time() - start,
-        extra={"geo_level": gl, "sub_geo_level": sgl, "buffer": buffer},
+        extra={
+            "geo_level": gl, "sub_geo_level": sgl, "buffer": buffer,
+            **({"query_method": query_method} if process == "T3" else {}),
+        },
         merge_existing=(geo_code is not None),
     )
     return results
