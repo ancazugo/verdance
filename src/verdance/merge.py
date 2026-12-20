@@ -10,6 +10,8 @@ Besides the per-unit means, the 3-30-300 rule is evaluated per building
 import re
 from pathlib import Path
 
+from collections import namedtuple
+
 import pandas as pd
 from loguru import logger
 from pyspark.sql.dataframe import DataFrame
@@ -18,8 +20,35 @@ from pyspark.sql.session import SparkSession
 from .config.schema import VerdanceConfig
 from .pipeline import build_buildings_overlay, ensure_dggs_files, unit_output_name
 from .utils.data_processing import save_temp_file
-from .utils.manifest import read_module_status, warn_on_incomplete_runs
-from .utils.run_status import SPARSE_QUERY_METHOD
+from .utils.manifest import (
+    INCOMPLETE,
+    MEASURED,
+    UNREACHABLE,
+    read_module_status,
+    warn_on_incomplete_runs,
+)
+from .utils.run_status import SPARSE_QUERY_METHOD, region_evidence
+
+
+def module_output_dirs(
+    base_dir: Path, dggs: str | None = None, dggs_resolution: int | None = None
+) -> dict[str, Path]:
+    """Directory holding each module's per-region CSVs and its manifest.
+
+    In DGGS mode the unit-level modules sit under grid-suffixed names so grid
+    and census-unit results coexist. Shared by the partial-run warning and the
+    per-criterion status columns, so the two cannot disagree about where a
+    module's record lives.
+    """
+    dirs = {
+        "T3": base_dir / "T3",
+        "T30_buildings": base_dir / "T30_buildings",
+        "Visibility": base_dir / "Visibility",
+        "Spectral": base_dir / "Spectral",
+    }
+    for module in ("T30", "T300", "Tree_count"):
+        dirs[module] = base_dir / unit_output_name(module, dggs, dggs_resolution)
+    return dirs
 
 
 def merge_output_csv(
@@ -39,14 +68,7 @@ def merge_output_csv(
 
     # Surface partial runs before consolidating: a module that failed on some
     # geo codes would otherwise merge cleanly into an under-reporting table
-    module_dirs = {
-        "T3": base / "T3",
-        "T30_buildings": base / "T30_buildings",
-        "Visibility": base / "Visibility",
-        "Spectral": base / "Spectral",
-    }
-    for module in ("T30", "T300", "Tree_count"):
-        module_dirs[module] = base / unit_output_name(module, dggs, dggs_resolution)
+    module_dirs = module_output_dirs(base, dggs, dggs_resolution)
     warn_on_incomplete_runs(base, module_dirs)
 
     # Columns that carry IDs or geo codes and must stay strings so leading zeros are never stripped
@@ -352,6 +374,145 @@ def evaluate_rule(
     return df
 
 
+#: One criterion of the rule: which module measured it, at which buffer, and
+#: which column of the per-building frame carries its value.
+CriterionSource = namedtuple("CriterionSource", "name process buffer value_col")
+
+
+def attach_criterion_status(
+    buildings_df: pd.DataFrame,
+    base_dir: Path,
+    sources: list[CriterionSource],
+    *,
+    dggs: str | None = None,
+    dggs_resolution: int | None = None,
+    null_distance_fails: bool = False,
+) -> pd.DataFrame:
+    """Add `<name>_status` and `<name>_evidence` beside each criterion's value.
+
+    The status says whether the value may be read as an observation, which the
+    value alone cannot: a zero can be a measurement, a filled placeholder, or a
+    building whose identifier failed to join, and all three look identical in
+    the column. Four values, from `utils.manifest`:
+
+    - `measured` — the region finished, its output is on disk, and a value is
+      present (or absent in a way the run licenses, i.e. a sparse `rdd` zero).
+    - `unreachable` — the region finished and genuinely found no park inside a
+      search buffer wide enough to settle the question.
+    - `incomplete` — the region was never attempted, was cut short, its output
+      has gone, or it finished but this building has no value for a reason the
+      run does not license reading as zero.
+    - `failed` — the module recorded this region as failed.
+
+    Each module is keyed by the geo level *it* ran at, taken from its own
+    manifest, because a module can run at a coarser level than Merge aggregates
+    at — looking a code up in the wrong column would report every region as
+    unattempted.
+    """
+    df = buildings_df.copy()
+    dirs = module_output_dirs(base_dir, dggs, dggs_resolution)
+
+    for source in sources:
+        status_col, evidence_col = f"{source.name}_status", f"{source.name}_evidence"
+        if source.value_col is None or source.value_col not in df.columns:
+            # No output for this criterion at all; evaluate_rule leaves its flag
+            # null, and the status says why rather than leaving a bare null.
+            df[status_col] = INCOMPLETE
+            df[evidence_col] = f"no {source.process} output for this criterion"
+            continue
+
+        module_dir = dirs[source.process]
+        module_status = read_module_status(
+            module_dir, f"{source.buffer}m" if source.buffer is not None else None
+        )
+        code_col = _status_key_column(module_status, df)
+        if code_col is None:
+            # Nothing can be looked up, so no region verdict is possible. Say
+            # which of the two reasons it is: an absent record and a record
+            # keyed by an unknown geography need different fixes.
+            df[status_col] = INCOMPLETE
+            df[evidence_col] = (
+                f"{source.process} recorded geo_level={module_status.geo_level!r}, "
+                "which is not a column of this output"
+                if module_status.geo_level
+                else f"{source.process} has no run manifest recording which geography it ran at"
+            )
+            continue
+
+        # One disk check per region, not per building.
+        per_region = {
+            code: region_evidence(module_status, module_dir, source.process, code, source.buffer)
+            for code in df[code_col].dropna().unique()
+        }
+        region_status = df[code_col].map(lambda c: per_region[c].status if c in per_region else INCOMPLETE)
+        region_reason = df[code_col].map(
+            lambda c: per_region[c].reason if c in per_region else "not covered by the recorded run"
+        )
+        licensed = df[code_col].map(
+            lambda c: per_region[c].may_read_absent_as_zero if c in per_region else False
+        )
+
+        has_value = df[source.value_col].notna()
+        df[status_col], df[evidence_col] = _resolve_status(
+            source, region_status, region_reason, licensed, has_value,
+            module_status, null_distance_fails=null_distance_fails,
+        )
+    return df
+
+
+def _status_key_column(module_status, df: pd.DataFrame) -> str | None:
+    """The column of `df` holding the codes this module's manifest is keyed by.
+
+    `None` when the question cannot be answered: either the module recorded a
+    geography this output has no column for, or it recorded none at all. Both
+    are reported as `incomplete` rather than guessed at — picking "some string
+    column" would silently key the lookup by `map_use` or a building ID and
+    dress the resulting verdicts up as evidence.
+    """
+    recorded = module_status.geo_level
+    if recorded and recorded in df.columns:
+        return recorded
+    return None
+
+
+def _resolve_status(
+    source: CriterionSource, region_status, region_reason, licensed, has_value,
+    module_status, *, null_distance_fails: bool,
+) -> tuple[pd.Series, pd.Series]:
+    """Refine a region's verdict with whether this building actually has a value."""
+    status = region_status.copy()
+    reason = region_reason.copy()
+
+    measured = region_status == MEASURED
+    status = status.mask(measured & has_value, MEASURED)
+    reason = reason.mask(measured & has_value, None)
+
+    # Measured region, no value for this building: why there is none decides.
+    absent = measured & ~has_value
+    if source.name == "t300" and null_distance_fails:
+        # The search buffer reached at least 300 m, so "no distance" means no
+        # park was reachable rather than nothing was looked for.
+        status = status.mask(absent, UNREACHABLE)
+        reason = reason.mask(absent, "no park within a search buffer of at least 300 m")
+    elif source.process == "T3":
+        why = (
+            f"{source.process} ran with query_method={module_status.query_method!r}, "
+            "which writes every building, so an absent one is an identifier mismatch"
+            if module_status.query_method and module_status.query_method != SPARSE_QUERY_METHOD
+            else f"{source.process} did not record which join it used, so an absent building is not a measured zero"
+        )
+        status = status.mask(absent & ~licensed, INCOMPLETE)
+        reason = reason.mask(absent & ~licensed, why)
+        # A licensed sparse run omits exactly the buildings it measured as zero.
+        status = status.mask(absent & licensed, MEASURED)
+        reason = reason.mask(absent & licensed, None)
+    else:
+        status = status.mask(absent, INCOMPLETE)
+        reason = reason.mask(absent, f"{source.process} finished but recorded no value for this building")
+
+    return status, reason
+
+
 def summarise_rule(evaluated_df: pd.DataFrame, geo_level: str) -> pd.DataFrame:
     """Per geo_level unit, % of buildings meeting each criterion (over buildings where it is known)."""
     flags = ["meets_3", "meets_30", "meets_300", "meets_3_30_300"]
@@ -378,6 +539,8 @@ def compute_compliance(
     out_name: str = "T3_30_300_buildings",
     rule_t3_metric: str = "proximity",
     visibility_buffers: list[int] | None = None,
+    dggs: str | None = None,
+    dggs_resolution: int | None = None,
 ) -> DataFrame:
     """Evaluate the 3-30-300 rule per building and aggregate the pass rates to geo_level.
 
@@ -447,9 +610,34 @@ def compute_compliance(
         buildings_df, tree_col, canopy_col, distance_col, by_metric,
         null_distance_fails=null_distance_fails,
     )
+
+    # Which module stands behind each criterion, so the status columns describe
+    # the run that actually produced the value the rule was evaluated on.
+    sources = [
+        CriterionSource(
+            "t3",
+            "Visibility" if rule_t3_metric == "visibility" else "T3",
+            rule_t3_buffer,
+            tree_col,
+        ),
+        CriterionSource(
+            "t30",
+            "T30" if rule_t30_buffer is None else "T30_buildings",
+            rule_t30_buffer,
+            canopy_col,
+        ),
+        CriterionSource("t300", "T300", None, distance_col),
+    ]
+    evaluated = attach_criterion_status(
+        evaluated, Path(cfg.output.base_dir), sources,
+        dggs=dggs, dggs_resolution=dggs_resolution,
+        null_distance_fails=null_distance_fails,
+    )
+
     db_dir = Path(cfg.output.base_dir) / "database"
     write_rule_parquet(evaluated, db_dir / f"{out_name}.parquet", {
         "t3_metric": rule_t3_metric, "t3_col": tree_col, "t30_col": canopy_col, "distance_col": distance_col,
+        "status_cols": [f"{s.name}_status" for s in sources],
     })
 
     summary = summarise_rule(evaluated, geo_level)
@@ -539,12 +727,23 @@ def merge_t30_and_spectral(sedona: SparkSession, geo_level: str, sub_geo_level: 
     return t30_spectral
 
 
-def merge_t3_and_t300(sedona: SparkSession, t3_buffer_lst: list[int]) -> DataFrame:
+def merge_t3_and_t300(
+    sedona: SparkSession, t3_buffer_lst: list[int], zero_fill_buffers: set[int] | None = None,
+) -> DataFrame:
     """Join per-building T300 distances with T3 tree counts (one column per buffer).
 
     Optional building attributes (distance_water, map_use, building_area) are
     included only when present in the buildings dataset.
+
+    `zero_fill_buffers` names the buffers whose absent tree counts are a
+    measurement of zero, as `merge.warn_on_unlicensed_zero_fill` determines from
+    each run's recorded `query_method`. A buffer left out keeps its nulls: under
+    the default `sql` join T3 writes every building with `tree_count = 0`, so an
+    absent building is an identifier mismatch and filling it would invent a
+    measurement. Defaults to filling none, because nothing may be filled on the
+    strength of an assumption.
     """
+    zero_fill_buffers = set() if zero_fill_buffers is None else set(zero_fill_buffers)
     extra_cols = [c for c in ("distance_water", "map_use", "building_area") if c in sedona.table("buildings").columns]
     extra_sel = "".join(f", b.{c}" for c in extra_cols)
     bldg_join = "JOIN buildings b ON t300.building_id = b.building_id" if extra_cols else ""
@@ -560,8 +759,9 @@ def merge_t3_and_t300(sedona: SparkSession, t3_buffer_lst: list[int]) -> DataFra
     {joins}
     """
     t3_300 = sedona.sql(query)
-    if t3_buffer_lst:
-        t3_300 = t3_300.fillna({f"tree_count_{b}m": 0 for b in t3_buffer_lst})
+    fillable = [b for b in t3_buffer_lst if b in zero_fill_buffers]
+    if fillable:
+        t3_300 = t3_300.fillna({f"tree_count_{b}m": 0 for b in fillable})
     t3_300.createOrReplaceTempView("t3_300")
     return t3_300
 
@@ -635,18 +835,30 @@ def merge_all(
     return result
 
 
-def fill_unit_counts(result_df: pd.DataFrame, t3_buffer_lst: list[int]) -> pd.DataFrame:
+def fill_unit_counts(
+    result_df: pd.DataFrame, t3_buffer_lst: list[int], zero_fill_buffers: set[int] | None = None,
+) -> pd.DataFrame:
     """Zero-fill counts that are missing because they are zero, and drop merge_all's has_buildings marker.
 
     Units with no tree at all are absent from Tree_count's CSVs (total_trees = 0);
     the mean trees per building is 0 where the unit has buildings and stays
     null where it has none.
+
+    `zero_fill_buffers` gates the per-buffer T3 means for the same reason it
+    gates `merge_t3_and_t300`: a mean over counts that were filled rather than
+    measured is not a mean of anything. `total_trees` is not gated — Tree_count
+    omits a unit only when it holds no tree, which is a measurement.
     """
+    zero_fill_buffers = set() if zero_fill_buffers is None else set(zero_fill_buffers)
     result_df = result_df.copy()
     result_df["total_trees"] = result_df["total_trees"].fillna(0).astype("int64")
     has_buildings = result_df.pop("has_buildings").astype(bool)
-    tree_cols = [c for c in (f"tree_count_{b}m" for b in t3_buffer_lst) if c in result_df.columns]
-    result_df.loc[has_buildings, tree_cols] = result_df.loc[has_buildings, tree_cols].fillna(0)
+    tree_cols = [
+        c for c in (f"tree_count_{b}m" for b in t3_buffer_lst if b in zero_fill_buffers)
+        if c in result_df.columns
+    ]
+    if tree_cols:
+        result_df.loc[has_buildings, tree_cols] = result_df.loc[has_buildings, tree_cols].fillna(0)
     return result_df
 
 
@@ -717,13 +929,14 @@ def process_data(
     logger.info("Starting merge pipeline")
 
     tables = read_parquet_files(sedona, cfg, t3_buffer_lst, dggs=dggs, dggs_resolution=dggs_resolution)
-    warn_on_unlicensed_zero_fill(Path(cfg.output.base_dir), t3_buffer_lst)
+    unlicensed = warn_on_unlicensed_zero_fill(Path(cfg.output.base_dir), t3_buffer_lst)
+    zero_fill_buffers = {b for b in t3_buffer_lst if b not in unlicensed}
     try:
         aggregate_t30(sedona, geo_level, sub_geo_level)
         aggregate_t30_buildings(sedona, geo_level, tables["t30_buildings_buffers"])
         aggregate_tree_count(sedona, geo_level, sub_geo_level)
         merge_t30_and_spectral(sedona, geo_level, sub_geo_level, tables["has_spectral"])
-        merge_t3_and_t300(sedona, t3_buffer_lst)
+        merge_t3_and_t300(sedona, t3_buffer_lst, zero_fill_buffers)
         aggregate_t3_300_by_boundaries(sedona, geo_level, t3_buffer_lst)
         aggregate_visibility(sedona, geo_level, tables["visibility_buffers"])
         compute_compliance(
@@ -731,10 +944,11 @@ def process_data(
             rule_t3_buffer=rule_t3_buffer, rule_t30_buffer=rule_t30_buffer, rule_distance=rule_distance,
             out_name=unit_output_name("T3_30_300_buildings", dggs, dggs_resolution),
             rule_t3_metric=rule_t3_metric, visibility_buffers=tables["visibility_buffers"],
+            dggs=dggs, dggs_resolution=dggs_resolution,
         )
         result_sdf = merge_all(sedona, geo_level, tables["t30_buildings_buffers"], tables["visibility_buffers"])
 
-        result_df = fill_unit_counts(result_sdf.toPandas(), t3_buffer_lst)
+        result_df = fill_unit_counts(result_sdf.toPandas(), t3_buffer_lst, zero_fill_buffers)
         tree_cols = [f"tree_count_{b}m" for b in t3_buffer_lst]
 
         leading = [geo_level, "total_trees"] + tree_cols + ["canopy_cover"] + [

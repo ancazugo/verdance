@@ -102,7 +102,9 @@ def test_failed_region_keeps_its_verdict_without_an_output(tmp_path):
 
     assert evidence.status == FAILED
     assert evidence.may_read_absent_as_zero is False
-    assert evidence.reason is None
+    # A non-measured status still says why, so the evidence column is never
+    # blank exactly where a reader needs it.
+    assert "recorded this region as failed" in evidence.reason
 
 
 def test_unattempted_region_stays_incomplete(tmp_path):
