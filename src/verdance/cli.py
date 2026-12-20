@@ -342,7 +342,11 @@ def run(
 
     write_run_manifest(
         output_dir, process, codes, succeeded, failed, cfg=cfg, duration_s=time.time() - start,
-        extra={"geo_level": args_dict["geo_level"], "sub_geo_level": args_dict["sub_geo_level"], "buffer": buffer},
+        extra={
+            "geo_level": args_dict["geo_level"], "sub_geo_level": args_dict["sub_geo_level"], "buffer": buffer,
+            # Decides whether an absent T3 building is a sparse zero or a bug.
+            **({"query_method": query_method} if process == "T3" else {}),
+        },
         merge_existing=(geo_code is not None),
     )
     logger.info(f"{process} completed: {len(succeeded)}/{len(codes)} regions")
