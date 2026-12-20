@@ -164,3 +164,38 @@ def test_a_failed_t3_region_does_not_publish_meets_3(spark, tmp_path):
     assert bool(out.loc["a", "meets_3"]), "the region that did finish is unaffected"
     assert pd.isna(out.loc["b", "meets_3"]), "1 tree is not a measured failure if T3 failed on that region"
     assert pd.isna(out.loc["b", "meets_3_30_300"])
+
+
+def test_a_failed_t3_does_not_wipe_the_visibility_flag(spark, tmp_path):
+    """Masking the per-metric flags by prefix masked the wrong module's.
+
+    `meets_3_` matched `meets_3_visibility` as readily as `meets_3_proximity`,
+    so a district T3 failed on had its Visibility flag wiped too: a measurement
+    from a module that succeeded, destroyed by another module's failure. That
+    is the inversion of what the masking is for, and the 506 tests before this
+    one never put both metrics in the frame at once.
+    """
+    _view(spark, "t3_300", pd.DataFrame({
+        "building_id": ["a", "b"], "tree_count_50m": [5, 1],
+        "distance_euclidean": [100.0, 100.0],
+    }))
+    _view(spark, "boundaries_buildings_overlay", pd.DataFrame({
+        "building_id": ["a", "b"], "unit": ["U", "V"],
+    }))
+    _view(spark, "t30", pd.DataFrame({"unit": ["U", "V"], "canopy_cover": [40.0, 40.0]}))
+    _view(spark, "visibility_50m", pd.DataFrame({
+        "building_id": ["a", "b"], "visible_trees": [7, 7], "candidate_trees": [9, 9],
+    }))
+    _run(tmp_path, "T3", geo_level="unit", succeeded=["U"], failed=["V"], query_method="sql", buffer=50)
+    _run(tmp_path, "T300", geo_level="unit", succeeded=["U", "V"])
+    _run(tmp_path, "Visibility", geo_level="unit", succeeded=["U", "V"], buffer=50)
+
+    compute_compliance(
+        spark, _cfg(tmp_path, ["unit"]), "unit", "unit", [50], [], rule_t3_buffer=50,
+        rule_t3_metric="proximity", visibility_buffers=[50],
+    )
+    out = pd.read_parquet(tmp_path / "database" / "T3_30_300_buildings.parquet").set_index("building_id")
+
+    assert pd.isna(out.loc["b", "meets_3_proximity"]), "T3 failed on V, so its own count publishes no flag"
+    assert bool(out.loc["b", "meets_3_visibility"]), "Visibility succeeded on V and is not T3's to wipe"
+    assert bool(out.loc["b", "meets_3_30_300_visibility"])

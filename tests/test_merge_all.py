@@ -169,3 +169,31 @@ def test_merge_all_marks_every_unit_without_a_tree_count_manifest(spark):
     df = merge_all(spark, "cell", tree_licence=None).toPandas().set_index("cell")
 
     assert bool(df.loc["A", "tree_count_measured"]) and bool(df.loc["B", "tree_count_measured"])
+
+
+def test_merge_all_does_not_mark_a_unit_whose_sub_unit_failed(spark):
+    """A unit is measured only if every part of it was.
+
+    `MAX(CASE WHEN ...)` is a logical OR, so a cell containing one finished ward
+    and one failed ward counted as measured, and `total_trees` was published as
+    0 with the failed ward's trees never counted. The earlier test of this
+    marker used a one-to-one ward map, where MAX and MIN agree.
+    """
+    from verdance.merge import ZeroFillLicence
+
+    # Cell A spans two wards; Tree_count finished W1 and failed W2.
+    _view(spark, "boundaries", pd.DataFrame({
+        "cell": ["A", "A", "B"], "ward": ["W1", "W2", "W3"],
+    }))
+    _view(spark, "t3_300_agg", pd.DataFrame({"cell": ["A"], "tree_count_50m": [4.0]}))
+    _view(spark, "t30_spectral", pd.DataFrame({"cell": ["A", "B"], "canopy_cover": [12.0, 97.1]}))
+    _view(spark, "tree_count_agg", pd.DataFrame({"cell": ["B"], "total_trees": [7]}))
+    _view(spark, "compliance_agg", pd.DataFrame({"cell": ["A"], "pct_meets_3_30_300": [25.0]}))
+
+    df = merge_all(
+        spark, "cell", tree_licence=ZeroFillLicence("ward", frozenset({"W1", "W3"})),
+    ).toPandas().set_index("cell")
+
+    assert len(df) == 2, "still one row per unit"
+    assert not bool(df.loc["A", "tree_count_measured"]), "W2 failed, so A's total is not a measured zero"
+    assert bool(df.loc["B", "tree_count_measured"]), "B's only ward finished"

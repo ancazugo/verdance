@@ -564,15 +564,18 @@ def mask_flags_by_status(df: pd.DataFrame, sources: "list[CriterionSource]") -> 
         if source.value_col and source.value_col in df.columns:
             mask |= pd.to_numeric(df[source.value_col], errors="coerce").isna() & (df[status_col] != UNREACHABLE)
         df[flag] = df[flag].mask(mask)
-        # The per-metric flag of whichever metric the rule was evaluated on
-        # shares this status; the other metric's module has no status column, so
-        # its flag is left to `evaluate_rule`'s own null handling.
-        per_metric = [
-            c for c in df.columns
-            if c.startswith(f"{flag}_") and not c.startswith("meets_3_30_300")
-        ]
-        for metric_flag in per_metric:
-            df[metric_flag] = df[metric_flag].mask(df[status_col] == FAILED)
+        # Only the metric this status is actually about. `startswith("meets_3_")`
+        # matched `meets_3_visibility` as readily as `meets_3_proximity`, so a
+        # district T3 failed on had its *Visibility* flag wiped too — a
+        # measurement from a module that succeeded, destroyed by another
+        # module's failure, which is the exact inversion of this function's
+        # purpose. The other metric's module has no status column of its own, so
+        # its flag is left to `evaluate_rule`'s null handling.
+        if source.name == "t3":
+            metric = "visibility" if source.process == "Visibility" else "proximity"
+            metric_flag = f"meets_3_{metric}"
+            if metric_flag in df.columns:
+                df[metric_flag] = df[metric_flag].mask(df[status_col] == FAILED)
 
     def _all_known(cols: list[str]) -> pd.Series:
         parts = df[cols]
@@ -935,8 +938,16 @@ def _code_match_sql(col_expr: str, is_float: bool) -> str:
     """
     if not is_float:
         return f"CAST({col_expr} AS STRING)"
+    # Neither test goes through BIGINT. `CAST(<decimal> AS BIGINT)` wraps
+    # silently — a DECIMAL(38,0) code of 10^20 came out as
+    # '7766279631452241920', which is not a near miss but another region's
+    # plausible code — and `FLOOR(<double>)` clamps at 2^63-1, so a double of
+    # 2^63 matched a region genuinely coded 9223372036854775807. `% 1 = 0`
+    # tests integrality without a conversion, and DECIMAL(38,0) carries
+    # 38 digits. A value past that casts to NULL and takes the ELSE branch,
+    # which can only miss, never match the wrong region.
     return (
-        f"CASE WHEN {col_expr} = FLOOR({col_expr}) THEN CAST(CAST({col_expr} AS BIGINT) AS STRING)"
+        f"CASE WHEN {col_expr} % 1 = 0 THEN CAST(CAST({col_expr} AS DECIMAL(38,0)) AS STRING)"
         f" ELSE CAST({col_expr} AS STRING) END"
     )
 
@@ -960,7 +971,11 @@ def _tree_count_select(buffer: int, licence, level_is_float: bool = False, count
     col = f"tree_count_{buffer}m"
     value = f"t3_{buffer}m.{col}"
     if count_is_string:
-        value = f"CAST({value} AS DOUBLE)"
+        # BIGINT rather than DOUBLE: a tree count is whole, and `viz/store.py`
+        # picks whole-number histogram bins by testing for "INT" in the column
+        # type — a treeless city whose counts are all filled would otherwise get
+        # fractional bins in the map legend.
+        value = f"CAST({value} AS BIGINT)"
     if licence is None or not licence.codes:
         return f", {value} AS {col}"
     codes = ", ".join(sql_str(c) for c in sorted(licence.codes))
@@ -981,6 +996,28 @@ def _duplicate_building_ids(sedona: SparkSession, table: str) -> int:
         f"SELECT COUNT(building_id) AS n, COUNT(DISTINCT building_id) AS d FROM {table}"
     ).collect()[0]
     return row["n"] - row["d"]
+
+
+def reject_duplicate_building_ids(sedona: SparkSession, tables: list[str]) -> None:
+    """Raise if any of `tables` holds a building_id twice.
+
+    For the per-building tables `merge_t3_and_t300` does not join, and which its
+    own check therefore never sees: `visibility_<N>m` and
+    `t30_buildings_<N>m`. Duplicates there double-weight
+    `aggregate_visibility` and `aggregate_t30_buildings` while
+    `compute_compliance`'s `SELECT DISTINCT` collapses the identical ones — the
+    same disagreement between the unit table and the per-building table that
+    rejecting duplicates in `t3_300` removed for T3 and T300.
+    """
+    culprits = {name: n for name in tables if (n := _duplicate_building_ids(sedona, name))}
+    if not culprits:
+        return
+    named = ", ".join(f"{name} ({n} duplicate ids)" for name, n in culprits.items())
+    raise ValueError(
+        f"a building appears more than once in: {named}. Unit averages would double-weight those buildings "
+        "while the per-building output collapses them. Check for per-region CSVs from two different "
+        "--geo_level runs left in the same module directory, then re-run the merge."
+    )
 
 
 def _reject_duplicate_buildings(sedona: SparkSession, t3_buffer_lst: list[int], joined_buildings: bool) -> None:
@@ -1024,7 +1061,11 @@ def _reject_duplicate_buildings(sedona: SparkSession, t3_buffer_lst: list[int], 
     if joined_buildings:
         candidates.append("buildings")
     culprits = {t: n for t in candidates if (n := _duplicate_building_ids(sedona, t))}
-    named = ", ".join(f"{t} ({n} duplicate ids)" for t, n in culprits.items()) or "no single joined table"
+    named = ", ".join(f"{t} ({n} duplicate ids)" for t, n in culprits.items()) or (
+        "no single joined table — so the join itself matched one building to several rows, which happens when "
+        "the overlay's building_id is numeric and a module's is a string: Spark casts the string side to the "
+        "number, and '1', '01' and ' 1 ' all equal 1"
+    )
     raise ValueError(
         f"t3_300 holds {row['n']} rows for {row['d']} buildings ({extra} duplicates), from: {named}. "
         "Unit averages would double-weight those buildings while the per-building output collapses them, so "
@@ -1119,7 +1160,12 @@ def merge_all(
             if f.dataType.typeName() in ("double", "float", "decimal")
         }
         code_expr = _code_match_sql(tree_licence.level, tree_licence.level in boundaries_float)
-        tree_measured = f"MAX(CASE WHEN {code_expr} IN ({codes}) THEN 1 ELSE 0 END) = 1 AS tree_count_measured"
+        # MIN, not MAX. Where Tree_count ran finer than this merge, MAX is a
+        # logical OR: a district whose ward W1 finished with no trees and whose
+        # ward W2 failed was marked measured, and the district published
+        # `total_trees = 0` with W2's trees never counted. A unit's absent total
+        # is a measured zero only if *every* part of it was measured.
+        tree_measured = f"MIN(CASE WHEN {code_expr} IN ({codes}) THEN 1 ELSE 0 END) = 1 AS tree_count_measured"
     ts_cols = [c for c in sedona.table("t30_spectral").columns if c != geo_level]
     sel = "".join(f", ts.{c}" for c in ts_cols)
     agg_cols = [c for c in sedona.table("t3_300_agg").columns if c != geo_level]
@@ -1223,7 +1269,9 @@ def zero_fill_licences(
     return licences
 
 
-def tree_count_licence(base_dir: Path, boundary_cols: set[str]) -> "ZeroFillLicence | None":
+def tree_count_licence(
+    base_dir: Path, boundary_cols: set[str], dggs: str | None = None, dggs_resolution: int | None = None,
+) -> "ZeroFillLicence | None":
     """The regions whose absent `total_trees` may be read as zero, or None for "all of them".
 
     Tree_count counts through an inner spatial join, so a unit containing no
@@ -1239,7 +1287,14 @@ def tree_count_licence(base_dir: Path, boundary_cols: set[str]) -> "ZeroFillLice
     opposite case and means exactly what it says: a run was recorded and
     finished nothing.
     """
-    status = read_module_status(base_dir / "Tree_count")
+    # Through `module_output_dirs`, because in DGGS mode Tree_count writes to
+    # `Tree_count_h3_9`. Reading `base_dir / "Tree_count"` found no manifest on a
+    # DGGS-only run, fell back to "licence everything", and published
+    # `total_trees = 0` across the cells of every district Tree_count failed on —
+    # the precise fabrication this licence exists to stop. Worse where a census
+    # run shares the directory: it then read the *wrong* module's manifest.
+    directory = module_output_dirs(base_dir, dggs, dggs_resolution)["Tree_count"]
+    status = read_module_status(directory)
     if not status.recorded:
         return None
     if not status.geo_level or status.geo_level not in boundary_cols:
@@ -1251,7 +1306,7 @@ def tree_count_licence(base_dir: Path, boundary_cols: set[str]) -> "ZeroFillLice
         return None
     codes = frozenset(
         code for code in status.succeeded
-        if region_evidence(status, base_dir / "Tree_count", "Tree_count", code).may_read_absent_as_zero
+        if region_evidence(status, directory, "Tree_count", code).may_read_absent_as_zero
     )
     return ZeroFillLicence(status.geo_level, codes)
 
@@ -1329,8 +1384,14 @@ def process_data(
     warn_on_unlicensed_zero_fill(Path(cfg.output.base_dir), t3_buffer_lst)
     overlay_cols = set(sedona.table("boundaries_buildings_overlay").columns)
     zero_fill_regions = zero_fill_licences(Path(cfg.output.base_dir), t3_buffer_lst, overlay_cols)
-    tree_licence = tree_count_licence(Path(cfg.output.base_dir), set(sedona.table("boundaries").columns))
+    tree_licence = tree_count_licence(
+        Path(cfg.output.base_dir), set(sedona.table("boundaries").columns), dggs, dggs_resolution,
+    )
     try:
+        reject_duplicate_building_ids(sedona, [
+            *(f"visibility_{b}m" for b in tables["visibility_buffers"]),
+            *(f"t30_buildings_{b}m" for b in tables["t30_buildings_buffers"]),
+        ])
         aggregate_t30(sedona, geo_level, sub_geo_level)
         aggregate_t30_buildings(sedona, geo_level, tables["t30_buildings_buffers"])
         aggregate_tree_count(sedona, geo_level, sub_geo_level)

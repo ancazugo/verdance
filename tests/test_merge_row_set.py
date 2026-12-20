@@ -284,3 +284,34 @@ def test_a_float_building_id_still_joins(spark):
     assert out.loc[1002.0, "distance_euclidean"] == 200.0
     assert out.loc[1001.0, "tree_count_50m"] == 5
     assert out.loc[1001.0, "map_use"] == "res", "the optional-attributes join too"
+
+
+def test_duplicates_in_visibility_are_rejected_too(spark):
+    """`merge_t3_and_t300` never joins `visibility_<N>m` or `t30_buildings_<N>m`,
+    so its own duplicate check cannot see them — and duplicates there
+    double-weight `aggregate_visibility` while `compute_compliance`'s retained
+    `SELECT DISTINCT` collapses the identical ones: the same split between the
+    unit table and the per-building table that rejecting them removed for T3
+    and T300.
+    """
+    from verdance.merge import reject_duplicate_building_ids
+
+    _view(spark, "visibility_50m", pd.DataFrame({
+        "building_id": ["a", "a", "b"], "visible_trees": [7, 7, 3],
+    }))
+
+    with pytest.raises(ValueError, match="more than once") as excinfo:
+        reject_duplicate_building_ids(spark, ["visibility_50m"])
+
+    assert "visibility_50m" in str(excinfo.value)
+
+
+def test_clean_per_building_tables_pass_the_duplicate_check(spark):
+    """Non-vacuity: the check must not refuse an ordinary run."""
+    from verdance.merge import reject_duplicate_building_ids
+
+    _view(spark, "visibility_50m", pd.DataFrame({
+        "building_id": ["a", "b"], "visible_trees": [7, 3],
+    }))
+
+    reject_duplicate_building_ids(spark, ["visibility_50m"])

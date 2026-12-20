@@ -22,8 +22,10 @@ from verdance.utils.run_status import region_output_path
 
 
 def _run(base: Path, process: str, *, geo_level, succeeded=(), failed=(), buffer=None,
-         query_method=None, write_outputs=True) -> Path:
-    directory = base / process
+         query_method=None, write_outputs=True, subdir=None) -> Path:
+    # `subdir` for DGGS mode, where the process is still "Tree_count" but its
+    # directory (and so its CSV names) carry the grid suffix.
+    directory = base / (subdir or process)
     directory.mkdir(parents=True, exist_ok=True)
     extra = {"geo_level": geo_level}
     if buffer is not None:
@@ -147,3 +149,50 @@ def test_a_header_only_t3_output_still_yields_a_numeric_count(spark, tmp_path):
     dtype = dict(merged.dtypes)["tree_count_50m"]
     assert dtype != "string", f"tree_count_50m published as {dtype}"
     assert merged.toPandas().set_index("building_id").loc["a", "tree_count_50m"] == 0
+
+
+def test_tree_count_licence_reads_the_dggs_directory(tmp_path):
+    """In DGGS mode Tree_count writes to `Tree_count_h3_9`.
+
+    Reading `base_dir / "Tree_count"` found no manifest on a DGGS-only run, fell
+    back to "licence everything", and published `total_trees = 0` across the
+    cells of every district Tree_count failed on. Where a census run shares the
+    output directory it read the wrong module's manifest outright.
+    """
+    _run(tmp_path, "Tree_count", geo_level="unit", succeeded=["U"], failed=["V"], subdir="Tree_count_h3_9")
+    # A census run in the same output directory, which must not be consulted.
+    _run(tmp_path, "Tree_count", geo_level="unit", succeeded=["U", "V"])
+
+    licence = tree_count_licence(tmp_path, {"unit"}, dggs="h3", dggs_resolution=9)
+
+    assert licence is not None, "the DGGS manifest is there; falling back licenses the failed district"
+    assert licence.codes == frozenset({"U"})
+
+
+def test_a_code_too_large_for_bigint_is_not_matched_to_another_region(spark, tmp_path):
+    """`CAST(<decimal> AS BIGINT)` wraps silently: a DECIMAL(38,0) code of 10^20
+    came out as '7766279631452241920', which is not a near miss but another
+    region's plausible code, and would have filled whichever region holds it.
+    """
+    from decimal import Decimal
+
+    from pyspark.sql.types import DecimalType, StringType, StructField, StructType
+
+    spark.createDataFrame(
+        [("a", Decimal("100000000000000000000")), ("b", Decimal("7766279631452241920"))],
+        StructType([StructField("building_id", StringType()), StructField("unit", DecimalType(38, 0))]),
+    ).createOrReplaceTempView("boundaries_buildings_overlay")
+    _view(spark, "t300", pd.DataFrame({
+        "building_id": ["a", "b"], "distance_euclidean": [100.0, 101.0],
+        "distance_manhattan": [150.0, 151.0],
+    }))
+    _view(spark, "t3_50m", pd.DataFrame({"building_id": ["x"], "tree_count_50m": [5]}))
+    _view(spark, "buildings", pd.DataFrame({"building_id": ["a", "b"]}))
+    # Only the 10^20 region finished.
+    _run(tmp_path, "T3", geo_level="unit", succeeded=["100000000000000000000"], buffer=50, query_method="rdd")
+
+    licences = zero_fill_licences(tmp_path, [50], {"unit"})
+    out = merge_t3_and_t300(spark, [50], licences).toPandas().set_index("building_id")
+
+    assert out.loc["a", "tree_count_50m"] == 0, "the licensed region is the one that gets filled"
+    assert pd.isna(out.loc["b", "tree_count_50m"]), "the region a wrapped cast would have hit stays null"
