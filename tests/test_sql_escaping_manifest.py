@@ -2,7 +2,9 @@
 
 
 import json
+import threading
 
+import numpy as np
 import pandas as pd
 
 from verdance.utils.data_processing import sql_str
@@ -10,6 +12,7 @@ from verdance.utils.manifest import (
     FAILED,
     INCOMPLETE,
     MEASURED,
+    manifest_path,
     read_module_status,
     read_module_statuses,
     read_run_manifest,
@@ -235,3 +238,164 @@ def test_empty_dict_manifest_fails_closed(tmp_path):
 
     assert status.completed("A") is False
     assert status.status_for("A") == INCOMPLETE
+
+
+# --- variant keying, float codes, and concurrent merges ---
+
+
+def test_buffers_do_not_overwrite_each_others_manifests(tmp_path):
+    """The multi-buffer clobber: one file per directory vouched for every buffer.
+
+    T3 writes every buffer's CSVs into one directory. With a single
+    `_manifest.json`, a later `--buffer 100` run that succeeded erased the
+    record of `--buffer 50` failing the same region, and Merge then zero-filled
+    that region's 50 m tree counts as a measured zero.
+    """
+    write_run_manifest(
+        tmp_path, "T3", attempted=["A", "B"], succeeded=["A"], failed=["B"],
+        extra={"geo_level": "LAD22CD", "sub_geo_level": "OA21CD", "buffer": 50},
+    )
+    write_run_manifest(
+        tmp_path, "T3", attempted=["A", "B"], succeeded=["A", "B"], failed=[],
+        extra={"geo_level": "LAD22CD", "sub_geo_level": "OA21CD", "buffer": 100},
+    )
+
+    assert manifest_path(tmp_path, "50m").exists()
+    assert manifest_path(tmp_path, "100m").exists()
+
+    at_50 = read_module_status(tmp_path, "50m")
+    at_100 = read_module_status(tmp_path, "100m")
+
+    assert at_50.status_for("B") == FAILED
+    assert at_50.completed("B") is False
+    assert at_100.status_for("B") == MEASURED
+
+
+def test_legacy_manifest_answers_only_for_its_own_buffer(tmp_path):
+    """An unsuffixed manifest from before variant keying is read only for its buffer."""
+    legacy = manifest_path(tmp_path)
+    legacy.write_text(json.dumps({
+        "process": "T3", "buffer": 50, "n_attempted": 2, "n_succeeded": 1, "n_failed": 1,
+        "attempted": ["A", "B"], "succeeded": ["A"], "failed": ["B"],
+    }))
+
+    assert read_module_status(tmp_path, "50m").status_for("A") == MEASURED
+    # It says nothing about 100 m — trusting it there is the original bug.
+    assert read_module_status(tmp_path, "100m").recorded is False
+    assert read_module_status(tmp_path, "100m").completed("A") is False
+
+
+def test_retry_at_a_different_geo_level_is_not_merged(tmp_path):
+    """Merging a retry keyed to another geography would mix district and ward codes."""
+    write_run_manifest(
+        tmp_path, "T300", attempted=["RGN1"], succeeded=["RGN1"], failed=[],
+        extra={"geo_level": "RGN22CD"},
+    )
+    write_run_manifest(
+        tmp_path, "T300", attempted=["E01000001"], succeeded=["E01000001"], failed=[],
+        extra={"geo_level": "LSOA21CD"}, merge_existing=True,
+    )
+
+    status = read_module_status(tmp_path)
+    assert status.status_for("E01000001") == MEASURED
+    # The coarser run's code is gone rather than silently mixed in.
+    assert status.status_for("RGN1") == INCOMPLETE
+
+
+def test_retry_at_the_same_geo_level_still_merges(tmp_path):
+    """The compatibility check must not break the resume it exists to protect."""
+    write_run_manifest(
+        tmp_path, "T300", attempted=["A", "B"], succeeded=["A"], failed=["B"],
+        extra={"geo_level": "LAD22CD"},
+    )
+    write_run_manifest(
+        tmp_path, "T300", attempted=["B"], succeeded=["B"], failed=[],
+        extra={"geo_level": "LAD22CD"}, merge_existing=True,
+    )
+
+    status = read_module_status(tmp_path)
+    assert status.status_for("A") == MEASURED
+    assert status.status_for("B") == MEASURED
+
+
+def test_float_geo_codes_are_written_without_a_decimal_tail(tmp_path):
+    """A census column with any NaN yields float64 codes; str() would write "1001.0".
+
+    Merge reads codes as strings ("1001"), so the tail would make every lookup
+    miss and report a false unknown for a region that ran perfectly.
+    """
+    write_run_manifest(
+        tmp_path, "T3",
+        attempted=[np.float64(1001.0), np.float64(1002.0)],
+        succeeded=[np.float64(1001.0)], failed=[np.float64(1002.0)],
+    )
+    manifest = read_run_manifest(tmp_path)
+
+    assert manifest["succeeded"] == ["1001"]
+    assert manifest["failed"] == ["1002"]
+
+    status = read_module_status(tmp_path)
+    assert status.status_for("1001") == MEASURED
+    assert status.status_for(1001) == MEASURED
+    assert status.status_for("1002") == FAILED
+
+
+def test_non_integral_floats_keep_their_value(tmp_path):
+    """Only an integral float is normalised; anything else is left recognisable."""
+    write_run_manifest(tmp_path, "T3", attempted=[1.5], succeeded=[1.5], failed=[])
+    assert read_run_manifest(tmp_path)["succeeded"] == ["1.5"]
+
+
+def test_concurrent_region_retries_do_not_lose_results(tmp_path):
+    """Two per-region jobs merging at once must not erase each other.
+
+    Atomic rename stops a torn file, not a lost update: without a lock around
+    the read-modify-write, each job reads the same previous manifest and the
+    second rename discards the first's result. A SLURM array of `--geo_code`
+    jobs does exactly this.
+    """
+    write_run_manifest(tmp_path, "T3", attempted=[], succeeded=[], failed=[], extra={"geo_level": "LAD22CD"})
+
+    codes = [f"R{i:02d}" for i in range(8)]
+    barrier = threading.Barrier(len(codes))
+
+    def retry(code: str) -> None:
+        barrier.wait()  # maximise contention on the read-modify-write
+        write_run_manifest(
+            tmp_path, "T3", attempted=[code], succeeded=[code], failed=[],
+            extra={"geo_level": "LAD22CD"}, merge_existing=True,
+        )
+
+    threads = [threading.Thread(target=retry, args=(c,)) for c in codes]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    status = read_module_status(tmp_path)
+    missing = [c for c in codes if status.status_for(c) != MEASURED]
+    assert not missing, f"lost {len(missing)} concurrent results: {missing}"
+
+
+def test_warn_on_incomplete_runs_sees_every_buffer(tmp_path):
+    """A failure at one buffer must still warn once the file is per-buffer."""
+    t3 = tmp_path / "T3"
+    t3.mkdir()
+    write_run_manifest(t3, "T3", attempted=["A"], succeeded=["A"], failed=[], extra={"buffer": 50})
+    write_run_manifest(t3, "T3", attempted=["A"], succeeded=[], failed=["A"], extra={"buffer": 100})
+
+    assert warn_on_incomplete_runs(tmp_path, {"T3": t3}) == ["T3"]
+
+
+def test_read_module_statuses_accepts_per_module_variants(tmp_path):
+    t3 = tmp_path / "T3"
+    t300 = tmp_path / "T300"
+    t3.mkdir()
+    t300.mkdir()
+    write_run_manifest(t3, "T3", attempted=["A"], succeeded=[], failed=["A"], extra={"buffer": 50})
+    write_run_manifest(t300, "T300", attempted=["A"], succeeded=["A"], failed=[])
+
+    statuses = read_module_statuses({"T3": t3, "T300": t300}, variants={"T3": "50m"})
+
+    assert statuses["T3"].status_for("A") == FAILED
+    assert statuses["T300"].status_for("A") == MEASURED

@@ -11,12 +11,18 @@ of what actually completed.
 import json
 import os
 import threading
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import datetime, timezone
 from hashlib import sha1
 from pathlib import Path
 
 from loguru import logger
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - not POSIX; locking degrades to none
+    fcntl = None
 
 # Processing status of one criterion for one building or unit. `measured` is the
 # only value that may be read as an observation; the other three say why there is
@@ -39,6 +45,71 @@ def config_hash(cfg) -> str:
     return sha1(blob.encode()).hexdigest()[:10]
 
 
+def _code_str(code) -> str:
+    """A geo code as the string Merge will look it up by.
+
+    A census column holding any NaN comes back from pandas as float64 — and
+    `dropna()` does not downcast — so a code arrives here as `1001.0` and a
+    plain `str()` would write `"1001.0"`. Merge reads codes as strings
+    (`"1001"`), so every lookup would miss and report a false unknown for a
+    region that ran perfectly. numpy's float64 subclasses float, so this
+    catches it too.
+    """
+    if isinstance(code, float) and code.is_integer():
+        return str(int(code))
+    return str(code)
+
+
+def manifest_path(output_dir: Path, variant: str | None = None) -> Path:
+    """Path of the manifest for one module output directory and variant.
+
+    Buffered modules (T3, T30_buildings, Visibility) write every buffer's CSVs
+    into one directory, so a single `_manifest.json` there is overwritten by
+    each successive `--buffer` run: a run that failed a region at 50 m is
+    erased by a later run that succeeded at 100 m, and the surviving manifest
+    then vouches for the region at *both* buffers. Keying the file by variant
+    keeps them independent.
+    """
+    suffix = f"_{variant}" if variant else ""
+    return Path(output_dir) / f"_manifest{suffix}.json"
+
+
+def _variant_for(extra: dict | None) -> str | None:
+    """The variant key implied by a run's `extra` metadata, or None.
+
+    Derived from the recorded buffer rather than passed separately, so the
+    filename and the buffer inside the file cannot disagree.
+    """
+    if not extra:
+        return None
+    buffer = extra.get("buffer")
+    return f"{buffer}m" if buffer is not None else None
+
+
+@contextmanager
+def _manifest_lock(path: Path):
+    """Hold an exclusive lock for a read-modify-write of `path`.
+
+    The lock lives in a sibling file, not in the manifest itself: the write
+    ends with an atomic rename, which swaps the inode, so a lock taken on the
+    manifest would not be seen by the next writer. Atomic rename alone prevents
+    a torn file, not a lost update — two concurrent `--geo_code` jobs (a SLURM
+    array) can otherwise each read the same manifest and the second rename
+    erases the first's recorded failure.
+    """
+    if fcntl is None:
+        yield
+        return
+    lock_path = path.with_name(path.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
 def write_run_manifest(
     output_dir: Path,
     process: str,
@@ -51,60 +122,87 @@ def write_run_manifest(
     extra: dict | None = None,
     merge_existing: bool = False,
 ) -> Path:
-    """Write `<output_dir>/_manifest.json` atomically and log an error if any region failed.
+    """Write this run's manifest atomically and log an error if any region failed.
+
+    The file is `_manifest.json`, or `_manifest_<buffer>m.json` when `extra`
+    records a buffer, so successive `--buffer` runs into one output directory
+    do not overwrite each other (see `manifest_path`).
 
     When `merge_existing=True` (e.g. a single-`--geo_code` retry), results for
     the attempted codes are merged into the existing manifest rather than
-    erasing previously recorded failures for other regions.
+    erasing previously recorded failures for other regions. The merge is
+    refused, and the previous file replaced instead, when the earlier run
+    recorded a different `process` or `geo_level`: merging results keyed to a
+    different geography would mix district and ward codes into one set.
+    The read-modify-write is serialised with a lock so concurrent per-region
+    jobs cannot lose each other's results.
 
     Returns the manifest path. Codes are stringified so numeric census codes
     round-trip through JSON unchanged.
     """
-    attempted = [str(c) for c in attempted]
-    succeeded = [str(c) for c in succeeded]
-    failed = [str(c) for c in failed]
+    attempted = [_code_str(c) for c in attempted]
+    succeeded = [_code_str(c) for c in succeeded]
+    failed = [_code_str(c) for c in failed]
 
     output_dir = Path(output_dir)
-    if merge_existing:
-        prev = read_run_manifest(output_dir)
-        if isinstance(prev, dict) and prev.get("process") == process:
-            new_ok = set(succeeded)
-            new_fail = set(failed)
-            prev_attempted = [str(c) for c in prev.get("attempted", [])]
-            prev_ok = [str(c) for c in prev.get("succeeded", []) if str(c) not in new_fail]
-            prev_fail = [str(c) for c in prev.get("failed", []) if str(c) not in new_ok]
-            attempted = list(dict.fromkeys(prev_attempted + attempted))
-            succeeded = list(dict.fromkeys(prev_ok + succeeded))
-            failed = list(dict.fromkeys(prev_fail + failed))
+    path = manifest_path(output_dir, _variant_for(extra))
 
-    manifest = {
-        "process": process,
-        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "config_hash": config_hash(cfg) if cfg is not None else None,
-        "n_attempted": len(attempted),
-        "n_succeeded": len(succeeded),
-        "n_failed": len(failed),
-        "attempted": attempted,
-        "succeeded": succeeded,
-        "failed": failed,
-    }
-    if duration_s is not None:
-        manifest["duration_s"] = round(duration_s, 2)
-    if extra:
-        # Never let extra metadata clobber core manifest fields
-        for k, v in extra.items():
-            if k not in manifest:
-                manifest[k] = v
+    def _merge_with_previous() -> None:
+        nonlocal attempted, succeeded, failed
+        prev = read_run_manifest(output_dir, _variant_for(extra))
+        if not isinstance(prev, dict) or prev.get("process") != process:
+            return
+        prev_level, new_level = prev.get("geo_level"), (extra or {}).get("geo_level")
+        if new_level is not None and prev_level is not None and prev_level != new_level:
+            logger.warning(
+                f"{path} was written at geo_level={prev_level!r} but this run is {new_level!r} — "
+                "replacing it instead of merging, so codes from the two geographies are not mixed."
+            )
+            return
+        new_ok = set(succeeded)
+        new_fail = set(failed)
+        prev_attempted = [_code_str(c) for c in prev.get("attempted", [])]
+        prev_ok = [_code_str(c) for c in prev.get("succeeded", []) if _code_str(c) not in new_fail]
+        prev_fail = [_code_str(c) for c in prev.get("failed", []) if _code_str(c) not in new_ok]
+        attempted = list(dict.fromkeys(prev_attempted + attempted))
+        succeeded = list(dict.fromkeys(prev_ok + succeeded))
+        failed = list(dict.fromkeys(prev_fail + failed))
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    path = output_dir / "_manifest.json"
-    tmp = output_dir / f"._manifest.{os.getpid()}.{threading.get_ident()}.tmp"
-    try:
-        tmp.write_text(json.dumps(manifest, indent=2))
-        tmp.replace(path)
-    finally:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
+
+    # The lock spans the read *and* the write: reading the previous manifest
+    # outside it would let a concurrent job's rename land in between, and this
+    # run would then write a merge that silently drops the other's result.
+    with _manifest_lock(path):
+        if merge_existing:
+            _merge_with_previous()
+
+        manifest = {
+            "process": process,
+            "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "config_hash": config_hash(cfg) if cfg is not None else None,
+            "n_attempted": len(attempted),
+            "n_succeeded": len(succeeded),
+            "n_failed": len(failed),
+            "attempted": attempted,
+            "succeeded": succeeded,
+            "failed": failed,
+        }
+        if duration_s is not None:
+            manifest["duration_s"] = round(duration_s, 2)
+        if extra:
+            # Never let extra metadata clobber core manifest fields
+            for k, v in extra.items():
+                if k not in manifest:
+                    manifest[k] = v
+
+        tmp = output_dir / f".{path.stem}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            tmp.write_text(json.dumps(manifest, indent=2))
+            tmp.replace(path)
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
 
     if failed:
         logger.error(f"{process}: {len(failed)}/{len(attempted)} regions FAILED: {failed} (see {path})")
@@ -113,11 +211,34 @@ def write_run_manifest(
     return path
 
 
-def read_run_manifest(output_dir: Path) -> dict | None:
-    """The `_manifest.json` in output_dir, or None when it is absent or unreadable."""
-    path = Path(output_dir) / "_manifest.json"
+def read_run_manifest(output_dir: Path, variant: str | None = None) -> dict | None:
+    """The manifest in output_dir for `variant`, or None when absent or unreadable.
+
+    When a variant is asked for and its own file does not exist, an unsuffixed
+    `_manifest.json` left by a run from before variant keying is accepted only
+    if it records the same buffer. A legacy file written for a different buffer
+    answers for the wrong one, which is the bug variant keying exists to fix,
+    so it is ignored rather than trusted.
+    """
+    path = manifest_path(output_dir, variant)
+    if not path.exists() and variant is not None:
+        legacy = manifest_path(output_dir)
+        legacy_data = _load_manifest(legacy) if legacy.exists() else None
+        if isinstance(legacy_data, dict):
+            buffer = legacy_data.get("buffer")
+            if buffer is not None and f"{buffer}m" == variant:
+                return legacy_data
+            logger.debug(
+                f"Ignoring {legacy}: it records buffer={buffer!r}, not the requested {variant!r}"
+            )
+        return None
     if not path.exists():
         return None
+    return _load_manifest(path)
+
+
+def _load_manifest(path: Path) -> dict | None:
+    """Parse one manifest file, or None when it is unreadable or not an object."""
     try:
         data = json.loads(path.read_text())
         if not isinstance(data, dict):
@@ -139,14 +260,19 @@ def warn_on_incomplete_runs(base_dir: Path, module_dirs: dict[str, Path]) -> lis
     """
     incomplete = []
     for name, directory in module_dirs.items():
-        manifest = read_run_manifest(directory)
-        if manifest and manifest.get("n_failed"):
-            incomplete.append(name)
-            logger.warning(
-                f"{name}: {manifest['n_failed']} of {manifest['n_attempted']} regions failed in the last run "
-                f"({manifest.get('failed')}) — the merged table will under-report them. "
-                "Re-run that module before trusting the output."
-            )
+        # Every variant, not just the unsuffixed file: a buffered module keeps
+        # one manifest per buffer, and a failure at any buffer under-reports.
+        for path in sorted(Path(directory).glob("_manifest*.json")):
+            manifest = _load_manifest(path)
+            if manifest and manifest.get("n_failed"):
+                label = f"{name} ({manifest['buffer']}m)" if manifest.get("buffer") is not None else name
+                if name not in incomplete:
+                    incomplete.append(name)
+                logger.warning(
+                    f"{label}: {manifest['n_failed']} of {manifest['n_attempted']} regions failed in the last run "
+                    f"({manifest.get('failed')}) — the merged table will under-report them. "
+                    "Re-run that module before trusting the output."
+                )
     return incomplete
 
 
@@ -213,17 +339,19 @@ class ModuleStatus:
 UNRECORDED = ModuleStatus(frozenset(), frozenset(), frozenset(), recorded=False)
 
 
-def read_module_status(output_dir: Path) -> ModuleStatus:
+def read_module_status(output_dir: Path, variant: str | None = None) -> ModuleStatus:
     """Read one module's manifest into a `ModuleStatus`.
 
-    A manifest that exists but lists no codes still counts as recorded: the
-    module ran and attempted nothing, which is a fact, unlike a missing file.
+    `variant` selects a buffered module's run (e.g. `"50m"`); without it the
+    unsuffixed manifest is read. A manifest that exists but lists no codes
+    still counts as recorded: the module ran and attempted nothing, which is a
+    fact, unlike a missing file.
     """
-    manifest = read_run_manifest(output_dir)
+    manifest = read_run_manifest(output_dir, variant)
     if manifest is None:
         return UNRECORDED
 
-    path = Path(output_dir) / "_manifest.json"
+    path = manifest_path(output_dir, variant)
 
     def codes(key: str) -> frozenset[str] | None:
         """The codes under `key`, or None when the field is unusable.
@@ -275,6 +403,16 @@ def read_module_status(output_dir: Path) -> ModuleStatus:
     return ModuleStatus(succeeded, failed, attempted, recorded=True)
 
 
-def read_module_statuses(module_dirs: dict[str, Path]) -> dict[str, ModuleStatus]:
-    """`read_module_status` for each named module directory."""
-    return {name: read_module_status(directory) for name, directory in module_dirs.items()}
+def read_module_statuses(
+    module_dirs: dict[str, Path], variants: dict[str, str | None] | None = None
+) -> dict[str, ModuleStatus]:
+    """`read_module_status` for each named module directory.
+
+    `variants` gives the buffer key to read per module name, for the buffered
+    modules whose directory holds one manifest per buffer.
+    """
+    variants = variants or {}
+    return {
+        name: read_module_status(directory, variants.get(name))
+        for name, directory in module_dirs.items()
+    }
