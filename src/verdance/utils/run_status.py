@@ -23,7 +23,7 @@ from pathlib import Path
 
 from loguru import logger
 
-from .manifest import BUFFERED_PROCESSES, INCOMPLETE, MEASURED, ModuleStatus
+from .manifest import BUFFERED_PROCESSES, FAILED, INCOMPLETE, MEASURED, ModuleStatus, _code_str
 
 #: The `query_method` under which T3 legitimately omits zero-tree buildings.
 SPARSE_QUERY_METHOD = "rdd"
@@ -67,8 +67,18 @@ def region_evidence(
 
     if recorded != MEASURED:
         # A failed or unattempted region is not expected to have an output, so
-        # its absence adds nothing to what the manifest already says.
-        return RegionEvidence(recorded, False, path)
+        # its absence adds nothing to what the manifest already says. The reason
+        # still comes from here: every non-measured status should carry one, or
+        # the evidence column is blank exactly where a reader needs it most.
+        if recorded == FAILED:
+            reason = f"{process} recorded this region as failed"
+        elif not status.recorded:
+            reason = f"{process} has no run manifest, so nothing is known about this region"
+        elif geo_code is not None and _code_str(geo_code) in status.attempted:
+            reason = f"{process} attempted this region but never recorded an outcome"
+        else:
+            reason = f"{process} did not attempt this region"
+        return RegionEvidence(recorded, False, path, reason)
 
     if not path.exists():
         reason = "recorded as finished but its output is missing"

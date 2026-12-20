@@ -198,6 +198,19 @@ Because the rule is a test every home should pass, Merge also evaluates it **per
 
 A criterion with missing input is left null and excluded from that percentage; the combined rule is only evaluated where all three are known. The one exception is the 300 m rule when `osm.fetch_buffer >= 300` (the 2 km default): a building with null park distance had no reachable park within the search buffer, so `meets_300` evaluates to `False` rather than null. T3 and Visibility counts are proxies for "seeing" trees: T3 counts trees near the building, Visibility checks line of sight.
 
+### Status and evidence columns
+
+A value alone cannot say whether it may be read as an observation — a zero can be a measurement, a placeholder Merge filled in, or a building whose identifier failed to join, and all three look identical in the column. So each criterion carries `t3_status`, `t30_status` and `t300_status` beside its value, with a `_evidence` column giving the reason in words whenever the status is not `measured`:
+
+| Status | Meaning |
+|---|---|
+| `measured` | The region finished, its output is on disk, and a value is present (or absent in a way the run licenses — a sparse `rdd` zero) |
+| `unreachable` | The region finished and genuinely found no park inside a search buffer wide enough to settle the question (≥ 300 m) |
+| `incomplete` | The region was never attempted, was cut short, its output has gone, or it finished but this building has no value for a reason the run does not license reading as zero |
+| `failed` | The module recorded this region as failed |
+
+Each module's status is read from its own `_manifest.json` and keyed by the geo level *that module* ran at, which can be coarser than the level Merge aggregates at. A module that ran before manifests existed records no geography, so every one of its regions reads as `incomplete` rather than having a key column guessed for it. The parquet's `verdance_rule` metadata lists the status columns under `status_cols`.
+
 ## Per-building outputs
 
-Each building belongs to exactly one census unit — the one containing its representative point — and is output only by that unit's run, including buildings that straddle unit boundaries. Buildings whose representative point lies outside every unit are skipped. T3's default `sql` query path returns a row for every building, with `tree_count` 0 where no tree is in the buffer; `--query_method rdd` omits those buildings instead, and Merge fills them with 0. T300 keeps every building: with no reachable park within `osm.fetch_buffer` (default 2 km) its distances are null (which Merge evaluates as `meets_300 = False` whenever `osm.fetch_buffer >= 300`).
+Each building belongs to exactly one census unit — the one containing its representative point — and is output only by that unit's run, including buildings that straddle unit boundaries. Buildings whose representative point lies outside every unit are skipped. T3's default `sql` query path returns a row for every building, with `tree_count` 0 where no tree is in the buffer; `--query_method rdd` omits those buildings instead. Merge fills an absent building with 0 **only** where the run's manifest records that it used `rdd`, because that is the only join under which absence is itself the measurement; under `sql` an absent building is an identifier mismatch, so its count stays null and its status reads `incomplete`. A run whose manifest does not record the join is not filled either — Merge logs which buffers it refused to fill and why. T300 keeps every building: with no reachable park within `osm.fetch_buffer` (default 2 km) its distances are null (which Merge evaluates as `meets_300 = False` whenever `osm.fetch_buffer >= 300`).

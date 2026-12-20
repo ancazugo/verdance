@@ -28,14 +28,29 @@ def test_units_without_buildings_keep_canopy_and_trees(spark):
     assert bool(df.loc["A", "has_buildings"]) and not bool(df.loc["B", "has_buildings"])
 
 
-def test_fill_unit_counts():
-    df = pd.DataFrame({
+def _unit_counts_frame():
+    return pd.DataFrame({
         "cell": ["A", "B"], "tree_count_50m": [None, None], "total_trees": [None, 2616], "has_buildings": [True, False],
     })
-    out = fill_unit_counts(df, [50]).set_index("cell")
+
+
+def test_fill_unit_counts_when_the_run_licenses_it():
+    """A sparse run omits the units it measured as zero, so filling them is a measurement."""
+    out = fill_unit_counts(_unit_counts_frame(), [50], zero_fill_buffers={50}).set_index("cell")
     assert "has_buildings" not in out.columns
     assert out.loc["A", "tree_count_50m"] == 0 and out.loc["A", "total_trees"] == 0  # buildings, no trees
     assert pd.isna(out.loc["B", "tree_count_50m"]) and out.loc["B", "total_trees"] == 2616
+
+
+def test_unit_counts_are_not_filled_without_a_licence():
+    """Default: fill nothing. A mean over filled counts is not a mean of anything.
+
+    total_trees is still filled — Tree_count omits a unit only when it holds no
+    tree, which is a measurement regardless of T3's join strategy.
+    """
+    out = fill_unit_counts(_unit_counts_frame(), [50]).set_index("cell")
+    assert pd.isna(out.loc["A", "tree_count_50m"])
+    assert out.loc["A", "total_trees"] == 0
 
 
 def _compliance_views(spark, with_visibility=True):
