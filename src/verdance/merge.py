@@ -944,8 +944,10 @@ def _code_match_sql(col_expr: str, is_float: bool) -> str:
     # plausible code — and `FLOOR(<double>)` clamps at 2^63-1, so a double of
     # 2^63 matched a region genuinely coded 9223372036854775807. `% 1 = 0`
     # tests integrality without a conversion, and DECIMAL(38,0) carries
-    # 38 digits. A value past that casts to NULL and takes the ELSE branch,
-    # which can only miss, never match the wrong region.
+    # 38 digits. A value past that is still integral, so it takes the THEN
+    # branch and the DECIMAL cast returns NULL (under `spark.sql.ansi.enabled`
+    # it raises NUMERIC_VALUE_OUT_OF_RANGE instead); either way it can only
+    # miss, never match the wrong region.
     return (
         f"CASE WHEN {col_expr} % 1 = 0 THEN CAST(CAST({col_expr} AS DECIMAL(38,0)) AS STRING)"
         f" ELSE CAST({col_expr} AS STRING) END"
