@@ -20,6 +20,15 @@ from pyspark.sql.session import SparkSession
 from .config.schema import VerdanceConfig
 from .pipeline import _filter_parks, _filter_park_access
 from .utils.data_processing import filter_buffer_geometries, get_geometries, drop_geo_views, sql_str, write_csv_atomic
+from .utils.run_status import (  # noqa: F401 — re-exported: T300 is what writes these
+    ACCESS_OFF_NETWORK,
+    BUILDING_OFF_NETWORK,
+    NO_ACCESS_IN_RANGE,
+    NO_ROUTE,
+    ROUTE_COLUMNS,
+    ROUTE_STATUSES,
+    ROUTED,
+)
 
 
 def filter_features(
@@ -210,10 +219,24 @@ def _position_from_low_node(row, low) -> float:
     return float(row.snap_pos if row.snap_edge_u == low else row.snap_edge_length - row.snap_pos)
 
 
+def _within_snap(offsets, max_snap_distance: float):
+    """Mask of points close enough to the network to be attached to it.
+
+    A non-finite offset means the point never snapped at all (an empty network),
+    which is not within any distance.
+    """
+    offsets = np.asarray(offsets, dtype=float)
+    finite = np.isfinite(offsets)
+    if not max_snap_distance:
+        return finite
+    return finite & (offsets <= max_snap_distance)
+
+
 def get_closest_park_manhattan(
     geo_graph: nx.MultiGraph,
     geo_buildings_gdf: gpd.GeoDataFrame,
     geo_park_access_gdf: gpd.GeoDataFrame,
+    max_snap_distance: float = 100.0,
 ) -> pd.DataFrame:
     """Network shortest-path distance from each building to its nearest park access point.
 
@@ -223,26 +246,56 @@ def get_closest_park_manhattan(
     access point to their nearest road nodes. Computed with a single
     multi-source Dijkstra from a virtual source linked to every access node
     (weighted by its snap distance), which equals the minimum over all access
-    points. Unreachable buildings get None.
+    points.
+
+    The reported walk is a network route between two straight-line approaches —
+    one from the footprint to the nearest way, one from that way to the park
+    entrance. Those approaches cross whatever lies between, fence or river
+    included, so beyond `max_snap_distance` metres they are not a walk but a
+    guess: such a point is not attached to the network at all, and the building
+    is reported with the reason rather than with a number. `0` lifts the limit.
+
+    Every building keeps a `route_status` and the two snap distances, so a
+    building with no distance says *why* — the four causes used to collapse into
+    one null — and a building with a distance says how much of it was walked
+    off-network.
     """
     logger.debug(f"Computing park distances for {len(geo_buildings_gdf)} buildings, {len(geo_park_access_gdf)} access points")
 
     # per road node: the cheapest access point to reach it from, over both
-    # endpoints of every access point's snapped edge
-    valid_access = geo_park_access_gdf[geo_park_access_gdf["snap_edge_u"].notna()]
-    best_access: dict[object, tuple[float, object]] = {}
+    # endpoints of every access point's snapped edge. An access point further
+    # than max_snap_distance from the network is left out entirely: reaching it
+    # would mean walking that straight line, which is the fence-crossing this
+    # limit exists to refuse.
+    if len(geo_park_access_gdf):
+        attachable = geo_park_access_gdf["snap_edge_u"].notna() & _within_snap(
+            geo_park_access_gdf["snap_offset"], max_snap_distance
+        )
+        valid_access = geo_park_access_gdf[attachable]
+    else:
+        valid_access = geo_park_access_gdf
+    unattachable_access = len(geo_park_access_gdf) - len(valid_access)
+    if unattachable_access:
+        logger.debug(
+            f"{unattachable_access} of {len(geo_park_access_gdf)} park access points are further than "
+            f"{max_snap_distance:g} m from the network and were not attached to it"
+        )
+    evidence_of = dict(zip(valid_access["park_id"], valid_access.get("access_evidence", pd.Series(dtype=object))))
+    best_access: dict[object, tuple[float, object, float, object]] = {}
     for access in valid_access.itertuples():
         for node, cost in _attachments(access):
             current = best_access.get(node)
             if current is None or cost < current[0]:
-                best_access[node] = (cost, access.park_id)
+                best_access[node] = (
+                    cost, access.park_id, float(access.snap_offset), evidence_of.get(access.park_id)
+                )
 
     source = object()  # virtual node, cannot collide with road node ids
     graph = nx.Graph()
     for u, v, w in geo_graph.edges(data="road_edge_length"):
         if not graph.has_edge(u, v) or w < graph[u][v]["w"]:
             graph.add_edge(u, v, w=w)
-    for node, (cost, _park_id) in best_access.items():
+    for node, (cost, *_rest) in best_access.items():
         graph.add_edge(source, node, w=cost)
 
     dist, paths = (
@@ -251,42 +304,85 @@ def get_closest_park_manhattan(
 
     # access points indexed by the street they sit on, so a building sharing
     # that street can walk straight to one instead of out via an endpoint
-    access_by_street: dict[tuple, list[tuple[float, float, object]]] = defaultdict(list)
+    access_by_street: dict[tuple, list[tuple[float, float, object, object]]] = defaultdict(list)
     for access in valid_access.itertuples():
         street = _street(access)
-        access_by_street[street].append(
-            (_position_from_low_node(access, street[0]), float(access.snap_offset), access.park_id)
-        )
+        access_by_street[street].append((
+            _position_from_low_node(access, street[0]), float(access.snap_offset),
+            access.park_id, evidence_of.get(access.park_id),
+        ))
 
+    columns = ["building_id", "closest_park_access_id", "distance_manhattan", *ROUTE_COLUMNS]
     if geo_buildings_gdf.empty:
         return pd.DataFrame({
             "building_id": pd.Series(dtype=geo_buildings_gdf["building_id"].dtype),
             "closest_park_access_id": pd.Series(dtype=object),
             "distance_manhattan": pd.Series(dtype=float),
+            "route_status": pd.Series(dtype=object),
+            "building_snap_distance": pd.Series(dtype=float),
+            "park_access_snap_distance": pd.Series(dtype=float),
+            "park_access_evidence": pd.Series(dtype=object),
         })
+
+    # Why nothing could be routed to, when nothing can. Decided once, outside the
+    # loop, because it is a fact about the region rather than about a building:
+    # no park access inside the search buffer at all, or access points that exist
+    # but none of them near enough to a mapped way to be walked to.
+    if len(geo_park_access_gdf) == 0:
+        no_target = NO_ACCESS_IN_RANGE
+    elif not best_access and not access_by_street:
+        no_target = ACCESS_OFF_NETWORK
+    else:
+        no_target = None
 
     distances = []
     for building in geo_buildings_gdf.itertuples():
-        best_distance, best_park = float("inf"), None
-        if building.snap_edge_u is not None and not pd.isna(building.snap_edge_length):
+        best_distance, best_park, best_access_offset = float("inf"), None, float("nan")
+        best_evidence = None
+        snap = float(building.snap_offset)
+        attached = (
+            building.snap_edge_u is not None
+            and not pd.isna(building.snap_edge_length)
+            and bool(_within_snap([snap], max_snap_distance)[0])
+        )
+        if attached:
             for node, cost in _attachments(building):
                 if node in dist:
                     candidate = dist[node] + cost
                     if candidate < best_distance:
                         # paths[node][1] is the access node the walk starts from
-                        best_distance, best_park = candidate, best_access[paths[node][1]][1]
+                        _cost, park_id, access_offset, evidence = best_access[paths[node][1]]
+                        best_distance, best_park = candidate, park_id
+                        best_access_offset, best_evidence = access_offset, evidence
             street = _street(building)
             position = _position_from_low_node(building, street[0])
-            for access_position, access_offset, park_id in access_by_street.get(street, ()):
-                candidate = building.snap_offset + access_offset + abs(position - access_position)
+            for access_position, access_offset, park_id, evidence in access_by_street.get(street, ()):
+                candidate = snap + access_offset + abs(position - access_position)
                 if candidate < best_distance:
                     best_distance, best_park = candidate, park_id
-        if best_park is None:
-            distances.append((building.building_id, None, None))
-        else:
-            distances.append((building.building_id, best_park, round(best_distance, 1)))
+                    best_access_offset, best_evidence = access_offset, evidence
 
-    return pd.DataFrame(distances, columns=["building_id", "closest_park_access_id", "distance_manhattan"])
+        if best_park is not None:
+            status = ROUTED
+            distance = round(best_distance, 1)
+        else:
+            distance, best_access_offset, best_evidence = None, float("nan"), None
+            if no_target is not None:
+                # A region-wide cause is reported as such even for a footprint
+                # that is itself off-network: "there is no park to walk to" is
+                # the finding, and blaming the building would hide it.
+                status = no_target
+            elif not attached:
+                status = BUILDING_OFF_NETWORK
+            else:
+                # Both ends are on the network and the network does not join
+                # them: a genuine island, or a road layer that was never noded.
+                status = NO_ROUTE
+        distances.append((
+            building.building_id, best_park, distance, status, snap, best_access_offset, best_evidence,
+        ))
+
+    return pd.DataFrame(distances, columns=columns)
 
 
 def get_closest_park_euclidean(
@@ -317,15 +413,37 @@ def get_closest_park(
     geo_buildings_gdf: gpd.GeoDataFrame,
     geo_park_access_gdf: gpd.GeoDataFrame,
     geo_park_sites_gdf: gpd.GeoDataFrame,
+    max_snap_distance: float = 100.0,
 ) -> pd.DataFrame:
     """Combine network and Euclidean nearest-park distances into one row per building.
 
     Every building is kept: with no reachable park (or none within the search
-    buffer) its distances are null.
+    buffer) the network distance is null and `route_status` says which.
     """
-    manhattan_df = get_closest_park_manhattan(geo_graph, geo_buildings_gdf, geo_park_access_gdf)
+    manhattan_df = get_closest_park_manhattan(
+        geo_graph, geo_buildings_gdf, geo_park_access_gdf, max_snap_distance
+    )
     euclidean_df = get_closest_park_euclidean(geo_buildings_gdf, geo_park_sites_gdf)
     return pd.merge(manhattan_df, euclidean_df, on="building_id", how="left")
+
+
+def _log_route_statuses(geo_code: str, df: pd.DataFrame, max_snap_distance: float) -> dict[str, int]:
+    """Report how each building's walk ended, so a region of nulls says why.
+
+    One line per region rather than per building: a city of 40 000 footprints
+    with no mapped ways would otherwise bury the run in warnings. The counts are
+    in the CSV too; this is so the reason reaches someone reading a log.
+    """
+    counts = {status: int((df["route_status"] == status).sum()) for status in ROUTE_STATUSES}
+    unrouted = {k: v for k, v in counts.items() if k != ROUTED and v}
+    if unrouted:
+        logger.warning(
+            f"T300 {geo_code}: {sum(unrouted.values())} of {len(df)} buildings have no walking distance — "
+            f"{unrouted}. `building_off_network` and `access_off_network` mean a straight-line approach "
+            f"longer than max_snap_distance ({max_snap_distance:g} m); `no_route` means both ends are on "
+            "the network but it does not join them (an island, or a road layer that was never noded)."
+        )
+    return counts
 
 
 def process_geo_code(
@@ -345,6 +463,7 @@ def process_geo_code(
 
     Writes `T300_<geo_code>.csv` with columns building_id,
     closest_park_access_id, distance_manhattan (network distance),
+    route_status, building_snap_distance, park_access_snap_distance,
     closest_park_site_id, distance_euclidean, <sub_geo_level>. Returns the
     DataFrame, the cached CSV when overwrite is False, or None on error.
     """
@@ -368,8 +487,10 @@ def process_geo_code(
             geo_road_nodes_gdf, geo_road_edges_gdf, geo_park_access_gdf, geo_buildings_gdf
         )
         geo_park_distance_df = get_closest_park(
-            sedona, geo_graph, geo_buildings_gdf, geo_park_access_gdf, geo_park_sites_gdf
+            sedona, geo_graph, geo_buildings_gdf, geo_park_access_gdf, geo_park_sites_gdf,
+            max_snap_distance=cfg.max_snap_distance,
         )
+        _log_route_statuses(geo_code, geo_park_distance_df, cfg.max_snap_distance)
         # Overlay lookup so the assignment always matches the one Merge aggregates by
         buildings_with_level = sedona.sql(
             f"""

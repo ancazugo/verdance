@@ -57,7 +57,7 @@ PROCESS_PARAMS: dict[str, tuple[str, ...]] = {
     "T3": ("buffer", "tree_area", "tree_height", "query_method"),
     "T30": ("low_threshold", "high_threshold", "gee_scale"),
     "T30_buildings": ("buffer", "low_threshold", "high_threshold", "gee_scale"),
-    "T300": (),
+    "T300": ("max_snap_distance",),
     "Tree_count": (),
     "Visibility": ("buffer", "tree_area", "tree_height"),
     "Spectral": ("start_date", "end_date", "imagery_ee_path", "cloud_coverage", "spectral_indexes", "composite"),

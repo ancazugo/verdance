@@ -42,6 +42,7 @@ Useful options:
 - `--parallel --n_workers 4` — process geo codes concurrently (per-geo Spark views are isolated, so results match sequential runs)
 - `--no-overwrite` — skip geo codes whose output CSV already exists (resume an interrupted run)
 - `--rebuild_cache` — rebuild `database/` from the current inputs instead of reusing it; also the way past an *inputs changed* refusal (see [The parquet input cache](#the-parquet-input-cache))
+- `--max_snap_distance` — how far (m) a footprint or park entrance may be from the pedestrian network and still be attached to it in T300 (default `100`; `0` = no limit); overrides the config key of the same name
 - `--query_method sql|rdd` — Sedona join strategy for T3 (default `sql`). `sql` uses an indexed spatial join and returns a row for *every* building, with `tree_count` 0 where no tree is in range; `rdd` omits those buildings (Merge zero-fills them, so merged totals match, but its per-geo CSVs are incomplete on their own). On the London region (2.83M buildings × 2.58M trees) `sql` took 47 s against 74 s for `rdd`
 - `--tree_area` / `--tree_height` — a tree counts in T3 and Visibility only if its canopy area (m²) and height (m) are *strictly greater* than these (defaults 10 and 3)
 - `--vis_engine raster|vector` — Visibility engine (default `visibility.engine`, i.e. `raster`; see [Tree visibility](#tree-visibility-visibility-optional))
@@ -227,6 +228,56 @@ First results (raster engine, 16 threads):
 | | 100 m | 9 min | 20.9 | 2.8 (2.1) | 60.7 % → 17.5 % |
 
 These runs used flat ground and no context ring. With FABDEM terrain and the 100 m ring (210 k ring trees, 10.6 k ring buildings), Bogotá took 13 min per buffer; the share meeting the 3 by visibility barely moved (10.7 % → 10.7 % at 50 m, 17.5 % → 17.6 % at 100 m) — most of the city sits on the flat Sabana — but terrain changed the visible-tree count of 27–34 % of buildings on the eastern hillsides (Chapinero, La Candelaria, Santa Fe) against 6–8 % on the plain, and the ring added candidates for 0.3 % (50 m) and 0.9 % (100 m) of buildings. Rerunning T3 with the ring trees raised the count of 6,328 edge buildings at 50 m (the share meeting the 3 by proximity went from 28.9 % to 29.0 %). After Merge, 0.2 % of Bogotá's buildings meet 3-30-300 with 3 = trees nearby and 0.1 % with 3 = trees in view — the 30 is the binding criterion (0.3 % of buildings have 30 % canopy within 100 m) — and per UPZ 21–36 % of the trees within 50 m of a building are in view from it (10–19 % within 100 m). Peak memory was 0.6 GB (Cambridge) and 4.3 GB (Bogotá). Swapping Verisk for GBA heights in Cambridge changed `meets_3` for 1.6 % of buildings. Where vegetation comes from the CHM, every canopy pixel blocks — street trees hide each other — so a smaller share of the candidates is visible than with crown polygons.
+
+## Walking distance to a park (T300)
+
+T300 reports two distances per building: `distance_euclidean`, the straight line from the footprint to the nearest qualifying park polygon, and `distance_manhattan`, the walk — a shortest path over the road network weighted by `road_edge_length`, between a park entrance and the footprint.
+
+### What the walk is made of
+
+A footprint and a park entrance are points; the network is a set of lines. Each end of the walk therefore has a **straight-line approach** onto the network, and both are included in the reported distance. Points are attached to a position *along* the nearest edge rather than to its nearest vertex: a home and a gate 200 m and 250 m along a 1 km street are 50 m apart, where snapping to vertices would send the walk out to the end of the street and back for 450 m — failing the 300 m criterion for no reason but where the graph happens to have a node.
+
+Those approaches cross whatever lies between the point and the street — a fence, a railway cutting, a river. Past `max_snap_distance` metres (default 100) that is not a walk but a guess, so the point is not attached at all and the building is reported with the reason instead of a number. The case this is for: a park with no mapped entrance gets its own interior point as a stand-in access point, and before the limit a house 20 m off the street was reported **150 m** from a park it has no mapped way into — 20 m to the street, 50 m along it, and 80 m straight through the boundary. Set `max_snap_distance: 0` to lift the limit, and raise it for rural areas where homes genuinely stand a long way off any mapped way.
+
+Each building publishes `building_snap_distance` and `park_access_snap_distance` — how much of the reported walk was straight-line, at each end — with the second belonging to the entrance actually used, not the nearest one.
+
+### Which entrance, and how well it is known
+
+Not every access point is an entrance. Three tiers are distinguished, and each access point carries its tier in `access_evidence`; the building row publishes the tier of the entrance the walk actually used, in `park_access_evidence`:
+
+| `access_evidence` | What it is |
+|---|---|
+| `mapped_entrance` | A node tagged as an entrance or gate on the park. Someone surveyed a way in |
+| `path_crossing` | A point where a mapped path or road crosses the park boundary. A way in is implied by the network, not stated |
+| `interior_point` | No gate and no crossing: the park's own interior point stands in. Not evidence of a way in at all — a guess, and the reason `max_snap_distance` exists |
+
+Each park is judged on its own evidence, so a surveyed park beside an unsurveyed one is not dragged down to the weaker tier. The tiers are a precedence, not a union: a park with a gate publishes only its gates, and the crossings and the interior point are not added as extra candidates. When the study supplies its own access-point file, every point is `supplied` — verdance has no basis to grade what it did not derive. A run logs the counts per tier and warns when any park fell back to its interior point.
+
+### Which spaces count as a park
+
+`park_min_area_ha` and `columns.park_function_col` / `park_function_value` decide which polygons are parks at all; everything downstream measures distance to that set. `park_function_value` accepts a list as well as a single value, because what counts as public green space is local — a study may need `["park", "garden", "recreation_ground"]` where another needs one tag. Each park keeps its measured `park_area_m2`, so the area filter can be audited after the fact rather than inferred from the geometry again.
+
+The judgement is recorded with the results. The compliance and unit parquets carry `verdance_park_eligibility` metadata naming the area criterion, the qualifying column and values, and the access evidence tiers in play, plus `quality_assessed: false` — verdance filters on what the data says a space *is*, never on whether it is pleasant, safe or maintained, and the flag says so rather than letting a reader assume otherwise. A sibling `verdance_distances` key labels which distance each column holds, straight line or network walk, so an export does not have to know the column-naming convention.
+
+### Why a building has no walk
+
+Four different things end a route with no number, and `route_status` says which:
+
+| `route_status` | Meaning |
+|---|---|
+| `routed` | A walk was found. `distance_manhattan` is it |
+| `no_access_in_range` | No park access point anywhere in the search buffer. A finding about the city |
+| `building_off_network` | The footprint is further than `max_snap_distance` from any mapped way |
+| `access_off_network` | Park entrances exist, but none within `max_snap_distance` of the network — a fenced park, or a park whose only access point is an interior stand-in |
+| `no_route` | Both ends are attached and the network does not join them: a genuine island, or a road layer that was never noded |
+
+Only `no_access_in_range` licenses reading a missing distance as "this building has no park within 300 m". Merge enforces that: with a search buffer of at least 300 m, a null distance evaluates `meets_300` to `False` under that status alone, and leaves it unknown under the other three with the cause in `t300_evidence`. Before T300 recorded the reason, all four read as a documented absence, so a building whose walk simply could not be measured was published as non-compliant. A T300 output written before `route_status` existed keeps the old reading, since it cannot say why.
+
+A region whose buildings end without a walk logs one line naming the counts, not one line per building.
+
+### Networks that are genuinely apart
+
+Disconnected components are kept, not bridged. A building on an island reaches its own island's park and not the mainland's, and a park across a river is reached over the bridge — 1.7 km where the straight line is 100 m. Both follow from seeding the search from a virtual node joined to *every* entrance rather than from one of them, and both are pinned as regressions.
 
 ## Merge and the 3-30-300 rule
 

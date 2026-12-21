@@ -18,7 +18,7 @@ from pyspark.sql.dataframe import DataFrame
 from pyspark.sql.session import SparkSession
 
 from .config.schema import VerdanceConfig
-from .pipeline import build_buildings_overlay, ensure_dggs_files, unit_output_name
+from .pipeline import build_buildings_overlay, ensure_dggs_files, park_eligibility, unit_output_name
 from .utils.data_processing import save_temp_file, sql_str
 from .utils.manifest import (
     FAILED,
@@ -28,7 +28,7 @@ from .utils.manifest import (
     read_module_status,
     warn_on_incomplete_runs,
 )
-from .utils.run_status import SPARSE_QUERY_METHOD, region_evidence
+from .utils.run_status import NO_ACCESS_IN_RANGE, SPARSE_QUERY_METHOD, region_evidence
 
 
 def module_output_dirs(
@@ -498,6 +498,7 @@ def attach_criterion_status(
         df[status_col], df[evidence_col] = _resolve_status(
             source, region_status, region_reason, licensed, has_value,
             module_status, null_distance_fails=null_distance_fails,
+            route_status=df["route_status"] if "route_status" in df.columns else None,
         )
     return df
 
@@ -519,9 +520,15 @@ def _status_key_column(module_status, df: pd.DataFrame) -> str | None:
 
 def _resolve_status(
     source: CriterionSource, region_status, region_reason, licensed, has_value,
-    module_status, *, null_distance_fails: bool,
+    module_status, *, null_distance_fails: bool, route_status: "pd.Series | None" = None,
 ) -> tuple[pd.Series, pd.Series]:
-    """Refine a region's verdict with whether this building actually has a value."""
+    """Refine a region's verdict with whether this building actually has a value.
+
+    `route_status` is T300's own account of why a building has no walking
+    distance (`t300.ROUTE_STATUSES`). Only one of its values licenses reading a
+    null distance as "no park within reach": the others say the walk could not
+    be measured, which is a different finding and must not become a `False`.
+    """
     status = region_status.copy()
     reason = region_reason.copy()
 
@@ -532,10 +539,28 @@ def _resolve_status(
     # Measured region, no value for this building: why there is none decides.
     absent = measured & ~has_value
     if source.name == "t300" and null_distance_fails:
-        # The search buffer reached at least 300 m, so "no distance" means no
-        # park was reachable rather than nothing was looked for.
-        status = status.mask(absent, UNREACHABLE)
-        reason = reason.mask(absent, "no park within a search buffer of at least 300 m")
+        # The search buffer reached at least 300 m, so "no distance" *can* mean
+        # no park was reachable rather than nothing was looked for. Whether it
+        # does is what `route_status` answers: of the four ways a walk ends with
+        # no number, only one is a finding about the city. The other three are
+        # findings about the data — a footprint nowhere near a mapped way, a
+        # park with no entrance on the network, a network that does not join the
+        # two — and turning those into "this building has no park within 300 m"
+        # would publish a failure the run never established. Before T300
+        # recorded the reason there was no way to tell them apart, so all four
+        # were read as unreachable.
+        unreachable = absent
+        if route_status is not None:
+            searched = route_status.reindex(absent.index) == NO_ACCESS_IN_RANGE
+            unmeasurable = absent & ~searched
+            unreachable = absent & searched
+            status = status.mask(unmeasurable, INCOMPLETE)
+            reason = reason.mask(
+                unmeasurable,
+                "T300 could not establish a walk: " + route_status.reindex(absent.index).astype(str),
+            )
+        status = status.mask(unreachable, UNREACHABLE)
+        reason = reason.mask(unreachable, "no park within a search buffer of at least 300 m")
     elif source.process == "T3":
         why = (
             f"{source.process} ran with query_method={module_status.query_method!r}, "
@@ -840,9 +865,13 @@ def compute_compliance(
     evaluated = mask_flags_by_status(evaluated, sources)
 
     db_dir = Path(cfg.output.base_dir) / "database"
-    write_rule_parquet(evaluated, db_dir / f"{out_name}.parquet", {
-        "t3_metric": rule_t3_metric, "t3_col": tree_col, "t30_col": canopy_col, "distance_col": distance_col,
-        "status_cols": [f"{s.name}_status" for s in sources],
+    write_parquet_with_metadata(evaluated, db_dir / f"{out_name}.parquet", {
+        "verdance_rule": {
+            "t3_metric": rule_t3_metric, "t3_col": tree_col, "t30_col": canopy_col,
+            "distance_col": distance_col, "status_cols": [f"{s.name}_status" for s in sources],
+        },
+        "verdance_distances": distance_labels(list(evaluated.columns)),
+        "verdance_park_eligibility": park_eligibility(cfg),
     })
 
     summary = summarise_rule(evaluated, geo_level)
@@ -1038,6 +1067,43 @@ def write_parquet_with_metadata(df: pd.DataFrame, path: Path, metadata: dict[str
     finally:
         if tmp.exists():
             tmp.unlink(missing_ok=True)
+
+
+#: What each published distance is a distance *between*. `distance_manhattan` is
+#: not a Manhattan distance and never was — it is a network route — and
+#: `euclidean` does not say that its two ends are a footprint and a park polygon
+#: while the network one ends at an *access point*. The names are kept, because
+#: renaming a published column breaks every existing study's exports and map
+#: stores for no measurement gain; the definition travels with the table
+#: instead, the way `verdance_rule` and `verdance_denominators` already do.
+DISTANCE_LABELS = {
+    "distance_euclidean": (
+        "Straight line from the building footprint to the nearest qualifying park polygon, in metres. "
+        "Not a walk: nothing between the two is accounted for."
+    ),
+    "distance_manhattan": (
+        "Walk over the road network from the building footprint to the nearest reachable park access "
+        "point, in metres, weighted by road_edge_length and including the straight-line approach at "
+        "each end (see building_snap_distance and park_access_snap_distance). Despite the column name "
+        "this is not a Manhattan distance. `route_status` says whether a walk was established at all, "
+        "and `park_access_evidence` what the access point was."
+    ),
+}
+
+
+def distance_labels(columns: "list[str] | pd.Index") -> dict[str, str]:
+    """`DISTANCE_LABELS` for the distance columns a table actually has.
+
+    Matches the unit-level `park_distance_*` names as well as the per-building
+    `distance_*` ones, since both carry the same two measurements.
+    """
+    out = {}
+    for column in columns:
+        for base, label in DISTANCE_LABELS.items():
+            if column in (base, f"park_{base}"):
+                out[column] = label
+                break
+    return out
 
 
 def write_rule_parquet(evaluated: pd.DataFrame, path: Path, rule: dict) -> None:
@@ -1712,7 +1778,11 @@ def process_data(
         write_parquet_with_metadata(
             result_df,
             db_dir / f"{unit_output_name('T3_30_300_spectral', dggs, dggs_resolution)}.parquet",
-            {"verdance_denominators": rule_denominators(list(result_df.columns))},
+            {
+                "verdance_denominators": rule_denominators(list(result_df.columns)),
+                "verdance_distances": distance_labels(list(result_df.columns)),
+                "verdance_park_eligibility": park_eligibility(cfg),
+            },
         )
         write_run_outcome(
             db_dir / f"{unit_output_name('merge_outcome', dggs, dggs_resolution)}.json", result_df,

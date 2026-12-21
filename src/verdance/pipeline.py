@@ -16,6 +16,7 @@ from .dggs import get_system
 from .utils.cache import cache_dir_for
 from .utils import provenance as prov
 from .utils.data_processing import normalise_building_ids
+from .utils import run_status as prov_access
 
 
 def _write_parquet_atomic(df: pd.DataFrame | gpd.GeoDataFrame, path: Path) -> None:
@@ -415,6 +416,12 @@ def _setup_parquet_files(cfg: VerdanceConfig, db_dir: Path) -> None:
             parks_access_gdf,
             {col.park_id: "park_id", col.park_access_ref_col: "park_access_ref"},
         )
+    if "access_evidence" not in parks_access_gdf.columns:
+        # The study supplied these, so how each one was established is the
+        # study's to state. Recorded as `supplied` rather than as a mapped
+        # entrance: claiming evidence verdance did not gather is the mistake
+        # this column exists to stop.
+        parks_access_gdf = parks_access_gdf.assign(access_evidence=prov_access.SUPPLIED_ACCESS)
     _write_parquet_atomic(parks_access_gdf, db_dir / "parks_access.parquet")
 
     # One canonicalisation of building_id, here, before any module reads the
@@ -671,26 +678,78 @@ def _filter_buildings(buildings_gdf: gpd.GeoDataFrame, cfg: VerdanceConfig) -> g
     return buildings_gdf
 
 
+def park_eligibility(cfg: VerdanceConfig) -> dict:
+    """Which green spaces this run counted as parks, and on what evidence.
+
+    A pass rate for the "300" depends entirely on what was allowed to be a park,
+    and nothing in the output said. Three things decide it, and all three are
+    recorded so two cities' figures can be compared knowing whether they asked
+    the same question:
+
+    - `area_criterion_ha` — the minimum size, or None if every polygon counted
+      whatever its size. The WHO guidance behind the rule uses 0.5–1 ha.
+    - `qualifying_values` — the locally qualifying spaces a study named through
+      `columns.park_function_col` / `park_function_value`, or None where the run
+      took whatever the source called a park.
+    - `public_access_evidence` — how public access was established. For OSM that
+      is the `access` tag (`osm.exclude_private` drops private/no/customers);
+      for a study's own file it is the study's own selection, which verdance
+      cannot inspect.
+    - `quality_assessed` — whether any criterion beyond size and function was
+      applied. Always False today: verdance has no measure of a park's quality,
+      and saying so is better than leaving the question open.
+    """
+    col = cfg.columns
+    values = col.park_function_value
+    if values is not None and not isinstance(values, list):
+        values = [values]
+    from .config.schema import is_osm, is_overture
+    if is_osm(cfg.data.parks_sites):
+        access = "osm access tag" + ("" if cfg.osm.exclude_private else " (private spaces kept: exclude_private is off)")
+    elif is_overture(cfg.data.parks_sites):
+        access = "overture land use class, no access tag inspected"
+    else:
+        access = "supplied by the study; not inspected by verdance"
+    return {
+        "area_criterion_ha": cfg.park_min_area_ha,
+        "qualifying_column": col.park_function_col if values else None,
+        "qualifying_values": values if col.park_function_col else None,
+        "public_access_evidence": access,
+        "quality_assessed": False,
+    }
+
+
 def _filter_parks(parks_sites_gdf: gpd.GeoDataFrame, cfg: VerdanceConfig) -> gpd.GeoDataFrame:
     """Filter park sites by function and minimum area if configured; otherwise use all features.
 
     park_min_area_ha drops parks smaller than the threshold (area in the
     projected config CRS), e.g. 0.5–1 ha for the WHO green-space guideline
-    behind the 300 rule.
+    behind the 300 rule. `park_function_value` may name one qualifying value or
+    a list of them, since what counts as public green space differs between
+    cities.
+
+    Every surviving park keeps its `park_area_m2`, so a reader can see the
+    criterion was met rather than taking it on trust — and can apply a stricter
+    one without re-deriving areas from geometry.
     """
     col = cfg.columns
     if col.park_function_col and col.park_function_value:
         func_col = col.park_function_col
         func_val = col.park_function_value
+        values = func_val if isinstance(func_val, list) else [func_val]
         if func_col not in parks_sites_gdf.columns:
             raise ValueError(
                 f"park_function_col '{func_col}' not found in parks_sites columns: "
                 f"{list(parks_sites_gdf.columns)}"
             )
-        parks_sites_gdf = parks_sites_gdf[parks_sites_gdf[func_col] == func_val]
+        n_before = len(parks_sites_gdf)
+        parks_sites_gdf = parks_sites_gdf[parks_sites_gdf[func_col].isin(values)]
+        logger.info(f"Filtered parks on {func_col} in {values}: {n_before} → {len(parks_sites_gdf)}")
+    if "park_area_m2" not in parks_sites_gdf.columns:
+        parks_sites_gdf = parks_sites_gdf.assign(park_area_m2=parks_sites_gdf.geometry.area.round(1))
     if cfg.park_min_area_ha:
         n_before = len(parks_sites_gdf)
-        parks_sites_gdf = parks_sites_gdf[parks_sites_gdf.geometry.area >= cfg.park_min_area_ha * 10_000]
+        parks_sites_gdf = parks_sites_gdf[parks_sites_gdf["park_area_m2"] >= cfg.park_min_area_ha * 10_000]
         logger.info(f"Filtered parks to >= {cfg.park_min_area_ha} ha: {n_before} → {len(parks_sites_gdf)}")
     return parks_sites_gdf.reset_index(drop=True)
 

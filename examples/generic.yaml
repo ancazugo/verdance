@@ -169,6 +169,14 @@ output:
 # behind the 300 rule uses >= 0.5-1 ha. null keeps every park.
 park_min_area_ha: null
 
+# T300: how far (metres) a footprint or a park entrance may be from the pedestrian
+# network and still be attached to it. The walk verdance reports includes a
+# straight-line approach at each end, which crosses whatever lies between — a fence, a
+# railway, a river — so past this distance it is a guess rather than a route, and the
+# building is reported with the reason instead of a number. Raise it for rural study
+# areas where homes genuinely stand a long way off any mapped way; 0 means no limit.
+max_snap_distance: 100
+
 # Google Earth Engine project, needed for: Spectral, canopy_height_ee_path,
 # data.buildings: open_buildings, the remote heights sources (gba, utglobus,
 # open_buildings_temporal, ghs_built_h) and terrain (fabdem, the default for

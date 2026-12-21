@@ -28,6 +28,52 @@ from .manifest import BUFFERED_PROCESSES, FAILED, INCOMPLETE, MEASURED, ModuleSt
 #: The `query_method` under which T3 legitimately omits zero-tree buildings.
 SPARSE_QUERY_METHOD = "rdd"
 
+#: Why a building has no walking distance to a park, as T300 recorded it. Only
+#: `ROUTED` means one was found. The rest say what stopped it, which a bare null
+#: never did: "no park within the search buffer" is a finding about the city,
+#: while "this footprint is nowhere near a mapped way", "the park has no
+#: entrance on the network" and "the network does not join the two" are findings
+#: about the data. Merge needs the difference, because only the first licenses
+#: reading a missing distance as a building with no park within 300 m.
+#:
+#: Defined here rather than in `t300` so Merge can read them without importing
+#: osmnx and networkx; `t300` re-exports them as the module that writes them.
+ROUTED = "routed"
+NO_ACCESS_IN_RANGE = "no_access_in_range"
+BUILDING_OFF_NETWORK = "building_off_network"
+ACCESS_OFF_NETWORK = "access_off_network"
+NO_ROUTE = "no_route"
+
+ROUTE_STATUSES = (ROUTED, NO_ACCESS_IN_RANGE, BUILDING_OFF_NETWORK, ACCESS_OFF_NETWORK, NO_ROUTE)
+
+#: Columns T300 publishes beside the distance, so a reader can tell a verified
+#: walk from a guess and a long walk from a missing entrance.
+ROUTE_COLUMNS = (
+    "route_status", "building_snap_distance", "park_access_snap_distance", "park_access_evidence",
+)
+
+#: How a park access point came to exist, in descending order of evidence. The
+#: distinction the 3-30-300 measurement guidance asks for: a walk to a mapped
+#: gate and a walk to a point invented in the middle of a park are not the same
+#: measurement, and the second was indistinguishable from the first.
+#:
+#: - `supplied` — from the study's own access-point file. How it was established
+#:   is the study's to state; verdance did not derive it.
+#: - `mapped_entrance` — an OSM `barrier=gate`/`entrance` node on the park's
+#:   boundary. Someone surveyed a way in.
+#: - `path_crossing` — where the park's boundary crosses a road or path. A way in
+#:   is likely but was never mapped as one.
+#: - `interior_point` — a point inside the park, standing in because neither of
+#:   the above was found. **Not evidence of access at all**: a park ringed by a
+#:   fence with no mapped gate looks exactly like this, and a walk "to" such a
+#:   point ends by crossing the boundary wherever the straight line happens to.
+SUPPLIED_ACCESS = "supplied"
+MAPPED_ENTRANCE = "mapped_entrance"
+PATH_CROSSING = "path_crossing"
+INTERIOR_POINT = "interior_point"
+
+ACCESS_EVIDENCE = (SUPPLIED_ACCESS, MAPPED_ENTRANCE, PATH_CROSSING, INTERIOR_POINT)
+
 
 def region_output_path(output_dir: Path, process: str, geo_code, buffer: int | None = None) -> Path:
     """Path of the per-region CSV a module writes for one geo code.

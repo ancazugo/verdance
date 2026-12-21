@@ -48,7 +48,7 @@ def _callback(
 
 
 # Flags that tune a per-geo-code module; warned about when the chosen process ignores them
-_TUNABLE_FLAGS = {"buffer", "tree_area", "tree_height", "low_threshold", "high_threshold", "gee_scale", "query_method"}
+_TUNABLE_FLAGS = {"buffer", "tree_area", "tree_height", "low_threshold", "high_threshold", "gee_scale", "query_method", "max_snap_distance"}
 
 
 def _warn_ignored_flags(process: str, process_fns: dict) -> None:
@@ -95,6 +95,7 @@ def run(
     rule_distance: str = typer.Option("euclidean", "--rule_distance", help="Merge: park distance for the rule's '300': euclidean (straight line, WHO) or network"),
     rule_t3_metric: str = typer.Option("proximity", "--rule_t3_metric", help="Merge: the rule's '3' counts T3 trees within --rule_t3_buffer (proximity) or trees visible from some floor (visibility, needs Visibility at that buffer); both flags are reported"),
     fail_on_partial: bool = typer.Option(False, "--fail_on_partial", help="Merge: exit 2 if any criterion has unmeasured buildings, for callers that must not publish a partial run (the merged table and database/merge_outcome.json are written either way)"),
+    max_snap_distance: Optional[float] = typer.Option(None, "--max_snap_distance", help="T300: how far (m) a footprint or park entrance may be from the pedestrian network and still be attached to it; beyond it the walk is refused and the reason recorded (0 = no limit); overrides max_snap_distance"),
     rebuild_cache: bool = typer.Option(False, "--rebuild_cache", is_flag=True, help="Rebuild database/ from the current inputs instead of reusing the cache; also the way past an inputs-changed refusal (every module then has to be re-run)"),
     parallel: bool = typer.Option(False, "--parallel", is_flag=True, help="Run geo codes in parallel"),
     n_workers: int = typer.Option(2, "--n_workers", help="Number of parallel workers"),
@@ -143,6 +144,11 @@ def run(
 
     if observer_mode is not None:
         logger.warning("--observer_mode is deprecated and ignored: observers are facade points at every floor")
+    if max_snap_distance is not None:
+        if max_snap_distance < 0:
+            typer.echo(f"Error: --max_snap_distance must be >= 0, got {max_snap_distance}", err=True)
+            raise typer.Exit(1)
+        cfg.max_snap_distance = max_snap_distance
     vis_engine = vis_engine or cfg.visibility.engine
     if vis_engine not in ("raster", "vector"):
         typer.echo(f"Error: --vis_engine must be 'raster' or 'vector', got '{vis_engine}'", err=True)
@@ -368,6 +374,7 @@ def run(
                 "buffer": buffer, "tree_area": tree_area, "tree_height": tree_height,
                 "query_method": query_method, "low_threshold": low_threshold,
                 "high_threshold": high_threshold, "gee_scale": gee_scale,
+                "max_snap_distance": cfg.max_snap_distance,
             }),
         },
         merge_existing=(geo_code is not None),

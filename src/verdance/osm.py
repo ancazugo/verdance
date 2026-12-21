@@ -15,6 +15,8 @@ from loguru import logger
 from osmnx._errors import InsufficientResponseError, ResponseStatusCodeError
 from shapely.geometry import MultiPolygon, Polygon
 
+from .utils.run_status import INTERIOR_POINT, MAPPED_ENTRANCE, PATH_CROSSING
+
 # Residential building=* values fetched by default; override with osm.building_types.
 DEFAULT_BUILDING_TYPES = [
     "residential", "house", "apartments", "detached", "semidetached_house",
@@ -229,9 +231,19 @@ def derive_park_access_points(
     Per park: OSM entrance/gate nodes within ENTRANCE_SNAP_DISTANCE of its
     boundary; else intersection points of its boundary with road edges; else
     its representative point. Output columns: park_id (unique per access
-    point), park_access_ref (the park's park_id), Point geometry.
+    point), park_access_ref (the park's park_id), `access_evidence`, Point
+    geometry.
+
+    `access_evidence` records which of those three it was, because they are not
+    the same measurement and nothing used to tell them apart. The last tier is
+    the one that matters: a park with no mapped gate and no path across its
+    boundary gets a point in its middle, and a walk "to" that point ends by
+    crossing the boundary wherever the straight line happens to fall. That is
+    not evidence of a way in, and reporting it as a distance to a park entrance
+    says the opposite.
     """
     logger.info(f"Deriving park access points for {len(parks_gdf)} parks")
+    #: park_id -> [(point, evidence)]
     points: dict[str, list] = {pid: [] for pid in parks_gdf["park_id"]}
     boundaries = parks_gdf[["park_id", "geometry"]].copy()
     boundaries["geometry"] = boundaries.geometry.boundary
@@ -242,7 +254,7 @@ def derive_park_access_points(
             entrances_gdf, boundaries, how="inner", max_distance=ENTRANCE_SNAP_DISTANCE
         )
         for row in snapped.itertuples():
-            points[row.park_id].append(row.geometry)
+            points[row.park_id].append((row.geometry, MAPPED_ENTRANCE))
         for pid in snapped["park_id"].unique():
             points[pid] = _thin_points(points[pid])
         logger.info(f"Matched {len(snapped)} OSM entrance nodes to {snapped['park_id'].nunique()} parks")
@@ -253,25 +265,38 @@ def derive_park_access_points(
         hits = gpd.sjoin(remaining, edges, predicate="intersects")
         for row in hits.itertuples():
             crossing = row.geometry.intersection(edges.geometry.iloc[row.index_right])
-            points[row.park_id].extend(_extract_points(crossing))
+            points[row.park_id].extend((pt, PATH_CROSSING) for pt in _extract_points(crossing))
         for pid in remaining["park_id"]:
             points[pid] = _thin_points(points[pid])
 
     records = []
     for park in parks_gdf.itertuples():
-        park_points = points[park.park_id] or [park.geometry.representative_point()]
-        for i, pt in enumerate(park_points):
-            records.append({"park_id": f"{park.park_id}_acc{i}", "park_access_ref": park.park_id, "geometry": pt})
+        park_points = points[park.park_id] or [(park.geometry.representative_point(), INTERIOR_POINT)]
+        for i, (pt, evidence) in enumerate(park_points):
+            records.append({
+                "park_id": f"{park.park_id}_acc{i}", "park_access_ref": park.park_id,
+                "access_evidence": evidence, "geometry": pt,
+            })
 
     if records:
         access_gdf = gpd.GeoDataFrame(records, crs=crs)
     else:
         access_gdf = gpd.GeoDataFrame(
-            {"park_id": pd.Series(dtype=str), "park_access_ref": pd.Series(dtype=str)},
+            {"park_id": pd.Series(dtype=str), "park_access_ref": pd.Series(dtype=str),
+             "access_evidence": pd.Series(dtype=str)},
             geometry=[],
             crs=crs,
         )
-    logger.info(f"Derived {len(access_gdf)} park access points")
+    counts = access_gdf["access_evidence"].value_counts().to_dict() if len(access_gdf) else {}
+    logger.info(f"Derived {len(access_gdf)} park access points: {counts}")
+    guessed = counts.get(INTERIOR_POINT, 0)
+    if guessed:
+        logger.warning(
+            f"{guessed} of {len(access_gdf)} park access points are the park's own interior point: those "
+            "parks have no mapped entrance and no path crossing their boundary, so nothing establishes a "
+            "way in. Distances to them carry access_evidence='interior_point' — filter on it before "
+            "reading them as walks to an entrance."
+        )
     return access_gdf
 
 
@@ -306,12 +331,12 @@ def _extract_points(geom) -> list:
 
 
 def _thin_points(pts: list) -> list:
-    """Drop near-duplicate points (within ACCESS_POINT_SPACING metres)."""
+    """Drop near-duplicate (point, evidence) pairs (within ACCESS_POINT_SPACING metres)."""
     seen = set()
     thinned = []
-    for pt in pts:
+    for pt, evidence in pts:
         key = (round(pt.x / ACCESS_POINT_SPACING), round(pt.y / ACCESS_POINT_SPACING))
         if key not in seen:
             seen.add(key)
-            thinned.append(pt)
+            thinned.append((pt, evidence))
     return thinned
