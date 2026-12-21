@@ -47,6 +47,14 @@ output:
 All inputs are vector files readable by GeoPandas (GeoPackage, Shapefile, GeoJSON,
 (Geo)Parquet…).
 
+**Only the census boundaries are required of every study.** Each process reads its own
+inputs, and asks only for those: `T30` from a canopy raster needs a boundary file and
+that raster — no footprints, no parks, no network, no provider account — while `T300`
+needs footprints, parks, entrances and roads. A config missing something is refused by
+name, before Spark starts (`T300 cannot run: this config does not set …`), and
+`verdance validate` lists which processes the config is ready for and what each of the
+others still wants.
+
 - **Census boundaries** (required, always a file) — one polygon per unit of the *finest*
   geography, with a column for every level of the hierarchy (e.g. district and tract
   codes). They define the study area, including where remote layers are fetched.
@@ -61,12 +69,18 @@ All inputs are vector files readable by GeoPandas (GeoPackage, Shapefile, GeoJSO
   [Building heights](modules.md#building-heights-heights).
 - **Trees** — canopy polygons with height and area attributes (a single file or a
   directory of tiles), or segment them from a CHM with the `Trees` process — see
-  [Tree segmentation](modules.md#tree-segmentation-trees). Where the inventory covers
+  [Tree segmentation](modules.md#tree-segmentation-trees). A file with several layers is
+  read at `columns.tree_layer` and refused if it has no such layer, rather than falling
+  back to whichever layer comes first; heights and crown areas are converted from
+  `data.tree_units` (`m` or `ft`); and a file whose coordinates carry no CRS must declare
+  `data.trees_crs` — see [Reading someone else's tree inventory](modules.md#reading-someone-elses-tree-inventory).
+  Where the inventory covers
   only part of the city, declare it with `tree_survey_extent` (a polygon file) and
   `tree_survey_includes_private`; without them every unit is taken to be fully
   surveyed — see [How much of the area was observed](modules.md#how-much-of-the-area-was-observed).
-- **Canopy for T30** — one of: a directory of CHM raster tiles (`.tif`,
-  `chm_tiles_dir`); the Meta/WRI global canopy height model from AWS (`meta_chm: v1` or
+- **Canopy for T30** — one of: a directory of canopy raster tiles (`.tif`,
+  `chm_tiles_dir`, with `canopy_product` saying whether they hold heights, a 0/1 mask or
+  fractional cover); the Meta/WRI global canopy height model from AWS (`meta_chm: v1` or
   `v2`, no account needed); a GEE canopy-height asset (`canopy_height_ee_path`, needs
   `gee_project`); or the tree polygons above. See
   [Canopy cover source](modules.md#canopy-cover-source-t30-t30_buildings).

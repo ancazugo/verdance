@@ -94,22 +94,39 @@ class ColumnMapping:
 class DataPaths:
     """Where each input layer is read from: a file path, or a remote source name."""
 
-    buildings: str
-    """Building footprints: a file path, or one of `osm`, `overture`, `open_buildings`."""
-    parks_sites: str
-    """Park polygons: a file path, or `osm` / `overture`."""
-    parks_access: str
-    """Park access points: a file path, or `osm`."""
-    roads: str
-    """Road edges: a file path, or `osm`."""
-    census_boundaries: str
-    """Census unit boundaries, carrying every column named in `columns.geo_levels`."""
+    buildings: str | None = None
+    """Building footprints: a file path, or one of `osm`, `overture`, `open_buildings`.
+    Needed by the processes that measure per building; a neighbourhood-canopy study can
+    leave it out, and whichever process needs it says so by name."""
+    parks_sites: str | None = None
+    """Park polygons: a file path, or `osm` / `overture`. Needed by T300."""
+    parks_access: str | None = None
+    """Park access points: a file path, or `osm`. Needed by T300."""
+    roads: str | None = None
+    """Road edges: a file path, or `osm`. Needed by T300."""
+    census_boundaries: str | None = None
+    """Census unit boundaries, carrying every column named in `columns.geo_levels`.
+    The one layer every process needs: it defines the study area."""
     road_nodes: str | None = None
     """Road nodes, when the road network is split across two files."""
     trees_dir: str | None = None
     """Single vector/parquet file or directory of segmented tree crowns — written by
     `Trees`, read by `T3`, `Tree_count`, `Visibility`, and as a fallback by `T30` /
     `T30_buildings` when no CHM source is configured."""
+    trees_layer_required: bool = True
+    """Whether a multi-layer tree file must contain `columns.tree_layer`. True refuses a
+    file whose layers do not include it, rather than silently reading the first one —
+    which in a survey GeoPackage is as likely to be the points, the hedges or the
+    metadata table as the crowns."""
+    tree_units: str = "m"
+    """Linear unit of the tree inventory's height and area columns: `m` or `ft`. A
+    survey in feet read as metres makes every crown three times too tall and every
+    canopy ten times too large, and nothing in the file says which it is."""
+    trees_crs: str | None = None
+    """Source CRS of a tree file whose coordinates carry none, e.g. `EPSG:27700`.
+    Required for such a file: coordinates with no CRS are not in the study's CRS by
+    default, they are in an unknown one, and assuming otherwise silently puts every
+    crown in the wrong place."""
     tree_survey_extent: str | None = None
     """Polygon file bounding what the tree inventory actually covers. A street-tree
     survey covers the highway, not the city: without this, every unit is assumed to be
@@ -124,6 +141,22 @@ class DataPaths:
     chm_tiles_dir: str | None = None
     """Directory of canopy height model tiles. Suits survey tiles; globally-tiled
     models belong in `meta_chm`, which reads only the boundary window."""
+    canopy_product: str = "height"
+    """What `chm_tiles_dir`'s pixels hold: `height` (metres, binarised by the run's
+    height band — the default, and what a CHM is), `mask` (0 = no canopy, 1 = canopy,
+    already thresholded by whoever made it) or `fraction` (the share of the pixel under
+    canopy, on 0..`canopy_fraction_max`). Reading a mask or a fractional product as a
+    height model silently reports nonsense: a 0/1 mask measured against a 3-60 m band
+    has no pixel in the band at all, so a fully wooded unit reads 0 % cover."""
+    canopy_fraction_max: float = 100.0
+    """The value a `fraction` product uses for full canopy: 100 for percentages, 1 for
+    a 0-1 share. Checked against the data, so a percentage declared as a share is
+    refused rather than read as a hundredfold canopy."""
+    canopy_nodata: float | None = None
+    """Nodata value of `chm_tiles_dir` tiles that do not declare one in the file. Many
+    products ship 255 or -9999 as plain numbers; read as data those are canopy or a
+    hole in the ground, never nothing. Refused when a tile declares a different value
+    itself, since one of the two is then wrong."""
     chm_pattern: str = "*.tif"
     """Glob for CHM tiles under `chm_tiles_dir` (searched recursively), used by T30,
     T30_buildings and Trees. Defra VOM hillshades (`VOM_HS_*`) are always skipped."""
@@ -306,6 +339,16 @@ class TerrainConfig:
     DTM raster file or directory, or null for flat ground."""
     resolution: float = 30.0
     """Download resolution in metres for the GEE sources (native is about 30 m)."""
+
+
+TREE_UNITS = {"m": 1.0, "ft": 0.3048}
+"""Linear units a tree inventory's heights and areas may be supplied in, and the
+metres per unit. Areas convert by the square, since verdance measures in m²."""
+
+
+CANOPY_PRODUCTS = ("height", "mask", "fraction")
+"""What a local canopy raster's pixels hold: metres of canopy height, a 0/1 canopy
+mask, or the fraction of the pixel under canopy."""
 
 
 WEIGHT_UNITS = ("dwellings", "residents")

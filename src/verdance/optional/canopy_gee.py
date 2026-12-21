@@ -47,7 +47,7 @@ def download_binary_canopy(
     high_threshold]) are 1 and other mapped pixels 0; at a coarser `scale`
     each pixel holds the canopy fraction of the native pixels it covers.
     Unmapped pixels are NaN — matching the nodata semantics of
-    t30.binarise_tiles so get_canopy_cover_raster works unchanged. When
+    t30.canopy_fraction_tiles so get_canopy_cover_raster works unchanged. When
     cache_path is given the array is cached as GeoTIFF and reused if
     overwrite is False (use gee_cache_path so the name encodes the settings).
     """

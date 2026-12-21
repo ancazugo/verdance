@@ -44,7 +44,7 @@ def meta_binary_canopy(
 
     Canopy pixels (height in [low_threshold, high_threshold]) are 1, other
     mapped pixels 0, unmapped pixels NaN (tile nodata) — the nodata semantics
-    of t30.binarise_tiles. Binarised before reprojection (nearest neighbour),
+    of t30.canopy_fraction_tiles. Binarised before reprojection (nearest neighbour),
     so no height is ever interpolated. When cache_path is given the mask is
     cached as GeoTIFF and reused if overwrite is False.
 
@@ -53,7 +53,7 @@ def meta_binary_canopy(
     ship no footprints, so an unimaged v1 pixel reads 0 and is counted as
     mapped-but-treeless, deflating cover where imagery is missing.
 
-    Unlike t30.binarise_tiles, this reads only the boundary window out of a VRT
+    Unlike t30.canopy_fraction_tiles, this reads only the boundary window out of a VRT
     over the tiles, because a Meta tile is 32768x32768 (v2) or 65536x65536 (v1)
     pixels — 8-32 GB if it were ever materialised whole.
     """

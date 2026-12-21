@@ -122,6 +122,15 @@ def run(
         typer.echo(f"Error: --process must be one of {sorted(valid_processes)}", err=True)
         raise typer.Exit(1)
 
+    # Only the boundaries are required of every config; this process's own
+    # inputs are checked here, before Spark starts, and named with the process
+    # that wants them.
+    from .config.requirements import missing_inputs
+
+    if missing := missing_inputs(cfg, process):
+        typer.echo("Error: " + "; ".join(f"this config does not set {m}" for m in missing), err=True)
+        raise typer.Exit(1)
+
     if query_method not in ("sql", "rdd"):
         typer.echo(f"Error: --query_method must be 'sql' or 'rdd', got '{query_method}'", err=True)
         raise typer.Exit(1)
@@ -291,13 +300,15 @@ def run(
         return
 
     from .api import PROCESS_FNS as _PROCESS_FNS, run_process_code as _run_process
+    from .config.requirements import needs_buildings
     from .pipeline import load_tables, unit_output_name
     from .utils.sedona_config import get_spark
 
     sedona = get_spark()
     # only T300 walks the road network and parks; the rest skip ~900 MB of reads
     tables = load_tables(sedona, cfg, dggs=dggs, dggs_resolution=dggs_resolution,
-                         load_roads_parks=(process == "T300"), rebuild_cache=rebuild_cache)
+                         load_roads_parks=(process == "T300"),
+                         load_buildings=needs_buildings(process), rebuild_cache=rebuild_cache)
     dirs = tables["output_dirs"]
 
     output_dir_map = {"T3": dirs["t3"], "T30": dirs["t30"], "T30_buildings": dirs["t30_buildings"], "T300": dirs["t300"], "Tree_count": dirs["tree_count"], "Visibility": dirs["visibility_vector"]}
@@ -591,7 +602,7 @@ def validate(
             warnings.append(f"terrain.source: local raster/directory not found: {cfg.terrain.source}")
 
     # Census columns: every geo_level (and any geo_level_names value) must be present
-    if Path(cfg.data.census_boundaries).exists():
+    if cfg.data.census_boundaries and Path(cfg.data.census_boundaries).exists():
         cols = _vector_columns(cfg.data.census_boundaries)
         if cols is None:
             warnings.append(f"Could not read columns of data.census_boundaries: {cfg.data.census_boundaries}")
@@ -604,7 +615,7 @@ def validate(
                     warnings.append(f"columns.geo_level_names[{level}]: '{name_col}' is not in the census file")
 
     # Buildings id column, when buildings come from a file
-    if building_source(cfg.data.buildings) is None and Path(cfg.data.buildings).exists():
+    if cfg.data.buildings and building_source(cfg.data.buildings) is None and Path(cfg.data.buildings).exists():
         cols = _vector_columns(cfg.data.buildings, cfg.columns.building_layer)
         if cols is None:
             warnings.append(
@@ -613,6 +624,19 @@ def validate(
             )
         elif cfg.columns.building_id and cfg.columns.building_id not in cols:
             errors.append(f"columns.building_id: '{cfg.columns.building_id}' is not a column of the buildings file")
+
+    # What the inputs themselves say they hold (verdance.validation)
+    from .validation import (
+        check_park_access_references,
+        check_projection,
+        check_tree_inventory,
+        runnable_processes,
+    )
+
+    for level, message in (
+        check_tree_inventory(cfg) + check_park_access_references(cfg) + check_projection(cfg)
+    ):
+        (errors if level == "error" else warnings).append(message)
 
     # Java is needed for every Spark-based process
     import os
@@ -641,6 +665,15 @@ def validate(
     typer.echo(f"  buildings:  {cfg.data.buildings}")
     typer.echo(f"  output:     {cfg.output.base_dir}")
     typer.echo(f"  heights:    {[s.label for s in cfg.heights.sources]}")
+    # Which processes this config can actually run: only the boundaries are
+    # required of every study, so a canopy-only config is complete for T30 and
+    # incomplete for T300 at the same time, and saying so beats a reader
+    # inferring it from which paths happen to be set.
+    ready = runnable_processes(cfg)
+    typer.echo(f"  ready for:  {[p for p, missing in ready.items() if not missing] or 'nothing'}")
+    for process, missing in ready.items():
+        if missing:
+            typer.echo(f"    {process}: needs {'; '.join(missing)}")
     if cfg.dggs:
         typer.echo(f"  dggs:       {cfg.dggs} @ res {cfg.dggs_resolution}")
 

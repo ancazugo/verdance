@@ -30,6 +30,15 @@ data:
   # chm_tiles_dir instead.
   trees_dir: /path/to/trees/
 
+  # Reading someone else's inventory: which layer of a multi-layer file holds
+  # the crowns (columns.tree_layer names it, and a file without it is refused
+  # rather than read from the top), what unit its heights and crown areas are
+  # in, and the CRS of a file whose coordinates carry none — required for such
+  # a file, since unreferenced coordinates are in an unknown system, not in crs.
+  trees_layer_required: true   # false reads the first layer when the named one is absent
+  tree_units: m                # m | ft
+  trees_crs: null              # e.g. EPSG:27700
+
   # What the tree inventory covers, where it is not the whole city. A street-tree
   # register covers the highway; without these, every unit is taken to be fully
   # surveyed and the strip that was surveyed speaks for the rest of it.
@@ -51,12 +60,24 @@ data:
 
   # Census/administrative boundary polygons (one row per census unit).
   # Always a file — this defines the study area, including for OSM queries.
+  # The one input every study needs: every other layer above is required only
+  # by the processes that read it, so a neighbourhood-canopy run can leave
+  # buildings, parks, access points and roads out entirely.
   census_boundaries: /path/to/census_tracts.gpkg
 
   # Directory of CHM (Canopy Height Model) raster tiles (.tif) for T30 and
   # T30_buildings. Set to null to use meta_chm, canopy_height_ee_path or the
   # tree polygons instead (see "Canopy source priority" below).
   chm_tiles_dir: null
+
+  # What those tiles' pixels hold: height (metres, the default, and what a CHM
+  # is), mask (0/1, already thresholded by whoever made it) or fraction (the
+  # share of each pixel under canopy, on 0..canopy_fraction_max). The numbers
+  # cannot tell you which: a mask read as a height model reports 0 % cover for
+  # a fully wooded unit, so the product is declared and checked against the data.
+  canopy_product: height
+  canopy_fraction_max: 100   # fraction only: 100 for percentages, 1 for a 0-1 share
+  canopy_nodata: null        # e.g. 255; applied only to tiles that declare none
 
   # Glob for the CHM tiles under chm_tiles_dir (searched recursively; T30,
   # T30_buildings and Trees). Defra VOM hillshades (VOM_HS_*) are always skipped.

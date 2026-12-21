@@ -126,6 +126,24 @@ T30 and T30_buildings pick their canopy source by what's configured, in priority
 
 Where T30 reports canopy per sub-geo unit, `T30_buildings` reports it per building, within `--buffer` metres of each footprint (`--buffer 0` for the footprint alone). Raster sources run distributed through Sedona (`RS_TileExplode` + `RS_ZonalStats`), so large CHM tile sets scale across Spark workers; the vector source uses an `ST_Intersection` area ratio. CHM nodata pixels are excluded from `total_pixels` in both modules. Where CHM tiles overlap (e.g. several survey years), `data.chm_overlap` decides which heights are used — `latest` (default; the last path in sorted order, i.e. the latest year for `<dir>/<year>/` layouts) or `max` (per-pixel maximum) — in T30, T30_buildings and Trees alike; T30_buildings first composites overlapping tiles into non-overlapping chunks under the CHM cache, since it sums pixel counts per tile. One difference to keep in mind: T30_buildings counts every pixel *touching* a buffer while T30 counts pixels whose *centre* falls in the unit. CHM tiles are searched recursively under `chm_tiles_dir`, matching `data.chm_pattern` (default `*.tif`); Defra VOM hillshades (`VOM_HS_*`, stored beside every height tile) are always skipped. In `Merge`, per-building canopy is averaged up to the geo level as `building_canopy_cover_<buffer>m` (included automatically when T30_buildings output exists).
 
+### What the raster's pixels hold
+
+A canopy height model, a canopy mask and a fractional-cover product are all "a canopy raster", and nothing in the numbers distinguishes them. Read as the wrong one the run still finishes: measured on fixtures, a 0/1 mask read as a height model has no pixel inside a 3–60 m band, so a fully wooded unit reports **0 %** cover, and a tile of 0/50/80/100 % cover — truly 57.5 % canopy — read the same way reports **25 %**, keeping the pixels between 3 % and 60 % and dropping the densest ones. So `chm_tiles_dir` tiles say which they are:
+
+```yaml
+data:
+  chm_tiles_dir: canopy/
+  canopy_product: mask        # height (default) | mask | fraction
+  canopy_fraction_max: 100    # fraction only: 100 for percentages, 1 for a 0-1 share
+  canopy_nodata: 255          # applied only to tiles that declare none themselves
+```
+
+- `height` — metres, binarised by the run's `--low_threshold`/`--high_threshold` band. The default, and what a CHM is.
+- `mask` — already thresholded by whoever made it: 1 is canopy, 0 is not. Refused if the tiles hold anything else, which is how a height model declared as a mask is caught.
+- `fraction` — the share of each pixel under canopy, averaged over the unit rather than thresholded. Values above `canopy_fraction_max` are refused: a percentage declared as a 0–1 share would otherwise read as a hundredfold canopy.
+
+`canopy_nodata` covers the products that ship 255 or −9999 as plain numbers. Read as data those are canopy or a hole in the ground; declared, they leave the denominator, so the unit reports cover over what was observed and the [coverage bounds](#how-much-of-the-area-was-observed) carry the rest. It applies only where the file itself is silent — a tile that declares a different value is refused rather than overridden, since one of the two is then wrong about this raster.
+
 ## What the canopy area is (T30, T30_buildings)
 
 Canopy cover is a share of ground, so the canopy it is measured from has to be an area that exists. Both modules therefore clip and union before they divide: crowns are cut to the unit or buffer, and the union of the pieces is taken, so a crown straddling a boundary contributes only its own part to each side, two records of the same overlapping canopy are counted once, and the canopy credited to an area can never exceed it.
@@ -219,6 +237,29 @@ Presets (`tree_segmentation.preset`, individual values overridable under `params
 On an independent check — Cambridge City Council's 2024 inventory (20,779 trees, not used in tuning; `scripts/evaluate_trees_survey.py`) — `vom` raised the share of surveyed trees matched within 3 m from 34 % to 46 % (F1 0.56 → 0.68), while `meta` matched 23 %, little better than `legacy_vom` on Meta: the gain on Meta did not transfer beyond London.
 
 Meta's smoother, whole-metre heights still split about one surveyed crown in two, so expect its T3 counts to run higher than LiDAR's (over Cambridge: 147k vs 120k T3-eligible trees with the tuned presets).
+
+## Reading someone else's tree inventory
+
+A tree inventory verdance did not produce is a file somebody else made, and the three things that decide what it measures are the three a file most often fails to say:
+
+```yaml
+data:
+  trees_dir: survey.gpkg
+  trees_crs: EPSG:27700    # required when the file's coordinates carry no CRS
+  tree_units: ft           # m (default) | ft — heights and crown areas
+columns:
+  tree_layer: crowns       # which layer of a multi-layer file holds them
+```
+
+- **Which layer.** A survey GeoPackage holds more than crowns: the points it was derived from, hedges, a metadata table. Reading whichever layer comes first measures whatever happens to be at the top of the file, so a file with several layers is read at `columns.tree_layer` and refused, with its layers named, if it has no such layer (`data.trees_layer_required: false` restores the old first-layer behaviour). A single-layer file is read whatever that layer is called — there is nothing to choose between.
+- **Which unit.** A 60 ft crown and a 60 m one are the same number. Read as metres, a survey in feet makes every crown three times too tall and every canopy area ten times too large — which passes a height band and reports a canopy percentage without ever looking wrong. `tree_units: ft` converts heights by 0.3048 and areas by its square, on read, and the conversion is logged.
+- **Which CRS.** Coordinates with no CRS are not in the study's CRS; they are in an unknown one. Labelling them with the study's puts every crown somewhere plausible and wrong, so an unreferenced file must declare `data.trees_crs` and is refused without it.
+
+`verdance validate` checks all three against the file itself, plus its geometry type (crowns or trunks, never lines), that the height and area columns exist, and that its extent reaches the study area at all — a layer that misses the city is the visible symptom of each of the faults above, and the run it produces is not empty-looking: T3 counts zero trees everywhere and publishes a city with no canopy. It also checks that park access points reference parks that exist, since `columns.park_access_ref_col` values matching no park id drop every entrance and fall back to interior points for the whole study.
+
+**The projection.** The loader refuses a geographic or non-metric `crs`, which catches the obvious mistake; the quiet one is a metric CRS made for somewhere else. `verdance validate` measures it rather than inferring it from the zone: a kilometre east and north of the study area's centre, and the square kilometre they span, against the ellipsoid. A correct UTM zone or national grid sits near 0.01 %; Fiji measured in UTM 32N is 1.5 % short in every direction and 3.0 % small in every area, and Bogotá in Web Mercator 1.0 % and 1.3 % — so the rule's 300 m and 30 % are measured on a stretched ruler, and every figure still looks like a figure. Anything past 0.5 % is reported.
+
+Study areas crossing the antimeridian are handled where it matters: a dateline boundary has no honest bounding box (GeoPandas describes it as spanning almost the globe), so canopy-tile selection and Overture queries use the RFC 7946 west-greater-than-east form and split into two boxes rather than walking the long way round. A Pacific fixture selects the same two tiles whole as it does processed in halves.
 
 ## Building heights (Heights)
 
