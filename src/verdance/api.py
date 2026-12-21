@@ -79,6 +79,7 @@ def run(
     rule_distance: str = "euclidean",
     rule_t3_metric: str = "proximity",
     rebuild_cache: bool = False,
+    max_snap_distance: float | None = None,
 ):
     """Run one verdance process programmatically and return its result.
 
@@ -99,6 +100,10 @@ def run(
         )
 
     cfg = config if isinstance(config, VerdanceConfig) else load_config(config)
+    if max_snap_distance is not None:
+        if max_snap_distance < 0:
+            raise ValueError(f"max_snap_distance must be >= 0, got {max_snap_distance}")
+        cfg.max_snap_distance = max_snap_distance
     geo_levels = cfg.columns.geo_levels
 
     if query_method not in ("sql", "rdd"):
@@ -199,6 +204,7 @@ def run(
                 "buffer": buffer, "tree_area": tree_area, "tree_height": tree_height,
                 "query_method": query_method, "low_threshold": low_threshold,
                 "high_threshold": high_threshold, "gee_scale": gee_scale,
+                "max_snap_distance": cfg.max_snap_distance,
             }),
         },
         merge_existing=(geo_code is not None),

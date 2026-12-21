@@ -109,3 +109,17 @@ def test_terrain_and_context_defaults(tmp_path):
 def test_bad_terrain_rejected(tmp_path, overrides, match):
     with pytest.raises(ValueError, match=match):
         _load(tmp_path, **overrides)
+
+
+def test_max_snap_distance_default_and_override(tmp_path):
+    """T300's limit on the straight-line approach onto the network."""
+    assert _load(tmp_path).max_snap_distance == 100.0
+    assert _load(tmp_path, max_snap_distance=250).max_snap_distance == 250.0
+    # 0 means no limit, so it has to be accepted rather than rejected as a distance
+    assert _load(tmp_path, max_snap_distance=0).max_snap_distance == 0.0
+
+
+@pytest.mark.parametrize("value", [-5, "far", None])
+def test_bad_max_snap_distance_rejected(tmp_path, value):
+    with pytest.raises(ValueError, match="max_snap_distance"):
+        _load(tmp_path, max_snap_distance=value)

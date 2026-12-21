@@ -9,7 +9,14 @@ import pandas as pd
 
 from verdance.merge import CriterionSource, attach_criterion_status
 from verdance.utils.manifest import FAILED, INCOMPLETE, MEASURED, UNREACHABLE, write_run_manifest
-from verdance.utils.run_status import region_output_path
+from verdance.utils.run_status import (
+    ACCESS_OFF_NETWORK,
+    BUILDING_OFF_NETWORK,
+    NO_ACCESS_IN_RANGE,
+    NO_ROUTE,
+    ROUTED,
+    region_output_path,
+)
 
 
 def _run(base, process, *, geo_level="LAD22CD", succeeded=(), failed=(), buffer=None,
@@ -95,6 +102,54 @@ def test_no_distance_on_a_narrow_search_is_merely_unknown(tmp_path):
     )
 
     assert out.loc[0, "t300_status"] == INCOMPLETE
+
+
+# --- T300: which missing walks are a finding about the city ---
+
+
+def _routed(codes, values, statuses, level="LAD22CD"):
+    df = _buildings(codes, values, level)
+    df["route_status"] = list(statuses)
+    return df
+
+
+def test_only_no_access_in_range_licenses_reading_a_null_distance_as_a_failure(tmp_path):
+    """A null distance has four causes and only one of them is about the city.
+
+    Before T300 recorded the reason, all four read as `unreachable`, so
+    `meets_300` came out False for a building whose walk simply could not be
+    measured — a published non-compliance the run never established.
+    """
+    _run(tmp_path, "T300", succeeded=["A"])
+    out = attach_criterion_status(
+        _routed(["A"] * 4, [None] * 4,
+                [NO_ACCESS_IN_RANGE, BUILDING_OFF_NETWORK, ACCESS_OFF_NETWORK, NO_ROUTE]),
+        tmp_path, _T300, null_distance_fails=True,
+    )
+
+    assert out.loc[0, "t300_status"] == UNREACHABLE
+    assert "300" in out.loc[0, "t300_evidence"]
+    for row in (1, 2, 3):
+        assert out.loc[row, "t300_status"] == INCOMPLETE, out.loc[row].to_dict()
+        assert "could not establish a walk" in out.loc[row, "t300_evidence"]
+    assert ACCESS_OFF_NETWORK in out.loc[2, "t300_evidence"]
+
+
+def test_a_routed_building_with_a_distance_is_still_measured(tmp_path):
+    _run(tmp_path, "T300", succeeded=["A"])
+    out = attach_criterion_status(
+        _routed(["A"], [120.0], [ROUTED]), tmp_path, _T300, null_distance_fails=True,
+    )
+    assert out.loc[0, "t300_status"] == MEASURED
+
+
+def test_a_t300_output_without_a_route_status_keeps_the_old_reading(tmp_path):
+    """A legacy CSV cannot say why, and guessing would be worse than the old answer."""
+    _run(tmp_path, "T300", succeeded=["A"])
+    out = attach_criterion_status(
+        _buildings(["A"], [None]), tmp_path, _T300, null_distance_fails=True,
+    )
+    assert out.loc[0, "t300_status"] == UNREACHABLE
 
 
 # --- T3: whether an absent building is a measured zero ---

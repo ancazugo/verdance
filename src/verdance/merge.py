@@ -28,7 +28,7 @@ from .utils.manifest import (
     read_module_status,
     warn_on_incomplete_runs,
 )
-from .utils.run_status import SPARSE_QUERY_METHOD, region_evidence
+from .utils.run_status import NO_ACCESS_IN_RANGE, SPARSE_QUERY_METHOD, region_evidence
 
 
 def module_output_dirs(
@@ -498,6 +498,7 @@ def attach_criterion_status(
         df[status_col], df[evidence_col] = _resolve_status(
             source, region_status, region_reason, licensed, has_value,
             module_status, null_distance_fails=null_distance_fails,
+            route_status=df["route_status"] if "route_status" in df.columns else None,
         )
     return df
 
@@ -519,9 +520,15 @@ def _status_key_column(module_status, df: pd.DataFrame) -> str | None:
 
 def _resolve_status(
     source: CriterionSource, region_status, region_reason, licensed, has_value,
-    module_status, *, null_distance_fails: bool,
+    module_status, *, null_distance_fails: bool, route_status: "pd.Series | None" = None,
 ) -> tuple[pd.Series, pd.Series]:
-    """Refine a region's verdict with whether this building actually has a value."""
+    """Refine a region's verdict with whether this building actually has a value.
+
+    `route_status` is T300's own account of why a building has no walking
+    distance (`t300.ROUTE_STATUSES`). Only one of its values licenses reading a
+    null distance as "no park within reach": the others say the walk could not
+    be measured, which is a different finding and must not become a `False`.
+    """
     status = region_status.copy()
     reason = region_reason.copy()
 
@@ -532,10 +539,28 @@ def _resolve_status(
     # Measured region, no value for this building: why there is none decides.
     absent = measured & ~has_value
     if source.name == "t300" and null_distance_fails:
-        # The search buffer reached at least 300 m, so "no distance" means no
-        # park was reachable rather than nothing was looked for.
-        status = status.mask(absent, UNREACHABLE)
-        reason = reason.mask(absent, "no park within a search buffer of at least 300 m")
+        # The search buffer reached at least 300 m, so "no distance" *can* mean
+        # no park was reachable rather than nothing was looked for. Whether it
+        # does is what `route_status` answers: of the four ways a walk ends with
+        # no number, only one is a finding about the city. The other three are
+        # findings about the data — a footprint nowhere near a mapped way, a
+        # park with no entrance on the network, a network that does not join the
+        # two — and turning those into "this building has no park within 300 m"
+        # would publish a failure the run never established. Before T300
+        # recorded the reason there was no way to tell them apart, so all four
+        # were read as unreachable.
+        unreachable = absent
+        if route_status is not None:
+            searched = route_status.reindex(absent.index) == NO_ACCESS_IN_RANGE
+            unmeasurable = absent & ~searched
+            unreachable = absent & searched
+            status = status.mask(unmeasurable, INCOMPLETE)
+            reason = reason.mask(
+                unmeasurable,
+                "T300 could not establish a walk: " + route_status.reindex(absent.index).astype(str),
+            )
+        status = status.mask(unreachable, UNREACHABLE)
+        reason = reason.mask(unreachable, "no park within a search buffer of at least 300 m")
     elif source.process == "T3":
         why = (
             f"{source.process} ran with query_method={module_status.query_method!r}, "

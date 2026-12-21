@@ -322,6 +322,13 @@ class VerdanceConfig:
     park_min_area_ha: float | None = None
     """Drop parks smaller than this many hectares before T300; None keeps all. The WHO
     guideline behind the 300 rule uses green spaces of at least 0.5-1 ha."""
+    max_snap_distance: float = 100.0
+    """How far a footprint or a park entrance may be from the pedestrian network and
+    still be attached to it, in metres (T300). The walk verdance reports includes a
+    straight-line approach at each end; past this distance that line is not a walk but
+    a guess across whatever lies between, so the route is refused and the reason
+    recorded instead. Raise it for rural study areas where homes genuinely stand a long
+    way off any mapped way; 0 means no limit."""
     dggs: str | None = None
     """Aggregate to discrete global grid cells instead of the finest geo level:
     `h3`, `s2`, `geohash`, `a5` or `rhealpix`."""

@@ -71,17 +71,22 @@ All inputs are vector files readable by GeoPandas (GeoPackage, Shapefile, GeoJSO
   `osm` / `overture` (parks) and `osm` (access points). Set `park_min_area_ha` to ignore
   small green spaces — the WHO guideline behind the 300 rule uses ≥ 0.5–1 ha. Access
   points are only filtered along with their parks when `columns.park_access_ref_col`
-  links them.
+  links them. `max_snap_distance` caps the straight-line approach from a footprint or an
+  entrance to the network — see
+  [Walking distance to a park](modules.md#walking-distance-to-a-park-t300).
 - **Roads** — edges (and optionally nodes; nodes are derived from edge endpoints if
-  absent), or `osm`. File-based networks must be **noded** (split at every intersection)
-  and reduced to their **largest connected component**, or buildings snapping to
-  isolated fragments get null network distances. `columns.road_edge_length` should hold
-  edge lengths in metres; if the column is missing, lengths are computed from the
+  absent), or `osm`. File-based networks must be **noded** (split at every intersection),
+  or buildings snapping to isolated fragments get no network distance — T300 reports
+  those as `route_status = no_route`, which is also what a genuine island looks like, so
+  check the network before reading it as geography. `columns.road_edge_length` should
+  hold edge lengths in metres; if the column is missing, lengths are computed from the
   geometry in the config CRS, with a warning.
 
 On the first run, verdance converts everything to a parquet cache in
-`<output.base_dir>/database/`, renaming your columns to canonical names. Delete that
-folder to rebuild the cache after changing input data or column mappings.
+`<output.base_dir>/database/`, renaming your columns to canonical names. Change an input
+or a column mapping and the next run stops rather than mixing old results with new ones;
+pass `--rebuild_cache` to rebuild it. See
+[The parquet input cache](modules.md#the-parquet-input-cache).
 
 ## Reference
 

@@ -129,17 +129,20 @@ def test_walk_along_one_edge_includes_the_off_network_approach():
 
 
 def test_walk_round_a_corner_still_uses_the_network():
-    """A gate on a different street is reached through the network, not across country."""
+    """A gate set back from the street is reached through the network, not across country."""
     nodes, edges = _single_edge_network()
-    # the only street runs along y = 0; a gate 400 m off it must not be reached
-    # by a straight line, so the walk is 200 m along the street plus the 400 m
-    # approach from its far end.
+    # The only street runs along y = 0. The gate sits 80 m off its near end, so
+    # the walk is 200 m back along the street plus the 80 m approach — longer
+    # than the 215 m straight line, which is the point: the straight line is not
+    # a route.
     buildings = _buildings([(200.0, 0.0)])
-    access = _access([(0.0, 400.0)])
+    access = _access([(0.0, 80.0)])
     graph, access, buildings = get_road_graph_distances(nodes, edges, access, buildings)
 
     got = get_closest_park_manhattan(graph, buildings, access)
-    assert got.loc[0, "distance_manhattan"] == pytest.approx(600.0, abs=0.1)
+    assert got.loc[0, "distance_manhattan"] == pytest.approx(280.0, abs=0.1)
+    assert got.loc[0, "distance_manhattan"] > Point(200.0, 0.0).distance(Point(0.0, 80.0))
+    assert got.loc[0, "park_access_snap_distance"] == pytest.approx(80.0, abs=0.1)
 
 
 def test_multi_source_matches_brute_force():

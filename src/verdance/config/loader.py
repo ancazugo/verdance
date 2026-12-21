@@ -117,6 +117,10 @@ def load_config(path: str | Path) -> VerdanceConfig:
     if not _is_num(context_buffer) or context_buffer < 0:
         raise ValueError(f"context_buffer must be a non-negative number (metres), got {context_buffer!r}")
 
+    max_snap_distance = raw.get("max_snap_distance", 100.0)
+    if not _is_num(max_snap_distance) or max_snap_distance < 0:
+        raise ValueError(f"max_snap_distance must be a non-negative number (metres), got {max_snap_distance!r}")
+
     if not isinstance(raw["output"], dict):
         raise ValueError(f"Config section 'output' must be a mapping, got {type(raw['output']).__name__}")
     output_raw = raw["output"]
@@ -210,6 +214,7 @@ def load_config(path: str | Path) -> VerdanceConfig:
         visibility=visibility_cfg,
         terrain=terrain_cfg,
         context_buffer=float(context_buffer),
+        max_snap_distance=float(max_snap_distance),
     )
 
 
