@@ -239,6 +239,7 @@ def load_tables(
     sedona: SparkSession, cfg: VerdanceConfig,
     dggs: str | None = None, dggs_resolution: int | None = None,
     load_roads_parks: bool = True,
+    load_buildings: bool = True,
     load_buildings_gdf: bool = False,
     rebuild_cache: bool = False,
 ) -> dict:
@@ -255,6 +256,11 @@ def load_tables(
     into the driver and registering their views; their dict entries are then
     None. `load_buildings_gdf` defaults to False because analysis modules query
     the lazy Spark `buildings` view rather than an in-driver GeoDataFrame.
+
+    `load_buildings` can be turned off for the processes that read no footprints
+    (T30 from a canopy raster, Spectral), so a study that configures none is not
+    asked for a `buildings.parquet` nothing will open. The view is registered
+    whenever the file exists, whatever this is set to.
     """
     logger.debug("Loading tables from config paths")
 
@@ -269,7 +275,7 @@ def load_tables(
     census_parquet = db_dir / "census_boundaries.parquet"
     buildings_overlay_parquet = db_dir / "census_buildings_overlay.parquet"
 
-    required = [buildings_parquet, census_parquet]
+    required = [census_parquet] + ([buildings_parquet] if load_buildings else [])
     if load_roads_parks:
         required += [parks_sites_parquet, parks_access_parquet, roads_edges_parquet, roads_nodes_parquet]
     if not all(p.exists() for p in required):
@@ -290,14 +296,17 @@ def load_tables(
     census_boundaries_sdf = sedona.createDataFrame(_coerce_null_columns(census_boundaries_gdf))
     census_boundaries_sdf.createOrReplaceTempView("boundaries")
 
-    buildings_sdf = sedona.read.format("geoparquet").load(str(buildings_parquet))
-    buildings_sdf.createOrReplaceTempView("buildings")
+    # A canopy-only study has no footprints to register, and nothing that reads
+    # the view runs in such a study: the process requirements refuse it first.
+    if buildings_parquet.exists():
+        buildings_sdf = sedona.read.format("geoparquet").load(str(buildings_parquet))
+        buildings_sdf.createOrReplaceTempView("buildings")
 
-    if not buildings_overlay_parquet.exists():
-        # older parquet caches predate the overlay lookup — build it in place
-        build_buildings_overlay(db_dir, cfg)
-    overlay_sdf = sedona.read.format("parquet").load(str(buildings_overlay_parquet))
-    overlay_sdf.createOrReplaceTempView("boundaries_buildings_overlay")
+        if not buildings_overlay_parquet.exists():
+            # older parquet caches predate the overlay lookup — build it in place
+            build_buildings_overlay(db_dir, cfg)
+        overlay_sdf = sedona.read.format("parquet").load(str(buildings_overlay_parquet))
+        overlay_sdf.createOrReplaceTempView("boundaries_buildings_overlay")
 
     park_sites_filtered = park_access_filtered = None
     if load_roads_parks:
@@ -349,7 +358,13 @@ def _setup_parquet_files(cfg: VerdanceConfig, db_dir: Path) -> None:
         # buffered so the road network can route to parks just outside the study area
         query_polygon = osm.build_query_polygon(census_gdf, cfg.osm.fetch_buffer)
 
-    if is_osm(cfg.data.buildings):
+    buildings_gdf = None
+    if not cfg.data.buildings:
+        # A study that measures neighbourhood canopy needs no footprints at all.
+        # The cache is built per configured layer rather than per module, so a
+        # missing layer is absent here and refused by whichever process needs it.
+        logger.info("No data.buildings configured — the cache will hold no footprints")
+    elif is_osm(cfg.data.buildings):
         buildings_gdf = osm.fetch_osm_buildings(osm.build_query_polygon(census_gdf), cfg.osm.building_types, cfg.crs)
     elif is_overture(cfg.data.buildings):
         from . import overture
@@ -373,7 +388,10 @@ def _setup_parquet_files(cfg: VerdanceConfig, db_dir: Path) -> None:
             # recorded, which `isin` drops along with the known mismatches.
             excluded_gdf = _as_building_frame(source_gdf[~use_mask].reset_index(drop=True), cfg)
 
-    if is_osm(cfg.data.parks_sites):
+    parks_sites_gdf = None
+    if not cfg.data.parks_sites:
+        logger.info("No data.parks_sites configured — the cache will hold no parks")
+    elif is_osm(cfg.data.parks_sites):
         parks_sites_gdf = osm.fetch_osm_parks(query_polygon, cfg.osm.park_tags, cfg.osm.exclude_private, cfg.crs)
     elif is_overture(cfg.data.parks_sites):
         from . import overture
@@ -381,9 +399,13 @@ def _setup_parquet_files(cfg: VerdanceConfig, db_dir: Path) -> None:
     else:
         parks_sites_gdf = _read_vector(cfg.data.parks_sites).to_crs(cfg.crs)
         parks_sites_gdf = _rename_columns(parks_sites_gdf, {col.park_id: "park_id"})
-    _write_parquet_atomic(parks_sites_gdf, db_dir / "parks_sites.parquet")
+    if parks_sites_gdf is not None:
+        _write_parquet_atomic(parks_sites_gdf, db_dir / "parks_sites.parquet")
 
-    if is_osm(cfg.data.roads):
+    road_edges_gdf = road_nodes_gdf = None
+    if not cfg.data.roads:
+        logger.info("No data.roads configured — the cache will hold no pedestrian network")
+    elif is_osm(cfg.data.roads):
         road_edges_gdf, road_nodes_gdf = osm.fetch_osm_roads(query_polygon, cfg.osm.network_type, cfg.crs)
     else:
         edge_renames = {
@@ -408,11 +430,15 @@ def _setup_parquet_files(cfg: VerdanceConfig, db_dir: Path) -> None:
             road_edges_gdf, road_nodes_gdf = _derive_road_nodes(road_edges_gdf)
         road_edges_gdf = _ensure_edge_lengths(road_edges_gdf, col.road_edge_length)
 
-    _write_parquet_atomic(road_edges_gdf, db_dir / "road_edges.parquet")
-    _write_parquet_atomic(road_nodes_gdf, db_dir / "road_nodes.parquet")
+    if road_edges_gdf is not None:
+        _write_parquet_atomic(road_edges_gdf, db_dir / "road_edges.parquet")
+        _write_parquet_atomic(road_nodes_gdf, db_dir / "road_nodes.parquet")
 
     # Access points last: OSM derivation needs the parks and roads from above
-    if is_osm(cfg.data.parks_access):
+    parks_access_gdf = None
+    if not cfg.data.parks_access:
+        logger.info("No data.parks_access configured — the cache will hold no park entrances")
+    elif is_osm(cfg.data.parks_access):
         parks_access_gdf = osm.derive_park_access_points(parks_sites_gdf, road_edges_gdf, query_polygon, cfg.crs)
     else:
         parks_access_gdf = _read_vector(cfg.data.parks_access).to_crs(cfg.crs)
@@ -420,13 +446,19 @@ def _setup_parquet_files(cfg: VerdanceConfig, db_dir: Path) -> None:
             parks_access_gdf,
             {col.park_id: "park_id", col.park_access_ref_col: "park_access_ref"},
         )
-    if "access_evidence" not in parks_access_gdf.columns:
-        # The study supplied these, so how each one was established is the
-        # study's to state. Recorded as `supplied` rather than as a mapped
-        # entrance: claiming evidence verdance did not gather is the mistake
-        # this column exists to stop.
-        parks_access_gdf = parks_access_gdf.assign(access_evidence=prov_access.SUPPLIED_ACCESS)
-    _write_parquet_atomic(parks_access_gdf, db_dir / "parks_access.parquet")
+    if parks_access_gdf is not None:
+        if "access_evidence" not in parks_access_gdf.columns:
+            # The study supplied these, so how each one was established is the
+            # study's to state. Recorded as `supplied` rather than as a mapped
+            # entrance: claiming evidence verdance did not gather is the mistake
+            # this column exists to stop.
+            parks_access_gdf = parks_access_gdf.assign(access_evidence=prov_access.SUPPLIED_ACCESS)
+        _write_parquet_atomic(parks_access_gdf, db_dir / "parks_access.parquet")
+
+    if buildings_gdf is None:
+        prov.write_provenance(db_dir, prov.input_provenance(cfg))
+        logger.info("Parquet cache created successfully (no footprints: none configured)")
+        return
 
     # One canonicalisation of building_id, here, before any module reads the
     # cache: every downstream join is then string-to-string between identically

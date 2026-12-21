@@ -16,6 +16,8 @@ from pathlib import Path
 from pyspark.sql.session import SparkSession
 from pyspark.sql.dataframe import DataFrame
 
+from ..config.schema import TREE_UNITS
+
 
 def view_suffix(geo_code: str) -> str:
     """Sanitise a geo code into a valid, collision-free ASCII Spark temp-view suffix.
@@ -89,6 +91,90 @@ def rename_tree_columns(gdf: gpd.GeoDataFrame, cfg) -> gpd.GeoDataFrame:
     return gdf.rename(columns={k: v for k, v in mapping.items() if k in gdf.columns})
 
 
+def tree_file_layers(path: Path) -> list[str]:
+    """Layer names in a vector tree file, or an empty list when it has none to name."""
+    try:
+        import pyogrio
+
+        return [str(name) for name in pyogrio.list_layers(path)[:, 0]]
+    except Exception:  # a format with no layer concept, or an unreadable file
+        return []
+
+
+def read_tree_file(path: Path, cfg) -> gpd.GeoDataFrame:
+    """Read one tree file, from the configured layer, with its own CRS honoured.
+
+    A survey GeoPackage holds more than crowns — the points it was derived from,
+    hedges, a metadata table — and reading whichever layer comes first measures
+    whatever happens to be at the top of the file. `columns.tree_layer` says
+    which one holds the crowns, and is enforced rather than attempted: a file
+    whose layers do not include it is refused with its layers named, because the
+    alternative is a plausible-looking run over the wrong geometry. A file with a
+    single layer is read whatever that layer is called, since there is nothing to
+    choose between.
+    """
+    if path.suffix.lower() in (".parquet", ".geoparquet"):
+        return gpd.read_parquet(path)
+    layers = tree_file_layers(path)
+    layer = cfg.columns.tree_layer
+    if len(layers) > 1 and layer not in layers:
+        if cfg.data.trees_layer_required:
+            raise ValueError(
+                f"{path} holds {len(layers)} layers {sorted(layers)} and none is named "
+                f"{layer!r} (columns.tree_layer). Name the layer holding the crowns, or set "
+                "data.trees_layer_required: false to read the first layer as before."
+            )
+        logger.warning(
+            f"{path} has no layer {layer!r} ({sorted(layers)}); reading {layers[0]!r} because "
+            "data.trees_layer_required is false"
+        )
+        return gpd.read_file(path, layer=layers[0])
+    if len(layers) > 1:
+        logger.debug(f"Reading tree layer {layer!r} of {path}")
+        return gpd.read_file(path, layer=layer)
+    return gpd.read_file(path)
+
+
+def _with_tree_crs(gdf: gpd.GeoDataFrame, cfg, path: Path) -> gpd.GeoDataFrame:
+    """Put `gdf` in `cfg.crs`, insisting that an unreferenced file declare its own CRS.
+
+    Coordinates with no CRS are not in the study's CRS; they are in an unknown
+    one, and labelling them with the study's puts every crown wherever those
+    numbers happen to land — plausibly, since a run then measures trees that are
+    simply somewhere else.
+    """
+    if gdf.crs is not None:
+        return gdf.to_crs(cfg.crs)
+    if not cfg.data.trees_crs:
+        raise ValueError(
+            f"{path} has no CRS. Set data.trees_crs to the CRS its coordinates are in "
+            f"(data.crs is {cfg.crs}, which is what the study measures in, not necessarily "
+            "what the file holds)."
+        )
+    return gdf.set_crs(cfg.data.trees_crs).to_crs(cfg.crs)
+
+
+def convert_tree_units(gdf: gpd.GeoDataFrame, cfg) -> gpd.GeoDataFrame:
+    """Convert canonical tree_height / tree_area to metres and square metres.
+
+    Declared, never guessed: a 60 ft crown and a 60 m one are the same number,
+    and read as metres a survey in feet makes every crown three times too tall
+    and every canopy area ten times too large — which passes a height band and a
+    canopy percentage without ever looking wrong.
+    """
+    unit = getattr(cfg.data, "tree_units", "m")
+    factor = TREE_UNITS.get(unit, 1.0)
+    if factor == 1.0:
+        return gdf
+    out = gdf.copy()
+    if "tree_height" in out.columns:
+        out["tree_height"] = pd.to_numeric(out["tree_height"], errors="coerce") * factor
+    if "tree_area" in out.columns:
+        out["tree_area"] = pd.to_numeric(out["tree_area"], errors="coerce") * factor**2
+    logger.info(f"Tree heights and areas converted from {unit} to metres (x{factor:g}, areas x{factor**2:g})")
+    return out
+
+
 def load_trees_gdf(
     trees_dir: Path,
     geo_boundary_gdf: gpd.GeoDataFrame,
@@ -97,15 +183,16 @@ def load_trees_gdf(
     """Read tree vector files for a boundary into one GeoDataFrame in cfg.crs.
 
     Reads either a single tree file or the .gpkg/.parquet files in trees_dir
-    (e.g. written by the Trees process) whose extent overlaps the boundary.
+    (e.g. written by the Trees process) whose extent overlaps the boundary,
+    taking the configured layer of a multi-layer file (`read_tree_file`).
     Callers that look beyond the boundary (e.g. building buffers) must pass
     the boundary buffered accordingly, or trees in neighbouring tiles are
     missed. Columns are renamed to the canonical tree_height/tree_area/tree_id
-    names; original geometries are kept.
+    names and converted to metres from `data.tree_units`; original geometries
+    are kept.
     """
     if trees_dir.is_file():
-        suffix = trees_dir.suffix.lower()
-        trees_gdf = gpd.read_parquet(trees_dir) if suffix in (".parquet", ".geoparquet") else gpd.read_file(trees_dir)
+        trees_gdf = _with_tree_crs(read_tree_file(trees_dir, cfg), cfg, trees_dir)
     elif not trees_dir.exists():
         raise FileNotFoundError(f"Tree path does not exist: {trees_dir}")
     else:
@@ -115,13 +202,9 @@ def load_trees_gdf(
         logger.debug(f"Found {len(paths)} tree vector files")
         if not paths:
             raise FileNotFoundError(f"No tree .gpkg/.parquet files in {trees_dir} overlap the boundary")
-        parts = [
-            gpd.read_parquet(p) if p.suffix.lower() in (".parquet", ".geoparquet") else gpd.read_file(p)
-            for p in paths
-        ]
         norm_parts = []
-        for g in parts:
-            g = g.to_crs(cfg.crs) if g.crs is not None else g.set_crs(cfg.crs)
+        for path in paths:
+            g = _with_tree_crs(read_tree_file(path, cfg), cfg, path)
             if g.geometry.name != "geometry":
                 g = g.rename_geometry("geometry")
             norm_parts.append(g)
@@ -129,8 +212,8 @@ def load_trees_gdf(
 
     if trees_gdf.geometry.name != "geometry":
         trees_gdf = trees_gdf.rename_geometry("geometry")
-    trees_gdf = rename_tree_columns(trees_gdf, cfg)
-    return trees_gdf.to_crs(cfg.crs) if trees_gdf.crs is not None else trees_gdf.set_crs(cfg.crs)
+    trees_gdf = convert_tree_units(rename_tree_columns(trees_gdf, cfg), cfg)
+    return trees_gdf if trees_gdf.crs is not None else trees_gdf.set_crs(cfg.crs)
 
 
 def _vector_bounds_and_crs(path: Path) -> tuple[tuple[float, float, float, float], object | None]:

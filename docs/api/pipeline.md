@@ -15,6 +15,19 @@ global grid backends that can replace census units.
     options:
       heading_level: 3
 
+## What each process needs, and what the inputs hold
+
+Only the census boundaries are required of every study; each process declares the
+inputs it reads, and `verdance validate` checks what those files actually contain.
+
+::: verdance.config.requirements
+    options:
+      heading_level: 3
+
+::: verdance.validation
+    options:
+      heading_level: 3
+
 ## Discrete global grids
 
 Selected with the `dggs` config key. Each backend implements the same interface, so

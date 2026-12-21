@@ -25,6 +25,8 @@ from .schema import (
     TerrainConfig,
     TreeSegmentationConfig,
     VisibilityConfig,
+    CANOPY_PRODUCTS,
+    TREE_UNITS,
     WEIGHT_UNITS,
     WeightsConfig,
     building_source,
@@ -84,11 +86,19 @@ def load_config(path: str | Path) -> VerdanceConfig:
     if not isinstance(raw["data"], dict):
         raise ValueError(f"Config section 'data' must be a mapping, got {type(raw['data']).__name__}")
     data_raw = raw["data"]
-    _require_section(data_raw, "data", "buildings", "parks_sites", "parks_access", "roads", "census_boundaries")
+    # Only the boundaries are required of every study: they define the study
+    # area. Footprints, parks, entrances and roads are required by the processes
+    # that read them (`verdance.config.requirements`), so a neighbourhood-canopy
+    # run needs no buildings, no network and no park layer — and does not have
+    # to name a file it will never open to get past the loader.
+    _require_section(data_raw, "data", "census_boundaries")
     _reject_unknown(data_raw, {f.name for f in fields(DataPaths)}, "data")
-    for req_key in ("buildings", "parks_sites", "parks_access", "roads", "census_boundaries"):
-        if not isinstance(data_raw[req_key], str) or not data_raw[req_key].strip():
-            raise ValueError(f"data.{req_key} must be a non-empty string")
+    for key in ("buildings", "parks_sites", "parks_access", "roads", "census_boundaries"):
+        value = data_raw.get(key)
+        if value is None and key != "census_boundaries":
+            continue
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"data.{key} must be a non-empty string or left out")
 
     if not isinstance(raw["columns"], dict):
         raise ValueError(f"Config section 'columns' must be a mapping, got {type(raw['columns']).__name__}")
@@ -104,7 +114,7 @@ def load_config(path: str | Path) -> VerdanceConfig:
         raise ValueError("columns.geo_levels must be a non-empty list of strings")
     if len(set(geo_levels)) != len(geo_levels):
         raise ValueError(f"columns.geo_levels must not contain duplicate entries: {geo_levels}")
-    if building_source(data_raw["buildings"]) is None and not columns_raw.get("building_id"):
+    if data_raw.get("buildings") and building_source(data_raw["buildings"]) is None and not columns_raw.get("building_id"):
         raise ValueError("columns.building_id is required when data.buildings is a file path")
 
     _validate_osm_sources(data_raw, columns_raw)
@@ -161,18 +171,26 @@ def load_config(path: str | Path) -> VerdanceConfig:
         study_area_name=raw["study_area_name"],
         crs=raw["crs"],
         data=DataPaths(
-            buildings=data_raw["buildings"],
-            parks_sites=data_raw["parks_sites"],
-            parks_access=data_raw["parks_access"],
-            roads=data_raw["roads"],
+            buildings=data_raw.get("buildings"),
+            parks_sites=data_raw.get("parks_sites"),
+            parks_access=data_raw.get("parks_access"),
+            roads=data_raw.get("roads"),
             census_boundaries=data_raw["census_boundaries"],
             road_nodes=data_raw.get("road_nodes"),
             trees_dir=data_raw.get("trees_dir"),
+            trees_layer_required=_parse_optional_bool(
+                data_raw.get("trees_layer_required"), "data.trees_layer_required"
+            ) is not False,
+            tree_units=_parse_tree_units(data_raw.get("tree_units")),
+            trees_crs=data_raw.get("trees_crs"),
             tree_survey_extent=data_raw.get("tree_survey_extent"),
             tree_survey_includes_private=_parse_optional_bool(
                 data_raw.get("tree_survey_includes_private"), "data.tree_survey_includes_private"
             ),
             chm_tiles_dir=data_raw.get("chm_tiles_dir"),
+            canopy_product=_parse_canopy_product(data_raw.get("canopy_product")),
+            canopy_fraction_max=_parse_fraction_max(data_raw),
+            canopy_nodata=_parse_canopy_nodata(data_raw.get("canopy_nodata")),
             chm_pattern=data_raw.get("chm_pattern") or "*.tif",
             chm_overlap=_parse_chm_overlap(data_raw.get("chm_overlap")),
             chm_cache_dir=data_raw.get("chm_cache_dir"),
@@ -252,6 +270,58 @@ def _parse_weights_section(w_raw: dict) -> WeightsConfig:
     return cfg
 
 
+def _parse_tree_units(value) -> str:
+    """Validate `data.tree_units` against the units verdance can convert from."""
+    if value is None:
+        return "m"
+    unit = str(value).strip().lower()
+    aliases = {"metre": "m", "metres": "m", "meter": "m", "meters": "m",
+               "foot": "ft", "feet": "ft", "us-ft": "ft"}
+    unit = aliases.get(unit, unit)
+    if unit not in TREE_UNITS:
+        raise ValueError(
+            f"data.tree_units must be one of {sorted(TREE_UNITS)}, got {value!r}. "
+            "Heights are metres and crown areas square metres throughout verdance; "
+            "declare the file's own unit and it is converted on read."
+        )
+    return unit
+
+
+def _parse_canopy_product(value) -> str:
+    """Validate `data.canopy_product` against the three kinds of canopy raster."""
+    if value is None:
+        return "height"
+    product = str(value).strip().lower()
+    if product not in CANOPY_PRODUCTS:
+        raise ValueError(
+            f"data.canopy_product must be one of {list(CANOPY_PRODUCTS)}, got {value!r}. "
+            "`height` is a canopy height model in metres, `mask` a 0/1 canopy layer, "
+            "`fraction` the share of each pixel under canopy."
+        )
+    return product
+
+
+def _parse_fraction_max(data_raw: dict) -> float:
+    value = data_raw.get("canopy_fraction_max", 100.0)
+    if not _is_num(value) or value <= 0:
+        raise ValueError(f"data.canopy_fraction_max must be a positive number, got {value!r}")
+    product = _parse_canopy_product(data_raw.get("canopy_product"))
+    if product != "fraction" and "canopy_fraction_max" in data_raw:
+        logger.warning(
+            f"data.canopy_fraction_max is ignored for canopy_product: {product} — "
+            "it only scales a fractional-cover product"
+        )
+    return float(value)
+
+
+def _parse_canopy_nodata(value) -> float | None:
+    if value is None:
+        return None
+    if not _is_num(value):
+        raise ValueError(f"data.canopy_nodata must be a number or null, got {value!r}")
+    return float(value)
+
+
 def _parse_meta_chm(value) -> str | None:
     from ..optional.chm_sources import META_VERSIONS
 
@@ -310,33 +380,33 @@ def _validate_osm_sources(data_raw: dict, columns_raw: dict) -> None:
                 f"data.{layer} cannot be '{val}' — 'open_buildings' is valid only for data.buildings, "
                 "'overture' only for data.buildings and data.parks_sites"
             )
-    if is_open_buildings(data_raw["buildings"]) and columns_raw.get("building_height_col"):
+    if is_open_buildings(data_raw.get("buildings")) and columns_raw.get("building_height_col"):
         logger.warning(
             "Google Open Buildings has no height attribute — columns.building_height_col is ignored "
             "with buildings: open_buildings"
         )
-    if building_source(data_raw["buildings"]) is not None and columns_raw.get("building_use_col"):
+    if building_source(data_raw.get("buildings")) is not None and columns_raw.get("building_use_col"):
         logger.warning(
             "columns.building_use_col is ignored for remote building sources — "
             "restrict OSM buildings with osm.building_types instead"
         )
-    if is_osm(data_raw["census_boundaries"]):
+    if is_osm(data_raw.get("census_boundaries")):
         raise ValueError("data.census_boundaries cannot be 'osm' — it defines the study area and must be a file")
-    if is_osm(data_raw["roads"]) and data_raw.get("road_nodes"):
+    if is_osm(data_raw.get("roads")) and data_raw.get("road_nodes"):
         raise ValueError("data.road_nodes cannot be combined with roads: osm — nodes come from the OSM network")
-    if is_overture(data_raw["parks_sites"]):
+    if is_overture(data_raw.get("parks_sites")):
         if columns_raw.get("park_function_col") or columns_raw.get("park_function_value"):
             raise ValueError(
                 "columns.park_function_col/value cannot be combined with parks_sites: overture — "
                 "Overture parks are already filtered by land use (see overture.park_land_use)"
             )
-    if is_osm(data_raw["parks_sites"]):
+    if is_osm(data_raw.get("parks_sites")):
         if columns_raw.get("park_function_col") or columns_raw.get("park_function_value"):
             raise ValueError(
                 "columns.park_function_col/value cannot be combined with parks_sites: osm — "
                 "OSM parks are already filtered by tags (see osm.park_tags)"
             )
-        if not is_osm(data_raw["parks_access"]) and columns_raw.get("park_access_ref_col"):
+        if not is_osm(data_raw.get("parks_access")) and columns_raw.get("park_access_ref_col"):
             logger.warning(
                 "parks_sites is 'osm' but parks_access is a file with park_access_ref_col set — "
                 "its references will not match OSM park ids, so all access points may be filtered out"

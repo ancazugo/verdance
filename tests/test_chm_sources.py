@@ -197,9 +197,9 @@ def _two_years(tmp_path):
 
 @pytest.mark.parametrize("overlap,expected", [("latest", (0, 1)), ("max", (1, 1))])
 def test_t30_binarise_follows_overlap(tmp_path, overlap, expected):
-    from verdance.t30 import binarise_tiles
+    from verdance.t30 import canopy_fraction_tiles
     paths = _two_years(tmp_path)
-    binary = binarise_tiles(list(reversed(paths)), 3, 60, overlap=overlap)[0].values  # input order must not matter
+    binary = canopy_fraction_tiles(list(reversed(paths)), 3, 60, overlap=overlap)[0].values  # input order must not matter
     assert binary.shape == (10, 20)
     assert (binary[2, 2], binary[7, 7]) == expected
     assert (binary[:, 10:] == 1).all()

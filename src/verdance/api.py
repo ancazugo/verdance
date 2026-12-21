@@ -21,6 +21,7 @@ from . import t30_buildings as _t30b
 from . import t300 as _t300
 from . import tree_count as _tc
 from .config.loader import load_config
+from .config.requirements import needs_buildings, require_inputs
 from .config.schema import VerdanceConfig
 from .dggs import RESOLUTION_RANGES, SYSTEM_NAMES, get_system
 from .optional import visibility as _vis
@@ -104,6 +105,10 @@ def run(
         if max_snap_distance < 0:
             raise ValueError(f"max_snap_distance must be >= 0, got {max_snap_distance}")
         cfg.max_snap_distance = max_snap_distance
+    # Named before Spark starts: a missing layer is a config fault, and reading
+    # it as a FileNotFoundError three modules deep says nothing about which
+    # process wanted it or why.
+    require_inputs(cfg, process)
     geo_levels = cfg.columns.geo_levels
 
     if query_method not in ("sql", "rdd"):
@@ -157,7 +162,8 @@ def run(
 
     # only T300 walks the road network and parks; the rest skip ~900 MB of reads
     tables = load_tables(sedona, cfg, dggs=dggs, dggs_resolution=dggs_resolution,
-                         load_roads_parks=(process == "T300"), rebuild_cache=rebuild_cache)
+                         load_roads_parks=(process == "T300"),
+                         load_buildings=needs_buildings(process), rebuild_cache=rebuild_cache)
     dirs = tables["output_dirs"]
     gl = geo_level or geo_levels[0]
     sgl = sub_geo_level or (geo_levels[-1] if len(geo_levels) > 1 else geo_levels[0])

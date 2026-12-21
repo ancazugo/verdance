@@ -20,7 +20,7 @@ from rasterstats import zonal_stats
 from loguru import logger
 from pyspark.sql.session import SparkSession
 
-from .config.schema import VerdanceConfig
+from .config.schema import CANOPY_PRODUCTS, VerdanceConfig
 from .utils.canopy import (
     AREA_COLUMNS,
     BOUND_COLUMNS,
@@ -47,11 +47,29 @@ def _total_ram_bytes() -> int:
         return 0
 
 
-def binarise_tiles(
+def canopy_fraction_tiles(
     chm_paths_lst: list, low_threshold: float, high_threshold: float,
     target_crs: str | None = None, overlap: str = "latest",
+    product: str = "height", fraction_max: float = 100.0, nodata: float | None = None,
 ) -> xr.DataArray:
-    """Merge CHM raster tiles and binarise to a canopy (1) / no-canopy (0) mask.
+    """Merge local canopy raster tiles into one canopy-fraction array in [0, 1].
+
+    `product` says what the pixels hold, because the three kinds cannot be told
+    apart from the numbers alone and reading one as another is silent:
+
+    - `height` — a canopy height model in metres, binarised by the run's height
+      band: 1 inside `low_threshold`..`high_threshold`, 0 outside.
+    - `mask` — someone else already thresholded it, so 1 is canopy and 0 is not.
+      Read as a height model, every pixel of a wooded city falls below a 3 m
+      floor and the unit reports 0 % cover.
+    - `fraction` — the share of the pixel under canopy, on 0..`fraction_max`.
+      Read as a height model, a 3-60 band keeps the pixels between 3 % and 60 %
+      cover and drops the densest ones: a fixture of 0/50/80/100 % cover,
+      truly 57.5 % canopy, reads 25 %.
+
+    `nodata` applies a value the tiles do not declare themselves (255 and -9999
+    are common); a tile that declares its own different value is refused rather
+    than silently overridden.
 
     Tiles are opened with their nodata mask applied, so nodata pixels stay NaN
     in the result and are excluded from canopy-cover statistics rather than
@@ -70,6 +88,8 @@ def binarise_tiles(
     """
     if overlap not in ("latest", "max"):
         raise ValueError(f"overlap must be 'latest' or 'max', got {overlap!r}")
+    if product not in CANOPY_PRODUCTS:
+        raise ValueError(f"product must be one of {list(CANOPY_PRODUCTS)}, got {product!r}")
     chm_paths_lst = sorted(str(p) for p in chm_paths_lst)
     logger.info(f"Binarising {len(chm_paths_lst)} CHM tiles")
 
@@ -84,9 +104,13 @@ def binarise_tiles(
                 # builds. Defra VOM tiles are 5000x5000 at 1 m, so one is ~95 MB (float32)
                 # and English districts reach 244 overlapping tiles (median 18, p90 60).
                 temp_rast[0, :1, :1].values
-                chm_xr_lst.append(temp_rast)
             except Exception as e:
                 logger.error(f"Error reading {file}: {e}")
+                continue
+            # Outside the read guard: a nodata value that contradicts the file is
+            # a fault in the config, not an unreadable tile, and skipping it here
+            # would leave the run with no tiles and a misleading reason.
+            chm_xr_lst.append(_apply_declared_nodata(temp_rast, nodata, file))
 
         if not chm_xr_lst:
             raise FileNotFoundError("No readable CHM tiles overlap the boundary")
@@ -131,7 +155,7 @@ def binarise_tiles(
         for a in chm_xr_lst:
             a.close()
 
-    binary = ((merged_chm_xr >= low_threshold) & (merged_chm_xr <= high_threshold)).astype("float32")
+    binary = _as_canopy_fraction(merged_chm_xr, product, low_threshold, high_threshold, fraction_max)
     binary = binary.where(merged_chm_xr.notnull()).rio.write_nodata(np.nan)
     if target_crs is not None and binary.rio.crs is not None:
         from pyproj import CRS as ProjCRS
@@ -139,6 +163,64 @@ def binarise_tiles(
         if binary.rio.crs != ProjCRS.from_user_input(target_crs):
             binary = binary.rio.reproject(target_crs, resampling=Resampling.nearest, nodata=np.nan)
     return binary
+
+
+def _apply_declared_nodata(rast: xr.DataArray, nodata: float | None, path: str) -> xr.DataArray:
+    """Mask `nodata` where the tile declares none itself; refuse a contradiction.
+
+    A product that ships 255 or -9999 as a plain number is read as data, which
+    makes a hole in the coverage either canopy or a negative tree. The config
+    can declare the value, but only where the file is silent: if the tile says
+    one thing and the config another, one of the two is wrong about this raster
+    and guessing which would decide the coverage of the whole study.
+    """
+    if nodata is None:
+        return rast
+    # With masked=True the file's own value moves to `encoded_nodata` and
+    # `nodata` becomes NaN, so the encoded one is what the tile actually says.
+    declared = rast.rio.encoded_nodata
+    if declared is None:
+        declared = rast.rio.nodata
+    if declared is not None and not np.isnan(float(declared)) and float(declared) != float(nodata):
+        raise ValueError(
+            f"{path} declares nodata {declared} but data.canopy_nodata is {nodata}. "
+            "Remove data.canopy_nodata to trust the file, or fix the tiles — reading both as "
+            "nothing would drop valid pixels, and reading either as data would invent canopy."
+        )
+    return rast.where(rast != nodata)
+
+
+def _as_canopy_fraction(
+    values: xr.DataArray, product: str, low_threshold: float, high_threshold: float, fraction_max: float,
+) -> xr.DataArray:
+    """Convert a canopy raster's pixels to the fraction of each pixel under canopy."""
+    if product == "height":
+        return ((values >= low_threshold) & (values <= high_threshold)).astype("float32")
+
+    finite = values.where(values.notnull())
+    low, high = float(finite.min()), float(finite.max())
+    if product == "mask":
+        if not np.isnan(low) and (low < 0 or high > 1 or not _is_binary(finite)):
+            raise ValueError(
+                f"data.canopy_product is 'mask' but the tiles hold values from {low:g} to {high:g}, "
+                "not 0 and 1. Set canopy_product: fraction (with canopy_fraction_max) for a cover "
+                "percentage, or height for a canopy height model."
+            )
+        return finite.astype("float32")
+
+    if not np.isnan(low) and (low < 0 or high > fraction_max):
+        raise ValueError(
+            f"data.canopy_product is 'fraction' but the tiles hold values from {low:g} to {high:g}, "
+            f"outside 0..{fraction_max:g} (data.canopy_fraction_max). A percentage declared as a 0-1 "
+            "share reads as a hundredfold canopy; set canopy_fraction_max to what full cover is."
+        )
+    return (finite / fraction_max).astype("float32")
+
+
+def _is_binary(values: xr.DataArray) -> bool:
+    """Whether every valid pixel is exactly 0 or 1."""
+    unique = np.unique(values.values[~np.isnan(values.values)])
+    return bool(np.all(np.isin(unique, (0.0, 1.0))))
 
 
 def get_canopy_cover_raster(subgeo_gdf: gpd.GeoDataFrame, binary_chm_xr: xr.DataArray) -> gpd.GeoDataFrame:
@@ -285,7 +367,11 @@ def process_geo_code(
         if cfg.data.chm_tiles_dir:
             chm_dir = Path(cfg.data.chm_tiles_dir)
             chm_paths = find_overlapping_rasters(geo_boundary_gdf, chm_dir, pattern=cfg.data.chm_pattern)
-            binary_chm_xr = binarise_tiles(chm_paths, low_threshold, high_threshold, target_crs=cfg.crs, overlap=cfg.data.chm_overlap)
+            binary_chm_xr = canopy_fraction_tiles(
+                chm_paths, low_threshold, high_threshold, target_crs=cfg.crs, overlap=cfg.data.chm_overlap,
+                product=cfg.data.canopy_product, fraction_max=cfg.data.canopy_fraction_max,
+                nodata=cfg.data.canopy_nodata,
+            )
             geo_canopy_cover_df = get_canopy_cover_raster(geo_boundary_gdf, binary_chm_xr)
 
         elif cfg.data.meta_chm:
