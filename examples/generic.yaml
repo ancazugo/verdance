@@ -287,6 +287,19 @@ terrain:
   source: fabdem
   resolution: 30  # GEE download resolution (m)
 
+# Per-building dwelling or resident counts, for a population-weighted reading
+# of the rule beside the building-counted one. A tower of 100 flats and a
+# bungalow are one building each but not one home each. Nothing is weighted
+# until `column` is set; every weighted column is named after `unit`, and the
+# source, year and coverage are recorded with the results.
+weights:
+  column: null          # the count column; null leaves the run unweighted
+  path: null            # CSV/parquet/vector joined on id_column; null reads the buildings layer
+  id_column: null       # that file's building-id column (default: columns.building_id)
+  unit: dwellings       # dwellings | residents
+  year: null            # reference year of the counts
+  source: null          # where they came from, in words
+
 # Metres around the study area gathered as context: remote-source buildings
 # in this ring block views (never observers), and `-p Trees` segments the
 # ring's trees so they count for edge buildings in T3 and Visibility. 0 = off.

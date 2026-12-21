@@ -19,6 +19,7 @@ from pyspark.sql.session import SparkSession
 
 from .config.schema import VerdanceConfig
 from .pipeline import (
+    WEIGHT_COLUMN,
     build_buildings_overlay,
     canopy_provenance,
     ensure_dggs_files,
@@ -835,7 +836,12 @@ def rule_flag_columns(df: pd.DataFrame) -> list[str]:
     return [f for f in dict.fromkeys(flags) if f in df.columns]
 
 
-def summarise_rule(evaluated_df: pd.DataFrame, geo_level: str) -> pd.DataFrame:
+def summarise_rule(
+    evaluated_df: pd.DataFrame,
+    geo_level: str,
+    weight_col: str | None = None,
+    weight_unit: str = "dwellings",
+) -> pd.DataFrame:
     """Per geo_level unit, each criterion's pass rate and the counts behind it.
 
     `pct_<flag>` is the share of buildings meeting the criterion **among those
@@ -859,11 +865,39 @@ def summarise_rule(evaluated_df: pd.DataFrame, geo_level: str) -> pd.DataFrame:
     `evaluated` and `unknown` are both derivable from the other three, and are
     published anyway: the point of the exercise is that a reader does not have
     to do arithmetic to find out what a percentage is over.
+
+    Given `weight_col` — a per-building dwelling or resident count — every one of
+    those columns gets a twin counted in `weight_unit` rather than in buildings:
+    `pct_<unit>_<flag>`, `evaluated_<unit>_<flag>`, and so on, over
+    `eligible_<unit>`. A building is one building whatever its size, so the
+    unweighted figures answer a question about the building stock; the rule is
+    about people, and a tower of 100 flats beside a bungalow makes the two
+    answers diverge by almost everything. Neither replaces the other, so both are
+    published side by side.
+
+    A building whose weight is unknown is absent from the weighted figures
+    entirely — not counted as zero, which would quietly dilute every percentage
+    by the share of the stock nobody counted. `unweighted_buildings` says how
+    many were left out, so the weighted reading carries its own coverage.
     """
     flags = rule_flag_columns(evaluated_df)
     grouped = evaluated_df.groupby(geo_level, dropna=False)
+    weights = None
+    if weight_col and weight_col in evaluated_df.columns:
+        weights = pd.to_numeric(evaluated_df[weight_col], errors="coerce")
+    weighted_cols: list[str] = []
 
     out = grouped.size().to_frame("eligible_buildings")
+    if weights is not None:
+        known = weights.where(weights.notna(), 0.0)
+        totals = pd.DataFrame({
+            geo_level: evaluated_df[geo_level],
+            f"eligible_{weight_unit}": known,
+            "unweighted_buildings": weights.isna().astype("int64"),
+        }).groupby(geo_level, dropna=False).sum()
+        out[f"eligible_{weight_unit}"] = totals[f"eligible_{weight_unit}"]
+        out["unweighted_buildings"] = totals["unweighted_buildings"]
+        weighted_cols.append(f"eligible_{weight_unit}")
     for f in flags:
         col = evaluated_df[f]
         # Compared to the booleans rather than summed: the column is a nullable
@@ -883,11 +917,85 @@ def summarise_rule(evaluated_df: pd.DataFrame, geo_level: str) -> pd.DataFrame:
         out[f"fail_{f}"] = counts[f"fail_{f}"]
         out[f"unknown_{f}"] = out["eligible_buildings"] - counts[f"evaluated_{f}"]
 
-    count_cols = [c for c in out.columns if not c.startswith("pct_")]
+        if weights is None:
+            continue
+        # `known` zeroes the unweighted buildings, so they add nothing to any
+        # weighted total; the flag masks then split the weight that is known
+        # exactly as the counts above split the buildings.
+        w_counts = pd.DataFrame({
+            geo_level: evaluated_df[geo_level],
+            f"pass_{weight_unit}_{f}": known.where(col == True, 0.0),  # noqa: E712
+            f"fail_{weight_unit}_{f}": known.where(col == False, 0.0),  # noqa: E712
+            f"evaluated_{weight_unit}_{f}": known.where(col.notna(), 0.0),
+        }).groupby(geo_level, dropna=False).sum()
+        out[f"pct_{weight_unit}_{f}"] = (
+            100 * w_counts[f"pass_{weight_unit}_{f}"]
+            / w_counts[f"evaluated_{weight_unit}_{f}"].replace(0, pd.NA)
+        ).astype("Float64").round(2)
+        for stat in ("evaluated", "pass", "fail"):
+            out[f"{stat}_{weight_unit}_{f}"] = w_counts[f"{stat}_{weight_unit}_{f}"]
+        out[f"unknown_{weight_unit}_{f}"] = (
+            out[f"eligible_{weight_unit}"] - w_counts[f"evaluated_{weight_unit}_{f}"]
+        )
+        weighted_cols += [f"{stat}_{weight_unit}_{f}" for stat in ("evaluated", "pass", "fail", "unknown")]
+
+    # A weight can be fractional — residents apportioned from a census block are
+    # not whole people per building — so the weighted totals stay floats while
+    # the building counts remain exact integers.
+    count_cols = [
+        c for c in out.columns if not c.startswith("pct_") and c not in set(weighted_cols)
+    ]
     out[count_cols] = out[count_cols].astype("int64")
+    for c in weighted_cols:
+        out[c] = out[c].astype(float).round(2)
     for c in (c for c in out.columns if c.startswith("pct_")):
         out[c] = out[c].astype(float)
     return out.reset_index()
+
+
+def weight_record(cfg: VerdanceConfig, df: pd.DataFrame) -> dict | None:
+    """What the weighted percentages are percentages of, or None when nothing is weighted.
+
+    A dwelling-weighted pass rate is only as meaningful as the counts behind it,
+    and three things decide that: what one unit counts, when it was counted, and
+    how much of the building stock it reached. None of the three can be read off
+    the figure, and the third is the one that misleads — a city whose counts
+    cover a third of its footprints can publish a confident-looking percentage
+    over that third. So the coverage is recorded beside the provenance, in the
+    same parquet, rather than left to a methods note nobody exports.
+
+    `df` is either the per-building frame or the per-unit summary — both carry
+    the same totals, by the column or by the sum of the units — so the building
+    and unit parquets can state identical provenance without one of them having
+    to re-read the other.
+    """
+    w = cfg.weights
+    if not w.column:
+        return None
+    if WEIGHT_COLUMN in df.columns:  # the per-building frame
+        weights = pd.to_numeric(df[WEIGHT_COLUMN], errors="coerce")
+        total, counted, represented = len(df), int(weights.notna().sum()), float(weights.sum())
+    elif f"eligible_{w.unit}" in df.columns:  # the per-unit summary, which carries the same totals
+        total = int(df["eligible_buildings"].sum())
+        counted = total - int(df["unweighted_buildings"].sum())
+        represented = float(df[f"eligible_{w.unit}"].sum())
+    else:
+        total, counted, represented = len(df), 0, 0.0
+    return {
+        "unit": w.unit,
+        "column": w.column,
+        "read_from": w.path or "the buildings layer",
+        "source": w.source,
+        "reference_year": w.year,
+        "represented": round(represented, 2) if counted else 0.0,
+        "buildings_counted": counted,
+        "buildings_total": total,
+        "coverage_pct": round(100 * counted / total, 2) if total else None,
+        "note": (
+            "a building with no count is absent from every weighted figure, not counted as zero; "
+            f"`represented` is the {w.unit} the weighted percentages are over"
+        ),
+    }
 
 
 def rule_denominators(summary_cols: "list[str] | pd.Index") -> dict[str, str]:
@@ -991,6 +1099,21 @@ def compute_compliance(
     # per LSOA), and `attach_criterion_status` looks its codes up by the level
     # the module recorded — dropping the coarser columns here made every
     # building in such a run read as `incomplete`.
+    # The dwelling or resident count rides along with the footprint, so the
+    # weighted percentages are over the same buildings the rule was evaluated on
+    # — not over whatever a separate join would have matched.
+    weight_sel, weight_join = "", ""
+    if cfg.weights.column:
+        if WEIGHT_COLUMN in sedona.table("buildings").columns:
+            weight_sel = f", b.{WEIGHT_COLUMN}"
+            weight_join = "LEFT JOIN buildings b ON t.building_id = b.building_id"
+        else:
+            logger.warning(
+                f"weights.column {cfg.weights.column!r} is configured but database/buildings.parquet has no "
+                f"{WEIGHT_COLUMN} column — it predates the weights block. Rerun with --rebuild_cache to "
+                "publish the weighted figures; this run reports buildings only."
+            )
+
     overlay_levels = [c for c in sedona.table("boundaries_buildings_overlay").columns if c != "building_id"]
     levels = list(dict.fromkeys([geo_level, sub_geo_level, *overlay_levels]))
     level_sel = ", ".join(f"o.{c}" for c in levels)
@@ -999,11 +1122,12 @@ def compute_compliance(
     # `t30` join, whose per-area rows can repeat a sub_geo_level when CSVs from
     # two runs sit in one directory.
     buildings_df = sedona.sql(f"""
-        SELECT DISTINCT t.building_id, {level_sel}{tree_sel}, t.{distance_col}{canopy_sel}
+        SELECT DISTINCT t.building_id, {level_sel}{tree_sel}, t.{distance_col}{canopy_sel}{weight_sel}
         FROM t3_300 t
         JOIN boundaries_buildings_overlay o ON t.building_id = o.building_id
         {canopy_join}
         {vis_join}
+        {weight_join}
     """).toPandas()
 
     # What share of each unit or buffer the canopy figure was measured over
@@ -1064,9 +1188,14 @@ def compute_compliance(
             metric=rule_t3_metric, buffer=rule_t3_buffer,
             dggs=dggs, dggs_resolution=dggs_resolution,
         ),
+        "verdance_weights": weight_record(cfg, evaluated),
     })
 
-    summary = summarise_rule(evaluated, geo_level)
+    summary = summarise_rule(
+        evaluated, geo_level,
+        weight_col=WEIGHT_COLUMN if cfg.weights.column else None,
+        weight_unit=cfg.weights.unit,
+    )
     if summary.empty:
         from pyspark.sql.types import DoubleType, StringType, StructField, StructType
         # Counts are integers and percentages are not, so the empty frame's
@@ -1962,6 +2091,15 @@ def process_data(
              "pct_meets_3", "pct_meets_30", "pct_meets_300", "pct_meets_3_30_300",
              "pct_meets_3_proximity", "pct_meets_3_visibility", "pct_meets_3_30_300_proximity",
              "pct_meets_3_30_300_visibility"]
+        # Each weighted percentage sits beside the building-counted one it
+        # answers differently, so a reader meets the pair rather than finding the
+        # second half of it thirty columns later.
+        paired: list[str] = []
+        for col in leading:
+            paired.append(col)
+            if col.startswith("pct_"):
+                paired.append(f"pct_{cfg.weights.unit}_{col[len('pct_'):]}")
+        leading = paired
         ordered = [c for c in leading if c in result_df.columns]
         ordered += [c for c in result_df.columns if c not in ordered]
         result_df = result_df[ordered]
@@ -1984,6 +2122,7 @@ def process_data(
                     metric=rule_t3_metric, buffer=rule_t3_buffer,
                     dggs=dggs, dggs_resolution=dggs_resolution,
                 ),
+                "verdance_weights": weight_record(cfg, result_df),
             },
         )
         write_run_outcome(

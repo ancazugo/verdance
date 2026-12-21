@@ -395,6 +395,28 @@ So every percentage is published with its own denominator. Per unit, for each cr
 
 `pass + fail + unknown` equals `eligible_buildings` for every criterion in every unit, and `pct_<flag>` is null rather than 0 % where nothing was evaluated. The parquet's `verdance_denominators` metadata maps each `pct_` column to its denominator column, so an export or a map can label a percentage without re-deriving the convention. The map labels these metrics "% of evaluated buildings meeting …" for the same reason.
 
+### Buildings, dwellings and residents
+
+A building is one building whether it holds one household or a hundred, so a pass rate over buildings answers a question about the *building stock*. The rule is about people. The two readings part company wherever buildings differ in size: a tower of 100 flats that meets the rule beside a bungalow that does not is 50 % of the buildings and 100 of 101 homes.
+
+Where a study has per-building dwelling or resident counts, declare them and both readings are published:
+
+```yaml
+weights:
+  column: dwellings        # nothing is weighted until this is set
+  path: dwellings.csv      # CSV, parquet or vector, joined on id_column; null reads the column off the buildings layer
+  id_column: toid          # which column of that file holds the building id (defaults to columns.building_id)
+  unit: dwellings          # dwellings | residents — named in every weighted column
+  year: 2021               # reference year of the counts
+  source: ONS 2021 Census  # where they came from, in words
+```
+
+Every column in the table above gains a twin counted in `unit` rather than in buildings — `pct_dwellings_<flag>` over `eligible_dwellings`, with `evaluated_`, `pass_`, `fail_` and `unknown_` beside it — and `verdance_denominators` maps each one to its own denominator just as it does for the building counts. The weights ride with the footprint from the parquet cache (`building_weight`), so every reading of the rule is weighted by the same numbers; configure them after the cache was built and Merge says to rerun with `--rebuild_cache` rather than quietly publishing buildings only.
+
+A building with no count is absent from the weighted figures entirely, rather than counted as zero, which would dilute every percentage by the share of the stock nobody counted — `unweighted_buildings` says how many were left out. A recorded zero is different: a shed with 0 dwellings was counted, and contributes nothing. A negative count is treated as unmeasured, and two rows for one building are refused outright rather than summed, since a file that merely repeats a footprint would otherwise invent homes. The counts stay fractional where they are fractional: residents apportioned from a census block are not whole people per building.
+
+What the weighted figures represent is recorded with them, in a `verdance_weights` key on both parquets: the `unit`, the `column` and where it was `read_from`, the `source` and `reference_year` as the study stated them, the `represented` total, and `buildings_counted` / `buildings_total` / `coverage_pct`. The coverage is the figure that misleads if it is missing — a city whose dwelling file reaches a third of its footprints can publish a confident-looking percentage over that third — and a 2011 count over 2024 footprints represents the 2011 population, not today's.
+
 ### Detecting a partial run
 
 A run that failed on one district writes the same full table as a clean one, with the same plausible percentages, so a script driving the pipeline needs something to branch on. Merge writes `database/merge_outcome.json` (`merge_outcome_<grid>.json` under a DGGS) beside the merged table:

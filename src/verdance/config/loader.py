@@ -25,6 +25,8 @@ from .schema import (
     TerrainConfig,
     TreeSegmentationConfig,
     VisibilityConfig,
+    WEIGHT_UNITS,
+    WeightsConfig,
     building_source,
     is_open_buildings,
     is_osm,
@@ -113,6 +115,7 @@ def load_config(path: str | Path) -> VerdanceConfig:
     heights_cfg = _parse_heights_section(_require_dict(raw.get("heights"), "heights"))
     visibility_cfg = _parse_visibility_section(_require_dict(raw.get("visibility"), "visibility"))
     terrain_cfg = _parse_terrain_section(raw["terrain"] if "terrain" in raw else {})
+    weights_cfg = _parse_weights_section(_require_dict(raw.get("weights"), "weights"))
     context_buffer = raw.get("context_buffer", 100.0)
     if not _is_num(context_buffer) or context_buffer < 0:
         raise ValueError(f"context_buffer must be a non-negative number (metres), got {context_buffer!r}")
@@ -217,9 +220,36 @@ def load_config(path: str | Path) -> VerdanceConfig:
         heights=heights_cfg,
         visibility=visibility_cfg,
         terrain=terrain_cfg,
+        weights=weights_cfg,
         context_buffer=float(context_buffer),
         max_snap_distance=float(max_snap_distance),
     )
+
+
+def _parse_weights_section(w_raw: dict) -> WeightsConfig:
+    """Parse and validate the `weights` block.
+
+    A weight file with no column named, or a column with no file and no
+    buildings layer to read it from, would silently publish nothing: the whole
+    point of the block is a second set of percentages, and a reader cannot tell
+    a study that chose not to weight from one whose weighting quietly failed.
+    So an incomplete block is refused here rather than ignored later.
+    """
+    _reject_unknown(w_raw, {f.name for f in fields(WeightsConfig)}, "weights")
+    cfg = WeightsConfig(**w_raw)
+    for name in ("column", "path", "id_column", "source"):
+        value = getattr(cfg, name)
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ValueError(f"weights.{name} must be a non-empty string or null, got {value!r}")
+    if cfg.path and not cfg.column:
+        raise ValueError("weights.path needs weights.column: which column of the file holds the count")
+    if cfg.id_column and not cfg.path:
+        raise ValueError("weights.id_column only applies to weights.path; the buildings layer uses columns.building_id")
+    if cfg.unit not in WEIGHT_UNITS:
+        raise ValueError(f"weights.unit must be one of {list(WEIGHT_UNITS)}, got {cfg.unit!r}")
+    if cfg.year is not None and (not isinstance(cfg.year, int) or isinstance(cfg.year, bool)):
+        raise ValueError(f"weights.year must be a whole year or null, got {cfg.year!r}")
+    return cfg
 
 
 def _parse_meta_chm(value) -> str | None:
