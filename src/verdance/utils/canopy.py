@@ -10,9 +10,12 @@ crowns were assumed rather than mapped.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+import shapely
 from loguru import logger
 
 #: How a point tree is given a crown, in the words used in the docs and metadata.
@@ -98,3 +101,72 @@ def crown_geometries(trees_gdf: gpd.GeoDataFrame, area_col: str = "tree_area") -
         )
 
     return gpd.GeoDataFrame(crowns, geometry="geometry", crs=trees_gdf.crs)
+
+
+#: Columns every canopy measurement carries, whatever it was measured from.
+AREA_COLUMNS = ("canopy_area_m2", "canopy_modelled_m2", "observed_area_m2", "eligible_area_m2")
+
+#: The bounds on the whole-area share, where part of the area was never observed.
+BOUND_COLUMNS = ("canopy_cover_min", "canopy_cover_max")
+
+
+def with_coverage_bounds(
+    df: pd.DataFrame,
+    canopy: str = "canopy_area_m2",
+    observed: str = "observed_area_m2",
+    eligible: str = "eligible_area_m2",
+) -> pd.DataFrame:
+    """Add the whole-area bounds the observed extent allows.
+
+    Cover is reported over the area that was actually observed, which is the
+    only honest reading of it — but it is not the number the 30 % criterion
+    asks about. A unit 20 % observed with canopy over half of that observes
+    50 % cover, while its whole-unit share is anywhere between 10 % (the
+    unobserved 80 % holds nothing) and 90 % (it is all canopy). Published as
+    "50 %" the unit passes the criterion; the run never established that.
+
+    `canopy_cover_min` and `canopy_cover_max` are those two ends. Where the
+    whole area was observed they are both the observed cover, so a fully
+    surveyed study reads exactly as it did before — including a treeless unit,
+    which still reports 0 % with both bounds at 0 rather than becoming unknown.
+    """
+    df = df.copy()
+    canopy_area = pd.to_numeric(df[canopy], errors="coerce")
+    observed_area = pd.to_numeric(df[observed], errors="coerce")
+    eligible_area = pd.to_numeric(df[eligible], errors="coerce")
+
+    # A touched-pixel count can exceed the area it was counted over, and so can
+    # a reprojected one; neither means negative unobserved ground.
+    unobserved = (eligible_area - observed_area).clip(lower=0)
+    denominator = eligible_area.where(eligible_area > 0)
+
+    df["canopy_cover_min"] = (100 * canopy_area / denominator).round(3)
+    df["canopy_cover_max"] = (100 * (canopy_area + unobserved) / denominator).clip(upper=100).round(3)
+    return df
+
+
+def load_survey_extent(cfg) -> gpd.GeoDataFrame | None:
+    """The polygon bounding what a tree inventory covers, or None if none is declared.
+
+    Declaring nothing means the inventory is taken to cover every unit in full,
+    which is what the vector path always assumed. It is the right default only
+    because the alternative — guessing the extent from the trees' own convex
+    hull — would call a gap in the survey a gap in the canopy, or the reverse,
+    with nothing to say which.
+    """
+    path = getattr(cfg.data, "tree_survey_extent", None)
+    if not path:
+        return None
+    extent = gpd.read_file(path) if Path(path).suffix.lower() not in (".parquet", ".geoparquet") \
+        else gpd.read_parquet(path)
+    extent = extent.to_crs(cfg.crs) if extent.crs is not None else extent.set_crs(cfg.crs)
+    logger.info(f"Tree survey extent: {len(extent)} polygons from {path}")
+    return extent
+
+
+def observed_area(units: gpd.GeoDataFrame, survey_extent: gpd.GeoDataFrame | None) -> pd.Series:
+    """Per unit, how much of it the inventory covers, in m²."""
+    if survey_extent is None or survey_extent.empty:
+        return units.geometry.area
+    covered = shapely.union_all(survey_extent.geometry.values)
+    return units.geometry.intersection(covered).area

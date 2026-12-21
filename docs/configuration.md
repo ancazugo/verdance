@@ -61,7 +61,10 @@ All inputs are vector files readable by GeoPandas (GeoPackage, Shapefile, GeoJSO
   [Building heights](modules.md#building-heights-heights).
 - **Trees** — canopy polygons with height and area attributes (a single file or a
   directory of tiles), or segment them from a CHM with the `Trees` process — see
-  [Tree segmentation](modules.md#tree-segmentation-trees).
+  [Tree segmentation](modules.md#tree-segmentation-trees). Where the inventory covers
+  only part of the city, declare it with `tree_survey_extent` (a polygon file) and
+  `tree_survey_includes_private`; without them every unit is taken to be fully
+  surveyed — see [How much of the area was observed](modules.md#how-much-of-the-area-was-observed).
 - **Canopy for T30** — one of: a directory of CHM raster tiles (`.tif`,
   `chm_tiles_dir`); the Meta/WRI global canopy height model from AWS (`meta_chm: v1` or
   `v2`, no account needed); a GEE canopy-height asset (`canopy_height_ee_path`, needs

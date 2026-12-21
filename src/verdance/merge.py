@@ -18,7 +18,14 @@ from pyspark.sql.dataframe import DataFrame
 from pyspark.sql.session import SparkSession
 
 from .config.schema import VerdanceConfig
-from .pipeline import build_buildings_overlay, ensure_dggs_files, park_eligibility, unit_output_name
+from .pipeline import (
+    build_buildings_overlay,
+    canopy_provenance,
+    ensure_dggs_files,
+    park_eligibility,
+    unit_output_name,
+)
+from .utils.canopy import BOUND_COLUMNS, with_coverage_bounds
 from .utils.data_processing import save_temp_file, sql_str
 from .utils.manifest import (
     FAILED,
@@ -251,28 +258,76 @@ def _sub_level_parent(sedona: SparkSession, table: str, geo_level: str, sub_geo_
     return f"b.{geo_level}", _sub_to_geo_join(geo_level, sub_geo_level)
 
 
+#: What a canopy row holds about the area it was measured over, when the module
+#: that wrote it recorded them (an output from before plan item 4 does not).
+CANOPY_AREA_COLUMNS = ("canopy_area_m2", "canopy_modelled_m2", "observed_area_m2", "eligible_area_m2")
+
+
+def _canopy_areas_recorded(sedona: SparkSession, table: str) -> bool:
+    """Whether this canopy output says what area it was measured over."""
+    cols = {c.lower() for c in sedona.table(table).columns}
+    return all(c in cols for c in CANOPY_AREA_COLUMNS)
+
+
+def _canopy_area_rollup(prefix: str = "") -> str:
+    """SQL summing a canopy output's areas and re-deriving the whole-area bounds.
+
+    The bounds cannot be averaged — a district is not the mean of its wards'
+    uncertainty — so they are recomputed from the summed areas: the low end
+    assumes none of the unobserved ground is canopy, the high end all of it.
+    Aggregating this way keeps a district whose wards were each half observed
+    reading as half observed, rather than as a confident average of two
+    half-known figures.
+    """
+    canopy, observed, eligible = (
+        f"SUM({prefix}canopy_area_m2)", f"SUM({prefix}observed_area_m2)", f"SUM({prefix}eligible_area_m2)"
+    )
+    return f"""
+        , ROUND({canopy}, 3) AS canopy_area_m2
+        , ROUND(SUM({prefix}canopy_modelled_m2), 3) AS canopy_modelled_m2
+        , ROUND({observed}, 3) AS observed_area_m2
+        , ROUND({eligible}, 3) AS eligible_area_m2
+        , ROUND(100 * {canopy} / NULLIF({eligible}, 0), 3) AS canopy_cover_min
+        , ROUND(LEAST(100, 100 * ({canopy} + GREATEST(0, {eligible} - {observed}))
+                / NULLIF({eligible}, 0)), 3) AS canopy_cover_max
+    """
+
+
 def aggregate_t30(sedona: SparkSession, geo_level: str, sub_geo_level: str) -> DataFrame:
-    """Aggregate sub_geo_level canopy cover to geo_level, weighted by valid pixel counts."""
+    """Aggregate sub_geo_level canopy cover to geo_level, weighted by observed area.
+
+    The weight is `observed_area_m2` where T30 recorded it and `total_pixels`
+    otherwise — the same quantity under two names for a fully observed unit, and
+    the right one where part of a unit was never surveyed: weighting a barely
+    surveyed unit by its whole area lets the strip that was surveyed speak for
+    ground nobody looked at. The observed and eligible areas are carried up
+    alongside, so the district says how much of itself was measured.
+    """
+    areas = _canopy_areas_recorded(sedona, "t30")
     if geo_level == sub_geo_level:
+        weight = "observed_area_m2" if areas else "total_pixels"
         query = f"""
         SELECT {geo_level},
         ROUND(
-            SUM(CASE WHEN canopy_cover IS NOT NULL THEN canopy_cover * total_pixels END)
-            / NULLIF(SUM(CASE WHEN canopy_cover IS NOT NULL THEN total_pixels END), 0),
+            SUM(CASE WHEN canopy_cover IS NOT NULL THEN canopy_cover * {weight} END)
+            / NULLIF(SUM(CASE WHEN canopy_cover IS NOT NULL THEN {weight} END), 0),
             2
         ) AS canopy_cover
+        {_canopy_area_rollup() if areas else ""}
         FROM t30
         GROUP BY {geo_level}
         """
     else:
         parent, join = _sub_level_parent(sedona, "t30", geo_level, sub_geo_level)
+        weight = "t.observed_area_m2" if areas else "t.total_pixels"
         query = f"""
         SELECT {parent} AS {geo_level},
         ROUND(
-            SUM(CASE WHEN t.canopy_cover IS NOT NULL THEN t.canopy_cover * t.total_pixels END)
-            / NULLIF(SUM(CASE WHEN t.canopy_cover IS NOT NULL THEN t.total_pixels END), 0),
+            SUM(CASE WHEN t.canopy_cover IS NOT NULL THEN t.canopy_cover * {weight} END)
+            / NULLIF(SUM(CASE WHEN t.canopy_cover IS NOT NULL THEN {weight} END), 0),
             2
         ) AS canopy_cover
+        {_canopy_area_rollup("t.") if areas else ""}
         FROM t30 t
         {join}
         GROUP BY {parent}
@@ -373,6 +428,7 @@ def evaluate_rule(
     buildings_df: pd.DataFrame, tree_col: str | None, canopy_col: str | None, distance_col: str,
     tree_cols_by_metric: dict[str, str | None] | None = None,
     null_distance_fails: bool = False,
+    canopy_bounds: tuple[str, str] | None = None,
 ) -> pd.DataFrame:
     """Add per-building 3-30-300 pass/fail columns (nullable booleans).
 
@@ -386,6 +442,14 @@ def evaluate_rule(
     "visible_trees_50m"}) adds a meets_3_<metric> flag per tree count, and the
     combined meets_3_30_300_<metric> it gives, so the metrics not chosen for
     meets_3 stay comparable.
+
+    `canopy_bounds` names the whole-area bounds T30 published (min, max). Where
+    they straddle 30 %, the criterion is left unknown: a unit a fifth observed
+    with canopy over half of what was observed reports 50 % cover, and its
+    whole-unit share is anywhere from 10 % to 90 % — the run cannot say which
+    side of the threshold it falls, and publishing a pass asserts that it can.
+    Where the whole area was observed both bounds equal the observed cover, so
+    a fully surveyed study reads exactly as before.
     """
     df = buildings_df.copy()
 
@@ -399,6 +463,16 @@ def evaluate_rule(
     for metric, col in (tree_cols_by_metric or {}).items():
         df[f"meets_3_{metric}"] = _flag(col, lambda v: v >= RULE_MIN_TREES)
     df["meets_30"] = _flag(canopy_col, lambda v: v >= RULE_MIN_CANOPY)
+    if canopy_bounds and set(canopy_bounds) <= set(df.columns):
+        lo = pd.to_numeric(df[canopy_bounds[0]], errors="coerce")
+        hi = pd.to_numeric(df[canopy_bounds[1]], errors="coerce")
+        bounded = lo.notna() & hi.notna()
+        decided = pd.Series(pd.NA, index=df.index, dtype="boolean")
+        decided = decided.mask(bounded & (lo >= RULE_MIN_CANOPY), True)
+        decided = decided.mask(bounded & (hi < RULE_MIN_CANOPY), False)
+        # Rows with no bounds keep the observed-cover reading; the rest are
+        # decided by the bounds, which leaves the straddling ones unknown.
+        df["meets_30"] = decided.where(bounded, df["meets_30"])
     if null_distance_fails and distance_col is not None:
         dist_vals = pd.to_numeric(df[distance_col], errors="coerce")
         df["meets_300"] = (dist_vals.notna() & (dist_vals <= RULE_MAX_DISTANCE)).astype("boolean")
@@ -578,6 +652,86 @@ def _resolve_status(
         reason = reason.mask(absent, f"{source.process} finished but recorded no value for this building")
 
     return status, reason
+
+
+def canopy_record(
+    cfg: VerdanceConfig,
+    *,
+    process: str,
+    buffer: float | None,
+    sub_geo_level: str | None,
+    dggs: str | None = None,
+    dggs_resolution: int | None = None,
+) -> dict:
+    """`canopy_provenance` filled in from the canopy module's own run manifest.
+
+    The height band and sampling scale come from the manifest rather than from
+    the config in hand, because the config can have moved since: a figure
+    describes the run that produced it.
+    """
+    module_dir = module_output_dirs(Path(cfg.output.base_dir), dggs, dggs_resolution)[process]
+    status = read_module_status(module_dir, f"{buffer}m" if buffer is not None else None)
+    return canopy_provenance(
+        cfg, process=process, params=status.params, sub_geo_level=sub_geo_level, buffer=buffer
+    )
+
+
+def _canopy_area_select(sedona: SparkSession, table: str, alias: str) -> str:
+    """SQL selecting the areas a canopy row was measured over, or "" if it has none.
+
+    The bounds themselves are not selected: they are re-derived from these
+    areas by `with_coverage_bounds` once the join is in pandas, so the
+    arithmetic lives in exactly one place and an output that recorded the areas
+    but not the bounds is still bounded. An output written before the areas
+    existed has neither, and the rule reads its observed cover as it always did
+    — refusing to evaluate a legacy study would assert an uncertainty nobody
+    measured.
+    """
+    cols = {c.lower() for c in sedona.table(table).columns}
+    wanted = [c for c in ("canopy_area_m2", "observed_area_m2", "eligible_area_m2") if c in cols]
+    return "".join(f", {alias}.{c}" for c in wanted)
+
+
+def mark_partial_canopy(
+    df: pd.DataFrame,
+    bounds: tuple[str, str] = ("canopy_cover_min", "canopy_cover_max"),
+    status_col: str = "t30_status",
+    evidence_col: str = "t30_evidence",
+) -> pd.DataFrame:
+    """Say why a canopy criterion is unknown where only part of the area was observed.
+
+    `evaluate_rule` leaves `meets_30` null when the bounds straddle 30 %, which
+    on its own is indistinguishable from a module that never ran. The value is
+    present and the region finished, so the status would otherwise read
+    `measured` beside a null flag — a measurement that settles nothing,
+    published as though it settled something. The status becomes `incomplete`
+    and the evidence names the two ends and the share of the area behind them.
+    """
+    if not set(bounds) <= set(df.columns) or status_col not in df.columns:
+        return df
+    df = df.copy()
+    lo = pd.to_numeric(df[bounds[0]], errors="coerce")
+    hi = pd.to_numeric(df[bounds[1]], errors="coerce")
+    straddles = lo.notna() & hi.notna() & (lo < RULE_MIN_CANOPY) & (hi >= RULE_MIN_CANOPY)
+    if not straddles.any():
+        return df
+
+    observed = pd.to_numeric(df.get("observed_area_m2"), errors="coerce")
+    eligible = pd.to_numeric(df.get("eligible_area_m2"), errors="coerce")
+    share = (100 * observed / eligible.where(eligible > 0)).round(1) if observed is not None else None
+    reason = (
+        "canopy observed over "
+        + (share.fillna(0).astype(str) if share is not None else pd.Series("part of", index=df.index))
+        + "% of the area; the whole-area share is between "
+        + lo.round(1).astype(str) + "% and " + hi.round(1).astype(str) + "%"
+    )
+    df[status_col] = df[status_col].mask(straddles, INCOMPLETE)
+    df[evidence_col] = df[evidence_col].mask(straddles, reason)
+    logger.warning(
+        f"{int(straddles.sum())} buildings have a canopy measurement that cannot settle the 30 % "
+        "criterion: too little of the area was observed. meets_30 is left unknown for them"
+    )
+    return df
 
 
 #: The rule flag each criterion's status column stands behind.
@@ -790,7 +944,7 @@ def compute_compliance(
 
     if rule_t30_buffer is None:
         canopy_col = "canopy_cover"
-        canopy_sel = ", c.canopy_cover"
+        canopy_sel = ", c.canopy_cover" + _canopy_area_select(sedona, "t30", "c")
         # The building's own unit, matched on the full parent-child key where
         # T30 recorded its parent. On the child code alone a building in D1's
         # Ward 01 also matches D2's Ward 01 row, which both duplicates the
@@ -811,7 +965,9 @@ def compute_compliance(
                 f"(found: {t30_buildings_buffers})"
             )
         canopy_col = f"building_canopy_cover_{rule_t30_buffer}m"
-        canopy_sel = f", c.canopy_cover AS {canopy_col}"
+        canopy_sel = f", c.canopy_cover AS {canopy_col}" + _canopy_area_select(
+            sedona, f"t30_buildings_{rule_t30_buffer}m", "c"
+        )
         canopy_join = f"LEFT JOIN t30_buildings_{rule_t30_buffer}m c ON t.building_id = c.building_id"
 
     # Every code column the overlay carries, not just the two Merge aggregates
@@ -834,10 +990,17 @@ def compute_compliance(
         {vis_join}
     """).toPandas()
 
+    # What share of each unit or buffer the canopy figure was measured over
+    # decides what it can say about the 30 %, so the bounds are derived here
+    # rather than trusted from whatever the module happened to write.
+    if {"observed_area_m2", "eligible_area_m2", "canopy_area_m2"} <= set(buildings_df.columns):
+        buildings_df = with_coverage_bounds(buildings_df)
+
     null_distance_fails = cfg.osm.fetch_buffer >= RULE_MAX_DISTANCE
     evaluated = evaluate_rule(
         buildings_df, tree_col, canopy_col, distance_col, by_metric,
         null_distance_fails=null_distance_fails,
+        canopy_bounds=BOUND_COLUMNS,
     )
 
     # Which module stands behind each criterion, so the status columns describe
@@ -862,6 +1025,7 @@ def compute_compliance(
         dggs=dggs, dggs_resolution=dggs_resolution,
         null_distance_fails=null_distance_fails,
     )
+    evaluated = mark_partial_canopy(evaluated)
     evaluated = mask_flags_by_status(evaluated, sources)
 
     db_dir = Path(cfg.output.base_dir) / "database"
@@ -872,6 +1036,12 @@ def compute_compliance(
         },
         "verdance_distances": distance_labels(list(evaluated.columns)),
         "verdance_park_eligibility": park_eligibility(cfg),
+        "verdance_canopy": canopy_record(
+            cfg,
+            process="T30" if rule_t30_buffer is None else "T30_buildings",
+            buffer=rule_t30_buffer, sub_geo_level=sub_geo_level,
+            dggs=dggs, dggs_resolution=dggs_resolution,
+        ),
     })
 
     summary = summarise_rule(evaluated, geo_level)
@@ -1782,6 +1952,10 @@ def process_data(
                 "verdance_denominators": rule_denominators(list(result_df.columns)),
                 "verdance_distances": distance_labels(list(result_df.columns)),
                 "verdance_park_eligibility": park_eligibility(cfg),
+                "verdance_canopy": canopy_record(
+                    cfg, process="T30", buffer=None, sub_geo_level=sub_geo_level,
+                    dggs=dggs, dggs_resolution=dggs_resolution,
+                ),
             },
         )
         write_run_outcome(

@@ -235,3 +235,59 @@ def test_a_failed_visibility_does_not_wipe_the_proximity_flag(spark, tmp_path):
     assert bool(out.loc["b", "meets_3_proximity"]), "T3 succeeded on V and is not Visibility's to wipe"
     assert pd.isna(out.loc["b", "meets_3_30_300_visibility"])
     assert bool(out.loc["b", "meets_3_30_300_proximity"])
+
+
+def test_a_partly_observed_unit_cannot_decide_the_30_in_the_pipeline(spark, tmp_path):
+    """The wiring, not the arithmetic.
+
+    `evaluate_rule` and `mark_partial_canopy` can both be right in isolation
+    while `compute_compliance` never selects the bounds out of the T30 table —
+    which is how an earlier round of this work passed its unit tests and
+    published a pass rate that ignored them.
+    """
+    _view(spark, "t3_300", pd.DataFrame({
+        "building_id": ["a", "b"], "tree_count_50m": [5, 5], "distance_euclidean": [100.0, 100.0],
+    }))
+    _view(spark, "boundaries_buildings_overlay", pd.DataFrame({
+        "building_id": ["a", "b"], "unit": ["U", "V"],
+    }))
+    # U was a fifth observed with canopy over half of it; V was observed whole
+    _view(spark, "t30", pd.DataFrame({
+        "unit": ["U", "V"], "canopy_cover": [50.0, 40.0],
+        "canopy_area_m2": [1000.0, 4000.0], "canopy_modelled_m2": [0.0, 0.0],
+        "observed_area_m2": [2000.0, 10000.0], "eligible_area_m2": [10000.0, 10000.0],
+        "total_pixels": [2000, 10000],
+    }))
+    _run(tmp_path, "T30", geo_level="unit", succeeded=["U", "V"])
+
+    compute_compliance(spark, _cfg(tmp_path, ["unit"]), "unit", "unit", [50], [], rule_t3_buffer=50)
+    out = pd.read_parquet(tmp_path / "database" / "T3_30_300_buildings.parquet").set_index("building_id")
+
+    assert pd.isna(out.loc["a", "meets_30"]), "a unit a fifth observed cannot settle the 30 %"
+    assert out.loc["a", "t30_status"] == "incomplete"
+    assert "between 10.0% and 90.0%" in out.loc["a", "t30_evidence"]
+    assert pd.isna(out.loc["a", "meets_3_30_300"])
+    # the fully observed unit is unaffected: 40 % passes, as it always did
+    assert bool(out.loc["b", "meets_30"]) and out.loc["b", "t30_status"] == MEASURED
+
+
+def test_the_compliance_parquet_records_what_the_canopy_was_measured_from(spark, tmp_path):
+    import json
+
+    import pyarrow.parquet as pq
+
+    _view(spark, "t3_300", pd.DataFrame({
+        "building_id": ["a"], "tree_count_50m": [5], "distance_euclidean": [100.0],
+    }))
+    _view(spark, "boundaries_buildings_overlay", pd.DataFrame({"building_id": ["a"], "unit": ["U"]}))
+    _view(spark, "t30", pd.DataFrame({"unit": ["U"], "canopy_cover": [40.0]}))
+    cfg = _cfg(tmp_path, ["unit"])
+    cfg.data.meta_chm = "v2"
+    _run(tmp_path, "T30", geo_level="unit", succeeded=["U"])
+
+    compute_compliance(spark, cfg, "unit", "unit", [50], [], rule_t3_buffer=50)
+    meta = pq.read_schema(tmp_path / "database" / "T3_30_300_buildings.parquet").metadata
+    record = json.loads(meta[b"verdance_canopy"])
+
+    assert record["source"] == "meta_chm" and record["release"] == "v2"
+    assert record["neighbourhood"] == {"definition": "census unit", "level": "unit"}

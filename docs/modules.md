@@ -140,6 +140,49 @@ The circle is an assumption, and it is reported as one. Beside `canopy_area_m2` 
 
 A point with no positive `tree_area` gets no crown, since there is nothing to model it from, and the run says how many it dropped.
 
+### How much of the area was observed
+
+Cover is reported over the ground that was actually observed, which is the only honest reading of it — and not the number the 30 % criterion asks about. A unit a fifth observed with canopy over half of what was observed observes 50 % cover; its whole-unit share is anywhere from 10 % (the unobserved four fifths hold nothing) to 90 % (they are all canopy). Published as "50 %" the unit passes the criterion, and the run established nothing of the sort.
+
+Every canopy row therefore carries four areas and the two ends they allow:
+
+| Column | What it is |
+|---|---|
+| `canopy_area_m2` | the canopy measured, after clipping and unioning |
+| `canopy_modelled_m2` | the part of it modelled from point records |
+| `observed_area_m2` | the area the source actually saw: valid (non-nodata) pixels, or the surveyed extent |
+| `eligible_area_m2` | the area in question — the unit, or the buffer |
+| `canopy_cover_min` | the whole-area share if none of the unobserved ground is canopy |
+| `canopy_cover_max` | the whole-area share if all of it is |
+
+Where the whole area was observed both bounds equal the observed cover, so a fully surveyed study reads exactly as it did before — including a treeless unit, which reports 0 % with both bounds at 0 rather than becoming unknown. Where the bounds straddle 30 %, `meets_30` is left **unknown** and `t30_status` becomes `incomplete`, with `t30_evidence` naming the two ends and the share of the area behind them. The percentages in the unit table then carry it in `unknown_meets_30`, as any other unmeasured criterion does.
+
+Rolling up to a coarser geography re-derives the bounds from the summed areas rather than averaging them — a district is not the mean of its wards' uncertainty — and weights the cover by `observed_area_m2`, so a ward surveyed down one street does not speak for the ground nobody looked at.
+
+#### Declaring what a tree inventory covers
+
+A raster says what it did not see: nodata. A vector inventory does not, so without a declaration every unit is taken to be fully surveyed — which is what the vector path has always assumed, and is wrong for the common case of a street-tree register covering the highway and nothing else. Two optional keys say otherwise:
+
+```yaml
+data:
+  trees_dir: trees/
+  tree_survey_extent: highway_boundary.gpkg   # what the survey covers
+  tree_survey_includes_private: false         # whether garden trees are in it
+```
+
+`tree_survey_extent` bounds `observed_area_m2` to the unit's intersection with it; canopy *outside* it is still measured, since the extent says what was looked at, not what may be counted. `tree_survey_includes_private` is recorded, not used: a public-realm-only survey understates canopy wherever gardens hold most of it, and left unset the record says the study has not said rather than reading it as a no. The guess verdance declines to make is the tempting one — deriving the extent from the trees' own convex hull would call a gap in the survey a gap in the canopy, or the reverse, with nothing to say which.
+
+### What the figure was measured from
+
+Two cities' canopy percentages are comparable only if they answered the same question, and the number carries none of that. The compliance and unit parquets hold a `verdance_canopy` record:
+
+- `source` / `release` — the canopy data. The same Cambridge square reads 7.63 % under Meta CHM v1 and 12.78 % under v2, so the release is part of the figure.
+- `height_band_m` — what counted as a tree, read from the module's own run manifest rather than from the config in hand, which may have moved since.
+- `pixel_size_m` — the sampling the cover was counted at where the run chose it (`--gee_scale`); null where it is the source's native grid.
+- `imagery_dates` — the range across the tiles covering the area, from the sidecar written beside each cached Meta mask; null where the source declares no dates.
+- `neighbourhood` — what "neighbourhood" meant: a census unit at a named level, or a buffer of a given radius around each footprint.
+- `pixel_edge_convention`, `crowns_clipped_and_unioned`, and for a vector inventory `point_crown_model`, `survey_extent` and `survey_includes_private`.
+
 ### Which pixels belong to which unit
 
 The two modules count raster pixels by different rules, and both are recorded in `utils.canopy.PIXEL_EDGE_CONVENTION`:

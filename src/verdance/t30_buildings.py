@@ -15,7 +15,14 @@ from pyproj import CRS
 from pyspark.sql.session import SparkSession
 
 from .config.schema import VerdanceConfig
-from .utils.canopy import crown_geometries
+from .utils.canopy import (
+    AREA_COLUMNS,
+    BOUND_COLUMNS,
+    crown_geometries,
+    load_survey_extent,
+    observed_area,
+    with_coverage_bounds,
+)
 from .utils.data_processing import (
     get_geometries,
     filter_buffer_geometries,
@@ -26,10 +33,7 @@ from .utils.data_processing import (
     write_csv_atomic,
 )
 
-RESULT_COLUMNS = [
-    "building_id", "tree_pixels", "canopy_area_m2", "canopy_modelled_m2",
-    "total_pixels", "canopy_cover",
-]
+RESULT_COLUMNS = ["building_id", "tree_pixels", *AREA_COLUMNS, *BOUND_COLUMNS, "total_pixels", "canopy_cover"]
 
 
 def get_canopy_cover_buildings_raster(
@@ -153,6 +157,10 @@ def get_canopy_cover_buildings_raster(
     result_df = result_df[result_df["total_pixels"] > 0].copy()
     result_df["tree_pixels"] = result_df["tree_pixels"].fillna(0)
     result_df["canopy_cover"] = (100.0 * result_df["tree_pixels"] / result_df["total_pixels"]).round(3)
+    buffer_areas = sedona.sql(
+        f"SELECT building_id, ST_Area(geometry) AS eligible_area_m2 FROM buildings_buffers_{sfx}"
+    ).toPandas()
+    result_df = result_df.merge(buffer_areas, on="building_id", how="left")
     if len(pixel_areas) > 1:
         logger.warning(
             f"CHM tiles for {geo_code} have different pixel sizes ({sorted(pixel_areas)} m²); "
@@ -162,7 +170,9 @@ def get_canopy_cover_buildings_raster(
     result_df["canopy_area_m2"] = (result_df["tree_pixels"] * pixel_area).round(3)
     # Nothing is assumed on the raster path: a canopy pixel was observed as one
     result_df["canopy_modelled_m2"] = 0.0
-    return result_df[RESULT_COLUMNS]
+    result_df["observed_area_m2"] = (result_df["total_pixels"] * pixel_area).round(3)
+    result_df["eligible_area_m2"] = result_df["eligible_area_m2"].round(3)
+    return with_coverage_bounds(result_df)[RESULT_COLUMNS]
 
 
 def get_canopy_cover_buildings_vector(
@@ -171,6 +181,7 @@ def get_canopy_cover_buildings_vector(
     trees_gdf: gpd.GeoDataFrame,
     low_threshold: float | None = None,
     high_threshold: float | None = None,
+    survey_extent: gpd.GeoDataFrame | None = None,
 ) -> pd.DataFrame:
     """Per-building canopy cover (%) from tree vectors via a Sedona spatial join.
 
@@ -197,11 +208,17 @@ def get_canopy_cover_buildings_vector(
     sfx = view_suffix(geo_code)
 
     result_df = sedona.sql(f"""
-        SELECT building_id, ST_Area(geometry) AS _area
+        SELECT building_id, geometry, ST_Area(geometry) AS _area
         FROM buildings_buffers_{sfx}
     """).toPandas()
     if result_df.empty:
         return pd.DataFrame(columns=RESULT_COLUMNS)
+
+    # How much of each buffer the inventory covers. Undeclared, it covers all of
+    # it — the assumption the vector path has always made, now stated.
+    buffers = gpd.GeoDataFrame(result_df, geometry="geometry", crs=trees_gdf.crs)
+    result_df["observed_area_m2"] = observed_area(buffers, survey_extent).round(3)
+    result_df = result_df.drop(columns="geometry")
 
     trees_clean = trees_gdf[trees_gdf.geometry.notna() & ~trees_gdf.geometry.is_empty]
     if "tree_height" in trees_clean.columns:
@@ -215,9 +232,10 @@ def get_canopy_cover_buildings_vector(
         result_df["tree_pixels"] = 0.0
         result_df["canopy_area_m2"] = 0.0
         result_df["canopy_modelled_m2"] = 0.0
+        result_df["eligible_area_m2"] = result_df["_area"].round(3)
         result_df["total_pixels"] = result_df["_area"].round()
         result_df["canopy_cover"] = 0.0
-        return result_df[RESULT_COLUMNS]
+        return with_coverage_bounds(result_df)[RESULT_COLUMNS]
 
     def _clipped_union_area(subset: gpd.GeoDataFrame, column: str) -> pd.DataFrame:
         """Area of (union of these crowns) ∩ each buffer, per building."""
@@ -246,9 +264,11 @@ def get_canopy_cover_buildings_vector(
     result_df["tree_pixels"] = result_df["canopy_area_m2"].round(3)
     result_df["canopy_area_m2"] = result_df["canopy_area_m2"].round(3)
     result_df["canopy_modelled_m2"] = result_df["canopy_modelled_m2"].round(3)
+    result_df["eligible_area_m2"] = result_df["_area"].round(3)
     result_df["total_pixels"] = result_df["_area"].round()
-    result_df["canopy_cover"] = (100.0 * result_df["tree_pixels"] / result_df["_area"]).round(3)
-    return result_df[RESULT_COLUMNS]
+    observed = result_df["observed_area_m2"].where(result_df["observed_area_m2"] > 0)
+    result_df["canopy_cover"] = (100.0 * result_df["tree_pixels"] / observed).round(3)
+    return with_coverage_bounds(result_df)[RESULT_COLUMNS]
 
 
 def process_geo_code(
@@ -354,7 +374,8 @@ def process_geo_code(
         elif cfg.data.trees_dir:
             trees_gdf = load_trees_gdf(Path(cfg.data.trees_dir), search_gdf, cfg)
             result_df = get_canopy_cover_buildings_vector(
-                sedona, geo_code, trees_gdf, low_threshold=low_threshold, high_threshold=high_threshold
+                sedona, geo_code, trees_gdf, low_threshold=low_threshold, high_threshold=high_threshold,
+                survey_extent=load_survey_extent(cfg),
             )
 
         else:

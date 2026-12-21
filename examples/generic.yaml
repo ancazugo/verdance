@@ -30,6 +30,12 @@ data:
   # chm_tiles_dir instead.
   trees_dir: /path/to/trees/
 
+  # What the tree inventory covers, where it is not the whole city. A street-tree
+  # register covers the highway; without these, every unit is taken to be fully
+  # surveyed and the strip that was surveyed speaks for the rest of it.
+  # tree_survey_extent: /path/to/survey_boundary.gpkg
+  # tree_survey_includes_private: false   # unset = the study has not said
+
   # Park polygon file — or "osm" / "overture"
   parks_sites: /path/to/parks.gpkg
 

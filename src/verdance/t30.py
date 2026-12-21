@@ -21,7 +21,14 @@ from loguru import logger
 from pyspark.sql.session import SparkSession
 
 from .config.schema import VerdanceConfig
-from .utils.canopy import crown_geometries
+from .utils.canopy import (
+    AREA_COLUMNS,
+    BOUND_COLUMNS,
+    crown_geometries,
+    load_survey_extent,
+    observed_area,
+    with_coverage_bounds,
+)
 from .utils.data_processing import (
     get_sub_geo_boundaries,
     find_overlapping_rasters,
@@ -171,11 +178,19 @@ def get_canopy_cover_raster(subgeo_gdf: gpd.GeoDataFrame, binary_chm_xr: xr.Data
     subgeo_gdf["canopy_area_m2"] = [round(c * pixel_area, 3) for c in canopy]
     # Nothing is assumed on the raster path: a canopy pixel was observed as one
     subgeo_gdf["canopy_modelled_m2"] = 0.0
+    # What the raster actually saw, against what the unit is: nodata is not canopy
+    # and not bare ground, and the difference is what the bounds are made of.
+    subgeo_gdf["observed_area_m2"] = [round(v * pixel_area, 3) for v in valid]
+    subgeo_gdf["eligible_area_m2"] = subgeo_gdf.geometry.area.round(3)
     subgeo_gdf["total_pixels"] = valid
-    return subgeo_gdf
+    return with_coverage_bounds(subgeo_gdf)
 
 
-def get_canopy_cover_vector(subgeo_gdf: gpd.GeoDataFrame, trees_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+def get_canopy_cover_vector(
+    subgeo_gdf: gpd.GeoDataFrame,
+    trees_gdf: gpd.GeoDataFrame,
+    survey_extent: gpd.GeoDataFrame | None = None,
+) -> gpd.GeoDataFrame:
     """Vector-based canopy cover: canopy area inside each census unit / unit area.
 
     Every tree becomes a crown polygon first — a mapped crown as it stands, a
@@ -220,12 +235,16 @@ def get_canopy_cover_vector(subgeo_gdf: gpd.GeoDataFrame, trees_gdf: gpd.GeoData
 
     canopy_area = canopy_area.reindex(subgeo_gdf.index).fillna(0)
     modelled_area = modelled_area.reindex(subgeo_gdf.index).fillna(0)
-    valid_area = unit_areas.where(unit_areas > 0)
-    subgeo_gdf["canopy_cover"] = (canopy_area / valid_area * 100).round(3)
+    surveyed = observed_area(subgeo_gdf, survey_extent)
     subgeo_gdf["canopy_area_m2"] = canopy_area.round(3)
     subgeo_gdf["canopy_modelled_m2"] = modelled_area.round(3)
+    subgeo_gdf["observed_area_m2"] = surveyed.round(3)
+    subgeo_gdf["eligible_area_m2"] = unit_areas.round(3)
+    # Cover is over what was surveyed, not over the whole unit: a street-tree
+    # survey that touches a corner of a unit says nothing about the rest of it.
+    subgeo_gdf["canopy_cover"] = (canopy_area / surveyed.where(surveyed > 0) * 100).round(3)
     subgeo_gdf["total_pixels"] = unit_areas.fillna(0).round().astype(int)
-    return subgeo_gdf
+    return with_coverage_bounds(subgeo_gdf)
 
 
 def process_geo_code(
@@ -291,7 +310,9 @@ def process_geo_code(
             if "tree_height" in trees_gdf.columns:
                 h = pd.to_numeric(trees_gdf["tree_height"], errors="coerce")
                 trees_gdf = trees_gdf[(h >= low_threshold) & (h <= high_threshold)]
-            geo_canopy_cover_df = get_canopy_cover_vector(geo_boundary_gdf, trees_gdf)
+            geo_canopy_cover_df = get_canopy_cover_vector(
+                geo_boundary_gdf, trees_gdf, survey_extent=load_survey_extent(cfg)
+            )
 
         else:
             raise ValueError(
@@ -300,7 +321,7 @@ def process_geo_code(
             )
 
         geo_canopy_cover_df = geo_canopy_cover_df[
-            [sub_geo_level, "canopy_cover", "canopy_area_m2", "canopy_modelled_m2", "total_pixels"]
+            [sub_geo_level, "canopy_cover", *AREA_COLUMNS, *BOUND_COLUMNS, "total_pixels"]
         ]
         geo_canopy_cover_df = with_parent_code(geo_canopy_cover_df, geo_level, geo_code, sub_geo_level)
         write_csv_atomic(geo_canopy_cover_df, out_path)
