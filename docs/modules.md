@@ -41,6 +41,7 @@ Useful options:
 - `--geo_code CODE` — process a single geography instead of all
 - `--parallel --n_workers 4` — process geo codes concurrently (per-geo Spark views are isolated, so results match sequential runs)
 - `--no-overwrite` — skip geo codes whose output CSV already exists (resume an interrupted run)
+- `--rebuild_cache` — rebuild `database/` from the current inputs instead of reusing it; also the way past an *inputs changed* refusal (see [The parquet input cache](#the-parquet-input-cache))
 - `--query_method sql|rdd` — Sedona join strategy for T3 (default `sql`). `sql` uses an indexed spatial join and returns a row for *every* building, with `tree_count` 0 where no tree is in range; `rdd` omits those buildings (Merge zero-fills them, so merged totals match, but its per-geo CSVs are incomplete on their own). On the London region (2.83M buildings × 2.58M trees) `sql` took 47 s against 74 s for `rdd`
 - `--tree_area` / `--tree_height` — a tree counts in T3 and Visibility only if its canopy area (m²) and height (m) are *strictly greater* than these (defaults 10 and 3)
 - `--vis_engine raster|vector` — Visibility engine (default `visibility.engine`, i.e. `raster`; see [Tree visibility](#tree-visibility-visibility-optional))
@@ -49,6 +50,49 @@ Useful options:
 - `--composite max|median`, `--start_date`, `--end_date`, `--imagery_ee_path`, `--cloud_coverage`, `--spectral_indexes` — Spectral temporal composite, Sentinel-2 date window, Earth Engine collection, cloud filter and indices to compute
 - `--rule_t3_buffer`, `--rule_t3_metric`, `--rule_t30_buffer`, `--rule_distance` — how Merge evaluates the rule per building (see [Merge](#merge-and-the-3-30-300-rule))
 - `--log_level` — console log verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`)
+
+## The parquet input cache
+
+Every module reads `<output>/database/`, not the raw inputs: the first run converts the footprints, boundaries, parks and roads to parquet in the configured CRS, builds the buildings overlay, and every later run reuses them. Two things about that cache decide whether results from different runs can be put in one table.
+
+### Building identifiers
+
+`building_id` is canonicalised once, when the cache is built, and every output keys buildings by that string:
+
+| Source value | Recorded as | Why |
+|---|---|---|
+| `1001`, `1001.0` | `"1001"` | One null anywhere in the id column makes pandas read the whole column as float64, so `1001` arrives as `1001.0`; a plain `str()` then writes `"1001"` in one file and `"1001.0"` in another |
+| `" 1001 "` | `"1001"` | Whitespace is not part of an identifier |
+| `"01"` | `"01"` | A leading zero **is** part of one. Colombian DANE and IGAC codes are fixed-width, so `"01"` and `"1"` stay different buildings |
+| `""`, `"   "`, null | null | A building with no identifier cannot be reported per building; it is dropped by the per-building join and counted in no denominator |
+
+This has to happen in the cache, before any module reads it. Measured on Spark 3.5.5 before it did: joining a numeric overlay `building_id` against the modules' stringified one, building `1` was handed building `'01'`'s five trees and building `2` building `' 2 '`'s six, because Spark resolves `<number> = <string>` by casting the *string* side. Past 2^53 a double id collides with a *different* string id and takes its row — a wrong value, not a missing one — and under `spark.sql.ansi.enabled` (optional in Spark 3.5, the default in Spark 4.0) the first non-numeric id aborts the job with `CAST_INVALID_INPUT`. Normalising only the overlay would have been worse than nothing, because T3 and T300 stringify with `.astype(str)`.
+
+Footprints that share an id are reported when the cache is built, naming the count and some examples. Merge still refuses to consolidate them, but the warning now arrives before the modules run rather than after.
+
+### Which results are comparable
+
+`database/provenance.json` records what the cache was built from: the cache format version, the CRS, the geography columns, the context-ring width, and a fingerprint of every input layer — a file's size and modification time, or the query parameters for a layer fetched from OSM, Overture or Open Buildings, together with the column names each layer is read through.
+
+Reusing a cache is checked against that record, and there are four outcomes:
+
+- **Matching** — reused silently.
+- **Changed inputs** — the run stops, listing the fields that differ (`layers.buildings.file.size: 418 -> 502`, `crs: 'EPSG:27700' -> 'EPSG:3857'`, …). This is the case that silently mixes observations: the per-region CSVs already in the directory measured the old footprints' identifiers, so consolidating them with a cache rebuilt from new ones produces one table describing two cities. Re-run with `--rebuild_cache`, use a fresh `output.base_dir`, or delete `provenance.json` to accept the cache as it stands.
+- **An older cache format** — reported as such rather than as changed inputs, since it is the cache's own contents that differ.
+- **No record at all** — every directory created before this existed. Its contents cannot be checked against anything, so the format version is left unset and the current inputs are recorded: the run warns that results from it are not known to be comparable with a fresh run, but a *later* change is still caught.
+
+Each module's manifest carries the same two facts about its own run:
+
+- `inputs_key` — a short hash of the record above, as it stood when that module ran.
+- `params` — the effective parameters that change *that* module's output, CLI overrides included (`tree_height` and `query_method` for T3, the canopy height band for T30, nothing for T300). Scoped deliberately: the whole-config `config_hash` beside it moves whenever any unrelated setting does, which is why it can only ever be recorded and not acted on.
+
+A single-region retry (`--geo_code`) compares both against the existing manifest:
+
+- Same parameters, same inputs — merged into the manifest as before, silently.
+- Changed parameters — the manifest records `superseded_params` and `regions_needing_rerun`, and the run names the parameter and lists the regions still holding the old measurement. Change `--tree_height` from 3 to 5 and retry one district of three, and the log says `tree_height: 3 -> 5` and `['D1', 'D3']`.
+- A rebuilt cache since — `superseded_inputs_key`, and the same list of regions.
+
+Merge checks the whole set before consolidating: modules recording different `inputs_key`s did not measure the same city, and modules whose manifests predate provenance recording cannot be shown to match *or* to differ. Both are reported and written into `merge_outcome.json` under `provenance`, so a published result carries the fact. Merge reports rather than refuses — it only consolidates, and refusing would strand finished work.
 
 ## Canopy cover source (T30, T30_buildings)
 
@@ -239,6 +283,8 @@ A run that failed on one district writes the same full table as a clean one, wit
   "units_with_unknowns": {"meets_3": 4, "meets_30": 0, "meets_300": 4, "meets_3_30_300": 4}
 }
 ```
+
+When the modules being merged disagree about what they measured, a `provenance` key records that too (see [Which results are comparable](#which-results-are-comparable)) — a complete run over incomparable inputs is worse than a partial one over consistent ones.
 
 `outcome` is `complete` only when no criterion has an unknown anywhere. `units_with_unknowns` is there because one unmeasured building and half the city are both "partial" and a caller usually needs to tell them apart. A partial run still exits 0, since failing on one district of forty is ordinary and the rest of the table is worth having; `verdance --process Merge --fail_on_partial` exits 2 instead, for callers that must not publish a half-measured city.
 

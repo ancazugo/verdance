@@ -14,6 +14,8 @@ from pyspark.sql.session import SparkSession
 from .config.schema import VerdanceConfig, building_source, is_open_buildings, is_osm, is_overture
 from .dggs import get_system
 from .utils.cache import cache_dir_for
+from .utils import provenance as prov
+from .utils.data_processing import normalise_building_ids
 
 
 def _write_parquet_atomic(df: pd.DataFrame | gpd.GeoDataFrame, path: Path) -> None:
@@ -158,11 +160,84 @@ def _coerce_null_columns(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     return gdf
 
 
+def check_input_cache(cfg: VerdanceConfig, db_dir: Path, rebuild: bool = False) -> str:
+    """Compare the parquet cache in `db_dir` with what the current config would build.
+
+    Returns one of `provenance.FRESH` (`rebuild` was set, so the cache was
+    rebuilt), `UNVERIFIED`, or `COMPATIBLE`; an incompatible cache raises
+    `IncompatibleCacheError` instead of returning.
+
+    A cache with no provenance record predates this check — or was written by a
+    run that crashed before stamping it. Its contents cannot be checked against
+    anything, so it is stamped with `cache_version: None`: the current inputs are
+    recorded, so a *later* change is still caught, while the version stays
+    unclaimed because nothing here can establish how that cache was built. That
+    is what keeps legacy outputs identifiable instead of being quietly adopted.
+    """
+    recorded = prov.read_provenance(db_dir)
+    current = prov.input_provenance(cfg)
+
+    if rebuild:
+        # Unconditional: the user asked for a rebuild, which is also the escape
+        # hatch for a cache this check cannot judge. Still says what changed,
+        # because that is the list of module outputs now stale.
+        differences = prov.describe_differences(recorded, current) if recorded else []
+        reason = ("the inputs changed:\n  " + "\n  ".join(differences)) if differences else "--rebuild_cache was set"
+        logger.warning(
+            f"Rebuilding the parquet cache in {db_dir} because {reason}\n"
+            "Every module output already in this directory was measured against the old cache "
+            "and has to be re-run."
+        )
+        _setup_parquet_files(cfg, db_dir)
+        return prov.FRESH
+
+    if recorded is None:
+        logger.warning(
+            f"{db_dir} holds a parquet cache with no provenance record, so what it was built from "
+            "cannot be verified — results made from it are not known to be comparable with a fresh "
+            "run, and its building identifiers are not normalised (cache format "
+            f"{prov.CACHE_VERSION} normalises them). Re-run with --rebuild_cache to rebuild it. "
+            "Recording the current inputs so a later change is still detected."
+        )
+        prov.write_provenance(db_dir, {**current, "cache_version": None,
+                                       "stamped": "existing cache adopted; contents not verified"})
+        return prov.UNVERIFIED
+
+    # The format version is judged apart from the inputs: an adopted cache
+    # leaves it unset precisely because it is unknown, and reading that as an
+    # input change would refuse every cache this check had previously adopted.
+    version = recorded.get("cache_version")
+    differences = prov.describe_differences(
+        recorded, current, ignore=prov.NON_BLOCKING_FIELDS | {"cache_version"}
+    )
+    if version is not None and version != prov.CACHE_VERSION:
+        differences.append(
+            f"cache_version: {version} -> {prov.CACHE_VERSION} (this cache predates the current format; "
+            "its building identifiers are not normalised, so its joins rely on Spark's implicit coercion)"
+        )
+    if differences:
+        raise prov.IncompatibleCacheError(db_dir, differences)
+
+    if version is None:
+        # Inputs match, but the cache was adopted rather than built here: the
+        # stamp says only "these were the inputs when we first saw it".
+        logger.warning(
+            f"{db_dir}'s parquet cache was adopted without verification (cache_version is unset), so "
+            "its building identifiers may not be normalised. Its inputs have not changed since it was "
+            "adopted. Re-run with --rebuild_cache to put it on the current cache format."
+        )
+        return prov.UNVERIFIED
+
+    logger.debug(f"Parquet cache in {db_dir} matches the current inputs")
+    return prov.COMPATIBLE
+
+
 def load_tables(
     sedona: SparkSession, cfg: VerdanceConfig,
     dggs: str | None = None, dggs_resolution: int | None = None,
     load_roads_parks: bool = True,
     load_buildings_gdf: bool = False,
+    rebuild_cache: bool = False,
 ) -> dict:
     """
     Load all datasets from paths in cfg, rename columns to canonical names,
@@ -196,6 +271,10 @@ def load_tables(
         required += [parks_sites_parquet, parks_access_parquet, roads_edges_parquet, roads_nodes_parquet]
     if not all(p.exists() for p in required):
         _setup_parquet_files(cfg, db_dir)
+    else:
+        # Reusing a cache is the point at which two runs' observations can be
+        # mixed, so it is where compatibility is checked.
+        check_input_cache(cfg, db_dir, rebuild=rebuild_cache)
 
     if dggs is not None:
         census_parquet, buildings_overlay_parquet = ensure_dggs_files(sedona, db_dir, cfg, dggs, dggs_resolution)
@@ -338,11 +417,45 @@ def _setup_parquet_files(cfg: VerdanceConfig, db_dir: Path) -> None:
         )
     _write_parquet_atomic(parks_access_gdf, db_dir / "parks_access.parquet")
 
+    # One canonicalisation of building_id, here, before any module reads the
+    # cache: every downstream join is then string-to-string between identically
+    # normalised values, and none of them relies on Spark coercing a numeric
+    # column against a stringified one. See `normalise_building_ids`.
+    buildings_gdf = normalise_building_ids(buildings_gdf)
+    _warn_on_duplicate_building_ids(buildings_gdf)
+
     # Write buildings.parquet last (atomically) so a partial failure never leaves a sentinel behind
     _write_parquet_atomic(buildings_gdf, db_dir / "buildings.parquet")
     build_buildings_overlay(db_dir, cfg)
 
+    # Stamped last, and only on success: a record written before the cache was
+    # complete would vouch for files a failed run never wrote.
+    prov.write_provenance(db_dir, prov.input_provenance(cfg))
     logger.info("Parquet cache created successfully")
+
+
+def _warn_on_duplicate_building_ids(buildings_gdf: gpd.GeoDataFrame) -> int:
+    """Report footprints sharing a `building_id`, at cache-build time. Returns how many rows repeat.
+
+    Duplicates already abort the merge (`merge.reject_duplicate_building_ids`),
+    but only after every module has run — hours of work thrown away for a fault
+    visible the moment the footprints are read. Reported rather than raised
+    here: a duplicate is sometimes a genuine multipart footprint the user
+    intends to dissolve, and refusing to build the cache would block the Trees
+    and Heights steps that need it.
+    """
+    if "building_id" not in buildings_gdf.columns:
+        return 0
+    ids = buildings_gdf["building_id"].dropna()
+    duplicated = int(ids.duplicated().sum())
+    if duplicated:
+        examples = sorted(ids[ids.duplicated()].unique())[:5]
+        logger.warning(
+            f"{duplicated} footprints share a building_id with another ({len(ids) - duplicated} distinct "
+            f"ids), e.g. {examples}. Each shared id makes one row carry several buildings' measurements, "
+            "and Merge will refuse to consolidate them. Dissolve the duplicates or give them distinct ids."
+        )
+    return duplicated
 
 
 def context_ring(census_gdf: gpd.GeoDataFrame, buffer: float):
@@ -394,6 +507,9 @@ def ensure_context_buildings(cfg: VerdanceConfig) -> Path | None:
     except ValueError as e:  # the fetchers refuse empty results
         logger.warning(f"No context buildings: {e}")
         gdf = gpd.GeoDataFrame({"building_id": []}, geometry=[], crs=cfg.crs)
+    # Normalised the same way as buildings.parquet: the exclusion below, and
+    # Visibility's obstacle lookup, both compare these ids with that file's.
+    gdf = normalise_building_ids(gdf)
     inside = set(pd.read_parquet(db_dir / "buildings.parquet", columns=["building_id"])["building_id"].astype(str))
     gdf = gdf[~gdf["building_id"].astype(str).isin(inside)].reset_index(drop=True)
 

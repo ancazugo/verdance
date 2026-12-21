@@ -874,6 +874,81 @@ def compute_compliance(
     return compliance_sdf
 
 
+def module_provenance_report(
+    base_dir: Path, cfg: VerdanceConfig, dggs: str | None = None, dggs_resolution: int | None = None
+) -> dict:
+    """Whether the module outputs about to be consolidated describe one city.
+
+    Merge reads whatever CSVs it finds in the output directory. Each module's
+    manifest records the `inputs_key` of the parquet cache it measured against,
+    so two modules disagreeing about that key did not measure the same
+    footprints, boundaries or CRS — consolidating them produces one table that
+    describes two cities, with every percentage over it wrong and nothing in the
+    output saying so.
+
+    Reported rather than refused: Merge only consolidates, and refusing would
+    strand finished work that a user may legitimately want to inspect. The
+    report is written into `merge_outcome.json`, so a published result carries
+    the fact.
+
+    `unverifiable` names modules whose manifest predates provenance recording,
+    or is missing. Those cannot be shown to match *or* to differ, which is a
+    different thing from matching and is the state every output made before
+    this check existed is in.
+    """
+    from .utils.provenance import inputs_key
+
+    current = inputs_key(cfg)
+    dirs = module_output_dirs(base_dir, dggs, dggs_resolution)
+    modules: dict[str, dict] = {}
+    unverifiable: list[str] = []
+    for name, directory in sorted(dirs.items()):
+        # Every variant: a buffered module keeps one manifest per buffer, and a
+        # single buffer measured against a rebuilt cache taints the merge.
+        paths = sorted(Path(directory).glob("_manifest*.json"))
+        for path in paths:
+            variant = path.stem[len("_manifest"):].lstrip("_") or None
+            status = read_module_status(directory, variant)
+            label = f"{name} ({variant})" if variant else name
+            if not status.recorded or status.inputs_key is None:
+                unverifiable.append(label)
+                continue
+            modules[label] = {"inputs_key": status.inputs_key, "params": status.params}
+
+    keys = {m["inputs_key"] for m in modules.values()}
+    mismatched = sorted(label for label, m in modules.items() if m["inputs_key"] != current)
+    report = {
+        "inputs_key": current,
+        "modules": modules,
+        "unverifiable": sorted(unverifiable),
+        "consistent": len(keys) <= 1 and not mismatched,
+    }
+
+    if len(keys) > 1:
+        grouped: dict[str, list[str]] = {}
+        for label, m in sorted(modules.items()):
+            grouped.setdefault(m["inputs_key"], []).append(label)
+        logger.warning(
+            "The module outputs being merged were measured against different parquet input caches, so "
+            "they do not all describe the same city: "
+            + "; ".join(f"{key} -> {mods}" for key, mods in sorted(grouped.items()))
+            + ". Re-run the modules on the older key before trusting the merged table."
+        )
+    elif mismatched:
+        logger.warning(
+            f"{mismatched} were measured against input cache {sorted(keys)[0]}, but the current inputs "
+            f"hash to {current} — the cache has been rebuilt since these ran. Re-run them before "
+            "trusting the merged table."
+        )
+    if unverifiable:
+        logger.warning(
+            f"No input provenance recorded for {sorted(unverifiable)} — these outputs predate provenance "
+            "recording, so they cannot be shown to describe the same city as the rest. Re-run them to "
+            "record it."
+        )
+    return report
+
+
 COMPLETE = "complete"
 PARTIAL = "partial"
 
@@ -910,11 +985,19 @@ def run_outcome(result_df: pd.DataFrame) -> dict:
     }
 
 
-def write_run_outcome(path: Path, result_df: pd.DataFrame) -> dict:
-    """Write `run_outcome` beside the merged table and log a warning when the run was partial."""
+def write_run_outcome(path: Path, result_df: pd.DataFrame, provenance: dict | None = None) -> dict:
+    """Write `run_outcome` beside the merged table and log a warning when the run was partial.
+
+    `provenance` is `module_provenance_report`'s finding, recorded alongside the
+    counts: a caller that must not publish a mixed run needs the two facts
+    together, since a complete run over incomparable inputs is worse than a
+    partial one over consistent ones.
+    """
     import json
 
     outcome = run_outcome(result_df)
+    if provenance is not None:
+        outcome["provenance"] = provenance
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(outcome, indent=2, sort_keys=True))
     if outcome["outcome"] == PARTIAL:
@@ -1049,17 +1132,24 @@ def merge_t3_and_t300(
     extra_cols = [c for c in ("distance_water", "map_use", "building_area") if c in sedona.table("buildings").columns]
     extra_sel = "".join(f", b.{c}" for c in extra_cols)
     # Join keys are compared as Spark resolves them, with no cast of our own.
-    # `merge_output_csv` forces building_id to StringType in the module parquets
-    # while the overlay keeps whatever dtype the buildings file had, so the
-    # comparison is usually `<numeric> = <string>` — which Spark resolves by
-    # casting the *string side* to the numeric type, exactly and without
-    # precision loss even past 2^53 (verified on Spark 3.5: the plan reads
-    # `bid#29L = cast(bid#31 as bigint)`, not a cast of both sides to double).
+    # On a cache built by `utils.provenance.CACHE_VERSION` 2 or later there is
+    # nothing to resolve: `normalise_building_ids` canonicalises building_id to
+    # a string once, at cache-build time, so the overlay, the buildings view and
+    # every module parquet carry identically normalised strings and the
+    # comparison is string-to-string.
+    #
+    # On an older cache (and `check_input_cache` says so, loudly) the comparison
+    # is still `<numeric> = <string>`, which Spark resolves by casting the
+    # *string side* to the numeric type — exact past 2^53 for a long (verified
+    # on Spark 3.5: the plan reads `bid#29L = cast(bid#31 as bigint)`), but
+    # colliding when the numeric side is a double, and aborting the job under
+    # `spark.sql.ansi.enabled` on the first non-numeric id.
     #
     # `CAST(... AS STRING)` on both sides looked safer and was worse: a buildings
     # file with numeric ids and any null gives the overlay a DoubleType
     # building_id, whose cast is '1001.0' against the module's '1001', and the
     # join then matches nothing at all — every measurement in the city null.
+    # That asymmetry is exactly what normalisation removes at source.
     bldg_join = (
         "LEFT JOIN buildings b ON o.building_id = b.building_id"
         if extra_cols else ""
@@ -1626,6 +1716,7 @@ def process_data(
         )
         write_run_outcome(
             db_dir / f"{unit_output_name('merge_outcome', dggs, dggs_resolution)}.json", result_df,
+            provenance=module_provenance_report(Path(cfg.output.base_dir), cfg, dggs, dggs_resolution),
         )
     finally:
         for view in (

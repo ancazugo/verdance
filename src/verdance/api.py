@@ -25,6 +25,7 @@ from .config.schema import VerdanceConfig
 from .dggs import RESOLUTION_RANGES, SYSTEM_NAMES, get_system
 from .optional import visibility as _vis
 from .pipeline import load_tables, unit_output_name
+from .utils import provenance
 from .utils.manifest import write_run_manifest
 from .utils.sedona_config import get_spark
 
@@ -77,6 +78,7 @@ def run(
     rule_t30_buffer: int | None = None,
     rule_distance: str = "euclidean",
     rule_t3_metric: str = "proximity",
+    rebuild_cache: bool = False,
 ):
     """Run one verdance process programmatically and return its result.
 
@@ -150,7 +152,7 @@ def run(
 
     # only T300 walks the road network and parks; the rest skip ~900 MB of reads
     tables = load_tables(sedona, cfg, dggs=dggs, dggs_resolution=dggs_resolution,
-                         load_roads_parks=(process == "T300"))
+                         load_roads_parks=(process == "T300"), rebuild_cache=rebuild_cache)
     dirs = tables["output_dirs"]
     gl = geo_level or geo_levels[0]
     sgl = sub_geo_level or (geo_levels[-1] if len(geo_levels) > 1 else geo_levels[0])
@@ -192,6 +194,12 @@ def run(
         extra={
             "geo_level": gl, "sub_geo_level": sgl, "buffer": buffer,
             **({"query_method": query_method} if process == "T3" else {}),
+            "inputs_key": provenance.inputs_key(cfg),
+            "params": provenance.module_params(cfg, process, {
+                "buffer": buffer, "tree_area": tree_area, "tree_height": tree_height,
+                "query_method": query_method, "low_threshold": low_threshold,
+                "high_threshold": high_threshold, "gee_scale": gee_scale,
+            }),
         },
         merge_existing=(geo_code is not None),
     )
