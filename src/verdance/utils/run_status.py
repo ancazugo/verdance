@@ -48,7 +48,31 @@ ROUTE_STATUSES = (ROUTED, NO_ACCESS_IN_RANGE, BUILDING_OFF_NETWORK, ACCESS_OFF_N
 
 #: Columns T300 publishes beside the distance, so a reader can tell a verified
 #: walk from a guess and a long walk from a missing entrance.
-ROUTE_COLUMNS = ("route_status", "building_snap_distance", "park_access_snap_distance")
+ROUTE_COLUMNS = (
+    "route_status", "building_snap_distance", "park_access_snap_distance", "park_access_evidence",
+)
+
+#: How a park access point came to exist, in descending order of evidence. The
+#: distinction the 3-30-300 measurement guidance asks for: a walk to a mapped
+#: gate and a walk to a point invented in the middle of a park are not the same
+#: measurement, and the second was indistinguishable from the first.
+#:
+#: - `supplied` — from the study's own access-point file. How it was established
+#:   is the study's to state; verdance did not derive it.
+#: - `mapped_entrance` — an OSM `barrier=gate`/`entrance` node on the park's
+#:   boundary. Someone surveyed a way in.
+#: - `path_crossing` — where the park's boundary crosses a road or path. A way in
+#:   is likely but was never mapped as one.
+#: - `interior_point` — a point inside the park, standing in because neither of
+#:   the above was found. **Not evidence of access at all**: a park ringed by a
+#:   fence with no mapped gate looks exactly like this, and a walk "to" such a
+#:   point ends by crossing the boundary wherever the straight line happens to.
+SUPPLIED_ACCESS = "supplied"
+MAPPED_ENTRANCE = "mapped_entrance"
+PATH_CROSSING = "path_crossing"
+INTERIOR_POINT = "interior_point"
+
+ACCESS_EVIDENCE = (SUPPLIED_ACCESS, MAPPED_ENTRANCE, PATH_CROSSING, INTERIOR_POINT)
 
 
 def region_output_path(output_dir: Path, process: str, geo_code, buffer: int | None = None) -> Path:

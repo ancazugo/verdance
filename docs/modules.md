@@ -241,6 +241,24 @@ Those approaches cross whatever lies between the point and the street — a fenc
 
 Each building publishes `building_snap_distance` and `park_access_snap_distance` — how much of the reported walk was straight-line, at each end — with the second belonging to the entrance actually used, not the nearest one.
 
+### Which entrance, and how well it is known
+
+Not every access point is an entrance. Three tiers are distinguished, and each access point carries its tier in `access_evidence`; the building row publishes the tier of the entrance the walk actually used, in `park_access_evidence`:
+
+| `access_evidence` | What it is |
+|---|---|
+| `mapped_entrance` | A node tagged as an entrance or gate on the park. Someone surveyed a way in |
+| `path_crossing` | A point where a mapped path or road crosses the park boundary. A way in is implied by the network, not stated |
+| `interior_point` | No gate and no crossing: the park's own interior point stands in. Not evidence of a way in at all — a guess, and the reason `max_snap_distance` exists |
+
+Each park is judged on its own evidence, so a surveyed park beside an unsurveyed one is not dragged down to the weaker tier. The tiers are a precedence, not a union: a park with a gate publishes only its gates, and the crossings and the interior point are not added as extra candidates. When the study supplies its own access-point file, every point is `supplied` — verdance has no basis to grade what it did not derive. A run logs the counts per tier and warns when any park fell back to its interior point.
+
+### Which spaces count as a park
+
+`park_min_area_ha` and `columns.park_function_col` / `park_function_value` decide which polygons are parks at all; everything downstream measures distance to that set. `park_function_value` accepts a list as well as a single value, because what counts as public green space is local — a study may need `["park", "garden", "recreation_ground"]` where another needs one tag. Each park keeps its measured `park_area_m2`, so the area filter can be audited after the fact rather than inferred from the geometry again.
+
+The judgement is recorded with the results. The compliance and unit parquets carry `verdance_park_eligibility` metadata naming the area criterion, the qualifying column and values, and the access evidence tiers in play, plus `quality_assessed: false` — verdance filters on what the data says a space *is*, never on whether it is pleasant, safe or maintained, and the flag says so rather than letting a reader assume otherwise. A sibling `verdance_distances` key labels which distance each column holds, straight line or network walk, so an export does not have to know the column-naming convention.
+
 ### Why a building has no walk
 
 Four different things end a route with no number, and `route_status` says which:

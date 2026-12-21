@@ -63,8 +63,11 @@ class ColumnMapping:
     """Unique park identifier column."""
     park_function_col: str | None = None
     """Park column naming the site's function, used to keep only public green space."""
-    park_function_value: str | None = None
-    """Value of `park_function_col` to keep."""
+    park_function_value: str | list[str] | None = None
+    """Value, or list of values, of `park_function_col` to keep. A list is how a study
+    names the green spaces that qualify locally — what counts as public green space
+    differs between cities, and the 3-30-300 measurement guidance asks that the choice
+    be stated rather than assumed."""
     park_access_ref_col: str | None = None
     """Access-point column referencing the park it belongs to (joins to `park_id`)."""
 

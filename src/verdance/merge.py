@@ -18,7 +18,7 @@ from pyspark.sql.dataframe import DataFrame
 from pyspark.sql.session import SparkSession
 
 from .config.schema import VerdanceConfig
-from .pipeline import build_buildings_overlay, ensure_dggs_files, unit_output_name
+from .pipeline import build_buildings_overlay, ensure_dggs_files, park_eligibility, unit_output_name
 from .utils.data_processing import save_temp_file, sql_str
 from .utils.manifest import (
     FAILED,
@@ -865,9 +865,13 @@ def compute_compliance(
     evaluated = mask_flags_by_status(evaluated, sources)
 
     db_dir = Path(cfg.output.base_dir) / "database"
-    write_rule_parquet(evaluated, db_dir / f"{out_name}.parquet", {
-        "t3_metric": rule_t3_metric, "t3_col": tree_col, "t30_col": canopy_col, "distance_col": distance_col,
-        "status_cols": [f"{s.name}_status" for s in sources],
+    write_parquet_with_metadata(evaluated, db_dir / f"{out_name}.parquet", {
+        "verdance_rule": {
+            "t3_metric": rule_t3_metric, "t3_col": tree_col, "t30_col": canopy_col,
+            "distance_col": distance_col, "status_cols": [f"{s.name}_status" for s in sources],
+        },
+        "verdance_distances": distance_labels(list(evaluated.columns)),
+        "verdance_park_eligibility": park_eligibility(cfg),
     })
 
     summary = summarise_rule(evaluated, geo_level)
@@ -1063,6 +1067,43 @@ def write_parquet_with_metadata(df: pd.DataFrame, path: Path, metadata: dict[str
     finally:
         if tmp.exists():
             tmp.unlink(missing_ok=True)
+
+
+#: What each published distance is a distance *between*. `distance_manhattan` is
+#: not a Manhattan distance and never was — it is a network route — and
+#: `euclidean` does not say that its two ends are a footprint and a park polygon
+#: while the network one ends at an *access point*. The names are kept, because
+#: renaming a published column breaks every existing study's exports and map
+#: stores for no measurement gain; the definition travels with the table
+#: instead, the way `verdance_rule` and `verdance_denominators` already do.
+DISTANCE_LABELS = {
+    "distance_euclidean": (
+        "Straight line from the building footprint to the nearest qualifying park polygon, in metres. "
+        "Not a walk: nothing between the two is accounted for."
+    ),
+    "distance_manhattan": (
+        "Walk over the road network from the building footprint to the nearest reachable park access "
+        "point, in metres, weighted by road_edge_length and including the straight-line approach at "
+        "each end (see building_snap_distance and park_access_snap_distance). Despite the column name "
+        "this is not a Manhattan distance. `route_status` says whether a walk was established at all, "
+        "and `park_access_evidence` what the access point was."
+    ),
+}
+
+
+def distance_labels(columns: "list[str] | pd.Index") -> dict[str, str]:
+    """`DISTANCE_LABELS` for the distance columns a table actually has.
+
+    Matches the unit-level `park_distance_*` names as well as the per-building
+    `distance_*` ones, since both carry the same two measurements.
+    """
+    out = {}
+    for column in columns:
+        for base, label in DISTANCE_LABELS.items():
+            if column in (base, f"park_{base}"):
+                out[column] = label
+                break
+    return out
 
 
 def write_rule_parquet(evaluated: pd.DataFrame, path: Path, rule: dict) -> None:
@@ -1737,7 +1778,11 @@ def process_data(
         write_parquet_with_metadata(
             result_df,
             db_dir / f"{unit_output_name('T3_30_300_spectral', dggs, dggs_resolution)}.parquet",
-            {"verdance_denominators": rule_denominators(list(result_df.columns))},
+            {
+                "verdance_denominators": rule_denominators(list(result_df.columns)),
+                "verdance_distances": distance_labels(list(result_df.columns)),
+                "verdance_park_eligibility": park_eligibility(cfg),
+            },
         )
         write_run_outcome(
             db_dir / f"{unit_output_name('merge_outcome', dggs, dggs_resolution)}.json", result_df,

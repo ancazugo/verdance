@@ -69,9 +69,11 @@ All inputs are vector files readable by GeoPandas (GeoPackage, Shapefile, GeoJSO
   [Canopy cover source](modules.md#canopy-cover-source-t30-t30_buildings).
 - **Parks** — green-space polygons, plus access points (can be the same file), or
   `osm` / `overture` (parks) and `osm` (access points). Set `park_min_area_ha` to ignore
-  small green spaces — the WHO guideline behind the 300 rule uses ≥ 0.5–1 ha. Access
-  points are only filtered along with their parks when `columns.park_access_ref_col`
-  links them. `max_snap_distance` caps the straight-line approach from a footprint or an
+  small green spaces — the WHO guideline behind the 300 rule uses ≥ 0.5–1 ha.
+  `columns.park_function_value` takes a list as well as a single value, for studies where
+  more than one tag names a qualifying space (`["park", "garden", "recreation_ground"]`).
+  Access points are only filtered along with their parks when
+  `columns.park_access_ref_col` links them. `max_snap_distance` caps the straight-line approach from a footprint or an
   entrance to the network — see
   [Walking distance to a park](modules.md#walking-distance-to-a-park-t300).
 - **Roads** — edges (and optionally nodes; nodes are derived from edge endpoints if

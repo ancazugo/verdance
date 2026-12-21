@@ -280,19 +280,22 @@ def get_closest_park_manhattan(
             f"{unattachable_access} of {len(geo_park_access_gdf)} park access points are further than "
             f"{max_snap_distance:g} m from the network and were not attached to it"
         )
-    best_access: dict[object, tuple[float, object, float]] = {}
+    evidence_of = dict(zip(valid_access["park_id"], valid_access.get("access_evidence", pd.Series(dtype=object))))
+    best_access: dict[object, tuple[float, object, float, object]] = {}
     for access in valid_access.itertuples():
         for node, cost in _attachments(access):
             current = best_access.get(node)
             if current is None or cost < current[0]:
-                best_access[node] = (cost, access.park_id, float(access.snap_offset))
+                best_access[node] = (
+                    cost, access.park_id, float(access.snap_offset), evidence_of.get(access.park_id)
+                )
 
     source = object()  # virtual node, cannot collide with road node ids
     graph = nx.Graph()
     for u, v, w in geo_graph.edges(data="road_edge_length"):
         if not graph.has_edge(u, v) or w < graph[u][v]["w"]:
             graph.add_edge(u, v, w=w)
-    for node, (cost, _park_id, _offset) in best_access.items():
+    for node, (cost, *_rest) in best_access.items():
         graph.add_edge(source, node, w=cost)
 
     dist, paths = (
@@ -301,12 +304,13 @@ def get_closest_park_manhattan(
 
     # access points indexed by the street they sit on, so a building sharing
     # that street can walk straight to one instead of out via an endpoint
-    access_by_street: dict[tuple, list[tuple[float, float, object]]] = defaultdict(list)
+    access_by_street: dict[tuple, list[tuple[float, float, object, object]]] = defaultdict(list)
     for access in valid_access.itertuples():
         street = _street(access)
-        access_by_street[street].append(
-            (_position_from_low_node(access, street[0]), float(access.snap_offset), access.park_id)
-        )
+        access_by_street[street].append((
+            _position_from_low_node(access, street[0]), float(access.snap_offset),
+            access.park_id, evidence_of.get(access.park_id),
+        ))
 
     columns = ["building_id", "closest_park_access_id", "distance_manhattan", *ROUTE_COLUMNS]
     if geo_buildings_gdf.empty:
@@ -317,6 +321,7 @@ def get_closest_park_manhattan(
             "route_status": pd.Series(dtype=object),
             "building_snap_distance": pd.Series(dtype=float),
             "park_access_snap_distance": pd.Series(dtype=float),
+            "park_access_evidence": pd.Series(dtype=object),
         })
 
     # Why nothing could be routed to, when nothing can. Decided once, outside the
@@ -333,6 +338,7 @@ def get_closest_park_manhattan(
     distances = []
     for building in geo_buildings_gdf.itertuples():
         best_distance, best_park, best_access_offset = float("inf"), None, float("nan")
+        best_evidence = None
         snap = float(building.snap_offset)
         attached = (
             building.snap_edge_u is not None
@@ -345,20 +351,22 @@ def get_closest_park_manhattan(
                     candidate = dist[node] + cost
                     if candidate < best_distance:
                         # paths[node][1] is the access node the walk starts from
-                        _cost, park_id, access_offset = best_access[paths[node][1]]
-                        best_distance, best_park, best_access_offset = candidate, park_id, access_offset
+                        _cost, park_id, access_offset, evidence = best_access[paths[node][1]]
+                        best_distance, best_park = candidate, park_id
+                        best_access_offset, best_evidence = access_offset, evidence
             street = _street(building)
             position = _position_from_low_node(building, street[0])
-            for access_position, access_offset, park_id in access_by_street.get(street, ()):
+            for access_position, access_offset, park_id, evidence in access_by_street.get(street, ()):
                 candidate = snap + access_offset + abs(position - access_position)
                 if candidate < best_distance:
-                    best_distance, best_park, best_access_offset = candidate, park_id, access_offset
+                    best_distance, best_park = candidate, park_id
+                    best_access_offset, best_evidence = access_offset, evidence
 
         if best_park is not None:
             status = ROUTED
             distance = round(best_distance, 1)
         else:
-            distance, best_access_offset = None, float("nan")
+            distance, best_access_offset, best_evidence = None, float("nan"), None
             if no_target is not None:
                 # A region-wide cause is reported as such even for a footprint
                 # that is itself off-network: "there is no park to walk to" is
@@ -370,7 +378,9 @@ def get_closest_park_manhattan(
                 # Both ends are on the network and the network does not join
                 # them: a genuine island, or a road layer that was never noded.
                 status = NO_ROUTE
-        distances.append((building.building_id, best_park, distance, status, snap, best_access_offset))
+        distances.append((
+            building.building_id, best_park, distance, status, snap, best_access_offset, best_evidence,
+        ))
 
     return pd.DataFrame(distances, columns=columns)
 

@@ -245,6 +245,7 @@ def test_no_buildings_still_returns_the_route_columns():
     assert list(got.reset_index().columns) == [
         "building_id", "closest_park_access_id", "distance_manhattan",
         "route_status", "building_snap_distance", "park_access_snap_distance",
+        "park_access_evidence",
     ]
 
 
