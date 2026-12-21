@@ -591,17 +591,80 @@ def mask_flags_by_status(df: pd.DataFrame, sources: "list[CriterionSource]") -> 
     return df
 
 
-def summarise_rule(evaluated_df: pd.DataFrame, geo_level: str) -> pd.DataFrame:
-    """Per geo_level unit, % of buildings meeting each criterion (over buildings where it is known)."""
+def rule_flag_columns(df: pd.DataFrame) -> list[str]:
+    """The rule flags present in `df`: the three criteria, the combined rule, and each per-metric variant."""
     flags = ["meets_3", "meets_30", "meets_300", "meets_3_30_300"]
     # per-metric flags: meets_3_<metric> and meets_3_30_300_<metric>
-    flags += [c for c in evaluated_df.columns if c.startswith("meets_3_") and c != "meets_3_30_300"]
-    numeric = evaluated_df[[geo_level]].copy()
+    flags += [c for c in df.columns if c.startswith("meets_3_") and c != "meets_3_30_300"]
+    return [f for f in dict.fromkeys(flags) if f in df.columns]
+
+
+def summarise_rule(evaluated_df: pd.DataFrame, geo_level: str) -> pd.DataFrame:
+    """Per geo_level unit, each criterion's pass rate and the counts behind it.
+
+    `pct_<flag>` is the share of buildings meeting the criterion **among those
+    where it is known** — a mean over the flag skips nulls. That denominator is
+    the right one (a district half of which failed to process should not report
+    a pass rate diluted by buildings nobody measured) but it is not the one a
+    reader assumes from a percentage, and until now nothing published said which
+    it was. Two runs over the same city could report the same 40% with 1,000 and
+    with 12 buildings behind it.
+
+    So every percentage now ships with its own denominator:
+
+    - `eligible_buildings` — buildings of the unit in the overlay. One per unit;
+      the same for every criterion, since eligibility is a property of the city.
+    - `evaluated_<flag>` — where the criterion is known. The denominator of
+      `pct_<flag>`.
+    - `pass_<flag>` / `fail_<flag>` — the two measured outcomes.
+    - `unknown_<flag>` — eligible minus evaluated: a module that failed on the
+      region, or a value no run stands behind.
+
+    `evaluated` and `unknown` are both derivable from the other three, and are
+    published anyway: the point of the exercise is that a reader does not have
+    to do arithmetic to find out what a percentage is over.
+    """
+    flags = rule_flag_columns(evaluated_df)
+    grouped = evaluated_df.groupby(geo_level, dropna=False)
+
+    out = grouped.size().to_frame("eligible_buildings")
     for f in flags:
-        numeric[f] = evaluated_df[f].astype("Float64")
-    out = numeric.groupby(geo_level)[flags].mean().mul(100).round(2)
-    out.columns = [f"pct_{f}" for f in flags]
-    return out.astype(float).reset_index()
+        col = evaluated_df[f]
+        # Compared to the booleans rather than summed: the column is a nullable
+        # object after masking, so `.sum()` would count a null as falsy and fold
+        # the unknowns into `fail_`, which is the distinction this exists for.
+        counts = pd.DataFrame({
+            geo_level: evaluated_df[geo_level],
+            f"pass_{f}": (col == True),  # noqa: E712
+            f"fail_{f}": (col == False),  # noqa: E712
+            f"evaluated_{f}": col.notna(),
+        }).groupby(geo_level, dropna=False).sum()
+        out[f"pct_{f}"] = (
+            100 * counts[f"pass_{f}"] / counts[f"evaluated_{f}"].replace(0, pd.NA)
+        ).astype("Float64").round(2)
+        out[f"evaluated_{f}"] = counts[f"evaluated_{f}"]
+        out[f"pass_{f}"] = counts[f"pass_{f}"]
+        out[f"fail_{f}"] = counts[f"fail_{f}"]
+        out[f"unknown_{f}"] = out["eligible_buildings"] - counts[f"evaluated_{f}"]
+
+    count_cols = [c for c in out.columns if not c.startswith("pct_")]
+    out[count_cols] = out[count_cols].astype("int64")
+    for c in (c for c in out.columns if c.startswith("pct_")):
+        out[c] = out[c].astype(float)
+    return out.reset_index()
+
+
+def rule_denominators(summary_cols: "list[str] | pd.Index") -> dict[str, str]:
+    """Which count column is the denominator of each `pct_` column.
+
+    Recorded in the unit parquet's metadata so an export or a map can label a
+    percentage without re-deriving the convention from column names.
+    """
+    return {
+        c: f"evaluated_{c[len('pct_'):]}"
+        for c in summary_cols
+        if c.startswith("pct_") and f"evaluated_{c[len('pct_'):]}" in set(summary_cols)
+    }
 
 
 def compute_compliance(
@@ -732,9 +795,18 @@ def compute_compliance(
     summary = summarise_rule(evaluated, geo_level)
     if summary.empty:
         from pyspark.sql.types import DoubleType, StringType, StructField, StructType
+        # Counts are integers and percentages are not, so the empty frame's
+        # schema has to follow the summary's own dtypes rather than making
+        # everything a double — `pass_meets_3` arriving as 1.0 would defeat
+        # viz/store.py's integer histogram binning for every empty run.
+        from pyspark.sql.types import LongType
+
         schema = StructType(
             [StructField(geo_level, StringType(), True)]
-            + [StructField(c, DoubleType(), True) for c in summary.columns if c != geo_level]
+            + [
+                StructField(c, DoubleType() if c.startswith("pct_") else LongType(), True)
+                for c in summary.columns if c != geo_level
+            ]
         )
         compliance_sdf = sedona.createDataFrame([], schema)
     else:
@@ -749,8 +821,66 @@ def compute_compliance(
     return compliance_sdf
 
 
-def write_rule_parquet(evaluated: pd.DataFrame, path: Path, rule: dict) -> None:
-    """Per-building rule table with the columns behind each criterion in the `verdance_rule` metadata."""
+COMPLETE = "complete"
+PARTIAL = "partial"
+
+
+def run_outcome(result_df: pd.DataFrame) -> dict:
+    """Whether the merged city was measured throughout, in a form a caller can test.
+
+    A partial run is the normal case, not an error: a module fails on one
+    district of forty and the other thirty-nine are worth publishing. The
+    problem was that nothing said so. The percentages stayed plausible, the
+    table stayed full, and a caller driving the pipeline from a script had
+    nothing to branch on — which is how a half-measured city gets published as
+    a finished one.
+
+    `outcome` is "complete" only when no criterion has an unknown anywhere.
+    `unknown` counts them per criterion, and `units_with_unknowns` says how much
+    of the city is affected, because one unknown building and half the city are
+    both "partial" and a caller usually wants to tell them apart.
+    """
+    criteria = sorted({
+        c[len("unknown_"):] for c in result_df.columns if c.startswith("unknown_")
+    })
+    unknown = {c: int(result_df[f"unknown_{c}"].fillna(0).sum()) for c in criteria}
+    units = {
+        c: int((result_df[f"unknown_{c}"].fillna(0) > 0).sum()) for c in criteria
+    }
+    eligible = int(result_df["eligible_buildings"].fillna(0).sum()) if "eligible_buildings" in result_df else 0
+    return {
+        "outcome": PARTIAL if any(v > 0 for v in unknown.values()) else COMPLETE,
+        "eligible_buildings": eligible,
+        "units": int(len(result_df)),
+        "unknown": unknown,
+        "units_with_unknowns": units,
+    }
+
+
+def write_run_outcome(path: Path, result_df: pd.DataFrame) -> dict:
+    """Write `run_outcome` beside the merged table and log a warning when the run was partial."""
+    import json
+
+    outcome = run_outcome(result_df)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(outcome, indent=2, sort_keys=True))
+    if outcome["outcome"] == PARTIAL:
+        worst = max(outcome["unknown"], key=lambda c: outcome["unknown"][c])
+        logger.warning(
+            f"Merge completed with unmeasured buildings — {path.name} records the detail. "
+            f"Worst criterion {worst}: {outcome['unknown'][worst]} of {outcome['eligible_buildings']} "
+            f"buildings unknown, across {outcome['units_with_unknowns'][worst]} of {outcome['units']} units. "
+            "Percentages in the merged table are over evaluated buildings, not eligible ones."
+        )
+    return outcome
+
+
+def write_parquet_with_metadata(df: pd.DataFrame, path: Path, metadata: dict[str, object]) -> None:
+    """Atomic parquet write carrying JSON-encoded verdance keys in the schema metadata.
+
+    Each key of `metadata` becomes one parquet metadata entry, so a reader can
+    recover what the table means without inferring it from column names.
+    """
     import json
     import os
     import threading
@@ -758,8 +888,11 @@ def write_rule_parquet(evaluated: pd.DataFrame, path: Path, rule: dict) -> None:
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    table = pa.Table.from_pandas(evaluated, preserve_index=False)
-    meta = {**(table.schema.metadata or {}), b"verdance_rule": json.dumps(rule).encode()}
+    table = pa.Table.from_pandas(df, preserve_index=False)
+    meta = {
+        **(table.schema.metadata or {}),
+        **{k.encode(): json.dumps(v).encode() for k, v in metadata.items()},
+    }
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.part")
@@ -769,6 +902,11 @@ def write_rule_parquet(evaluated: pd.DataFrame, path: Path, rule: dict) -> None:
     finally:
         if tmp.exists():
             tmp.unlink(missing_ok=True)
+
+
+def write_rule_parquet(evaluated: pd.DataFrame, path: Path, rule: dict) -> None:
+    """Per-building rule table with the columns behind each criterion in the `verdance_rule` metadata."""
+    write_parquet_with_metadata(evaluated, path, {"verdance_rule": rule})
 
 
 def read_rule_metadata(path: Path) -> dict | None:
@@ -1426,12 +1564,14 @@ def process_data(
         ordered += [c for c in result_df.columns if c not in ordered]
         result_df = result_df[ordered]
 
-        from .pipeline import _write_parquet_atomic
-
         db_dir = Path(cfg.output.base_dir) / "database"
-        _write_parquet_atomic(
+        write_parquet_with_metadata(
             result_df,
             db_dir / f"{unit_output_name('T3_30_300_spectral', dggs, dggs_resolution)}.parquet",
+            {"verdance_denominators": rule_denominators(list(result_df.columns))},
+        )
+        write_run_outcome(
+            db_dir / f"{unit_output_name('merge_outcome', dggs, dggs_resolution)}.json", result_df,
         )
     finally:
         for view in (

@@ -127,7 +127,7 @@ def test_visibility_and_height_metrics():
     assert describe("visible_trees_50m").threshold == 3
     assert describe("building_height").module == "Heights"
     assert describe("meets_3_visibility").kind == "boolean"
-    assert describe("pct_meets_3_visibility").label == "% of buildings meeting 3 (trees in view)"
+    assert describe("pct_meets_3_visibility").label == "% of evaluated buildings meeting 3 (trees in view)"
 
 
 def test_rule_gradients_follow_merge_metadata(tmp_path):
@@ -149,7 +149,7 @@ def test_rule_gradients_follow_merge_metadata(tmp_path):
 
 def test_per_metric_rule_labels():
     assert describe("meets_3_30_300_visibility").label == "Meets 3-30-300 with 3 = trees in view"
-    assert describe("pct_meets_3_30_300_proximity").label == "% of buildings meeting 3-30-300 with 3 = trees nearby"
+    assert describe("pct_meets_3_30_300_proximity").label == "% of evaluated buildings meeting 3-30-300 with 3 = trees nearby"
     assert describe("pct_meets_3_visibility").note and describe("meets_3").note is None
     m = describe("share_visible_100m")
     assert (m.kind, m.module, m.threshold, m.better) == ("percent", "Visibility", None, "high")

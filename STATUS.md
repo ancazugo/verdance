@@ -6,8 +6,8 @@
 - `master` is synced with `upstream/master` at `a4e7df0`, which merged the join rewrite (PR #19). CI is green there on all four checks (`test (py3.12)`, `test (py3.13)`, `lint (ruff)`, `docs`).
 - Only `master` and `gh-pages` exist locally and on `origin`. The superseded release branch is kept as the local tag `archive/release-0.4.0-superseded` (`806ca9a`) and nowhere else — delete it once you are sure nothing on it is wanted.
 - Docs are deployed; <https://sdgresearch.github.io/verdance/> serves 200.
-- The worldwide 3-30-300 review plan is at [docs/superpowers/plans/2026-11-28-global-3-30-300-review.md](docs/superpowers/plans/2026-11-28-global-3-30-300-review.md). Section 1's first bullet and its acceptance are done; its second bullet (summary counts, denominator labelling, a detectable partial-run outcome) and the remaining eight sections are pending.
-- Local verification on this HPC: `pytest` 523 passed, `ruff check .` clean, `mkdocs build --strict` clean.
+- The worldwide 3-30-300 review plan is at [docs/superpowers/plans/2026-11-28-global-3-30-300-review.md](docs/superpowers/plans/2026-11-28-global-3-30-300-review.md). Section 1 is done — both bullets and its acceptance. The remaining eight sections and independent field validation are pending.
+- Local verification on this HPC: `pytest` 527 passed, `ruff check .` clean, `mkdocs build --strict` clean.
 
 ## What's broken / watch out for
 
@@ -27,8 +27,8 @@
 
 ## Next steps
 
-1. **`feat/plan-1-acceptance-fixture` is pushed and unmerged.** The join rewrite merged as PR #19 (`a4e7df0`) and the fourth pass's two leftovers as PR #20 (`0b7dd51`). This branch adds plan item 1's acceptance — `tests/test_two_district_acceptance.py`, the first end-to-end test of `process_data`. Open its PR.
-2. Then plan item 1's second bullet: eligible/evaluated/pass/fail/unknown summary counts, denominator labelling in the exports and the map, a detectable partial-run outcome for automated callers, and the two-district acceptance fixture.
+1. **Two branches are pushed and unmerged; open their PRs in this order.** `feat/plan-1-acceptance-fixture` (plan item 1's acceptance — the first end-to-end test of `process_data`), then `feat/plan-1-summary-counts` (item 1's second bullet: counts, denominator labelling, `merge_outcome.json`), which is stacked on it. The join rewrite merged as PR #19 (`a4e7df0`) and the fourth pass's leftovers as PR #20 (`0b7dd51`); both branches are rebased onto `0b7dd51`.
+2. Plan item 2: carry the full parent–child key through the unit CSVs and Merge joins, and validate one geographic assignment per building. Its first bullet *is* the deferred `building_id` normalisation, and its second (input fingerprints and cache compatibility) is the cache-version bump that normalisation needs — do them together.
 3. Implement the T30 heightless-crown decision: mark the unit `incomplete` and record the share of crowns with no recorded height.
 4. Give the Overture reader a test with a mocked `record_batch_reader` — nothing exercises that path today.
 5. Org-repo settings on `sdgresearch/verdance` are still unset: Pages source -> `gh-pages`, Actions write access, and a social preview image. `v0.3.0` has no GitHub Release and cannot be backfilled — it predates `CITATION.cff`, so the build job's citation gate fails on the missing file.

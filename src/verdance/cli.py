@@ -93,6 +93,7 @@ def run(
     rule_t30_buffer: Optional[int] = typer.Option(None, "--rule_t30_buffer", help="Merge: use T30_buildings canopy within this buffer (m) for the rule's '30' instead of the building's sub-geo unit canopy"),
     rule_distance: str = typer.Option("euclidean", "--rule_distance", help="Merge: park distance for the rule's '300': euclidean (straight line, WHO) or network"),
     rule_t3_metric: str = typer.Option("proximity", "--rule_t3_metric", help="Merge: the rule's '3' counts T3 trees within --rule_t3_buffer (proximity) or trees visible from some floor (visibility, needs Visibility at that buffer); both flags are reported"),
+    fail_on_partial: bool = typer.Option(False, "--fail_on_partial", help="Merge: exit 2 if any criterion has unmeasured buildings, for callers that must not publish a partial run (the merged table and database/merge_outcome.json are written either way)"),
     parallel: bool = typer.Option(False, "--parallel", is_flag=True, help="Run geo codes in parallel"),
     n_workers: int = typer.Option(2, "--n_workers", help="Number of parallel workers"),
     log_level: str = typer.Option("INFO", "--log_level", help="Logging level"),
@@ -204,12 +205,23 @@ def run(
             merge_geo_level = geo_level or sub_geo_level
         else:
             merge_geo_level = geo_level or (geo_levels[-2] if len(geo_levels) > 1 else geo_levels[0])
-        process_data(
+        result = process_data(
             sedona, cfg, merge_geo_level, sub_geo_level or geo_levels[-1], t3_buffers,
             dggs=dggs, dggs_resolution=dggs_resolution,
             rule_t3_buffer=rule_t3_buffer, rule_t30_buffer=rule_t30_buffer, rule_distance=rule_distance,
             rule_t3_metric=rule_t3_metric,
         )
+        # Exit 2 only on request. A partial run is the ordinary case — one
+        # district of forty fails and the rest are worth having — so failing by
+        # default would break every pipeline that currently treats merge's 0 as
+        # "the table is written", which it still is. Callers that must not
+        # publish a half-measured city opt in; the rest read merge_outcome.json.
+        if fail_on_partial:
+            from .merge import PARTIAL, run_outcome
+
+            if run_outcome(result)["outcome"] == PARTIAL:
+                logger.error("Merge was partial and --fail_on_partial is set; see database/merge_outcome.json")
+                raise typer.Exit(2)
         return
 
     if process == "Trees":

@@ -138,8 +138,13 @@ def describe(name: str, module: str = "") -> Metric:
         return Metric(name, _rule_label(base), module or "Rule", "boolean", better="high", note=_rule_note(base))
     if (m := re.fullmatch(r"pct_(meets_\w+)", base)) and m.group(1) in RULE_FLAGS:
         criterion = _rule_label(m.group(1)).removeprefix("Meets ")
-        return Metric(name, f"% of buildings meeting {criterion}", module or "Rule", "percent", better="high",
-                      note=_rule_note(m.group(1)))
+        # "% of buildings" named the wrong denominator. The mean skips nulls, so
+        # it is the share of buildings where the criterion is *known* — a
+        # district whose T3 run failed reports the rate of the buildings that
+        # survived, not of the district. Saying which is the point of plan
+        # item 1; the counts are published beside it in the unit table.
+        return Metric(name, f"% of evaluated buildings meeting {criterion}", module or "Rule", "percent",
+                      better="high", note=_denominator_note(m.group(1)))
     if m := re.fullmatch(r"tree_count_(\d+)m", base):
         return Metric(name, f"Trees within {m.group(1)} m", module or "T3", "count", RULE_MIN_TREES, "high")
     if base in ("distance_euclidean", "park_distance_euclidean"):
@@ -196,6 +201,16 @@ VISIBILITY_NOTE = (
     "Trees within the buffer whose crown is in a clear line of sight from a window on some floor; "
     "buildings, other trees and terrain block the view."
 )
+
+
+def _denominator_note(flag: str) -> str:
+    """A rule note with the denominator spelled out, for the percentage metrics."""
+    base = (
+        "Over buildings where this criterion is known, not all eligible buildings. "
+        f"`evaluated_{flag}` is the denominator; `unknown_{flag}` counts the rest."
+    )
+    extra = _rule_note(flag)
+    return f"{base} {extra}" if extra else base
 
 
 def _rule_note(flag: str) -> str | None:
