@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from ..config.schema import VerdanceConfig
+from ..config.schema import WEIGHT_UNITS, VerdanceConfig
 from ..dggs import SYSTEM_NAMES
 from ..merge import RULE_MAX_DISTANCE, RULE_MIN_CANOPY, RULE_MIN_TREES, _buffers_in
 
@@ -145,6 +145,18 @@ def describe(name: str, module: str = "", t3_metric: str | None = None) -> Metri
     if base in RULE_FLAGS:
         return Metric(name, _rule_label(base, t3_metric), module or "Rule", "boolean", better="high",
                       note=_rule_note(base, t3_metric))
+    if (m := re.fullmatch(rf"pct_({'|'.join(WEIGHT_UNITS)})_(meets_\w+)", base)) and m.group(2) in RULE_FLAGS:
+        unit, flag = m.group(1), m.group(2)
+        criterion = _rule_label(flag, t3_metric).removeprefix("Meets ")
+        return Metric(
+            name, f"% of {unit} meeting {criterion}", module or "Rule", "percent", better="high",
+            note=(
+                f"Weighted by each building's {unit} count, so a block of flats counts for as many as it "
+                f"holds. Over the {unit} of buildings where this criterion is known "
+                f"(`evaluated_{unit}_{flag}`); buildings with no count are in none of it "
+                "(`unweighted_buildings`). " + (_rule_note(flag, t3_metric) or "")
+            ).strip(),
+        )
     if (m := re.fullmatch(r"pct_(meets_\w+)", base)) and m.group(1) in RULE_FLAGS:
         criterion = _rule_label(m.group(1), t3_metric).removeprefix("Meets ")
         # "% of buildings" named the wrong denominator. The mean skips nulls, so

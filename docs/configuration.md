@@ -159,6 +159,11 @@ file; nested sections map to the dataclasses that follow.
       heading_level: 4
       show_root_heading: true
 
+::: verdance.config.schema.WeightsConfig
+    options:
+      heading_level: 4
+      show_root_heading: true
+
 ::: verdance.config.schema.TileSystemConfig
     options:
       heading_level: 4

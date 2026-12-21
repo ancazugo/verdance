@@ -17,7 +17,7 @@ from .dggs import get_system
 from .utils.cache import cache_dir_for
 from .utils.canopy import PIXEL_EDGE_CONVENTION, POINT_CROWN_MODEL
 from .utils import provenance as prov
-from .utils.data_processing import normalise_building_ids
+from .utils.data_processing import canonical_building_id, normalise_building_ids
 from .utils import run_status as prov_access
 
 
@@ -434,6 +434,7 @@ def _setup_parquet_files(cfg: VerdanceConfig, db_dir: Path) -> None:
     # column against a stringified one. See `normalise_building_ids`.
     buildings_gdf = normalise_building_ids(buildings_gdf)
     _warn_on_duplicate_building_ids(buildings_gdf)
+    buildings_gdf = attach_building_weights(buildings_gdf, cfg)
 
     # Footprints excluded from the study but not from the world. Written before
     # buildings.parquet so the sentinel still arrives last, and dropped when
@@ -703,6 +704,95 @@ def _as_building_frame(gdf: gpd.GeoDataFrame, cfg: VerdanceConfig) -> gpd.GeoDat
         # non-numeric values become NaN and fall back to later Heights sources or default_height
         gdf["building_height"] = pd.to_numeric(gdf["building_height"], errors="coerce")
     return gdf
+
+
+WEIGHT_COLUMN = "building_weight"
+"""Canonical column holding each footprint's dwelling or resident count."""
+
+
+def _read_weight_table(cfg: VerdanceConfig) -> "pd.DataFrame":
+    """The two columns of `weights.path` that matter: the building id and the count."""
+    w = cfg.weights
+    path = Path(w.path)
+    id_col = w.id_column or cfg.columns.building_id or "building_id"
+    suffix = path.suffix.lower()
+    if suffix in (".csv", ".tsv", ".txt"):
+        # The id is read as text. Inferred, a zero-padded id becomes a number
+        # and loses its padding — `0010023` arrives as `10023` and matches no
+        # footprint — and the join then silently weights nothing.
+        table = pd.read_csv(path, sep="\t" if suffix == ".tsv" else ",", dtype={id_col: "string"})
+    elif suffix in (".parquet", ".geoparquet"):
+        table = pd.read_parquet(path)
+    else:
+        table = pd.DataFrame(_read_vector(path).drop(columns="geometry", errors="ignore"))
+    missing = [c for c in (id_col, w.column) if c not in table.columns]
+    if missing:
+        raise ValueError(
+            f"weights.path {path} has no column(s) {missing} (found: {sorted(table.columns)[:20]}). "
+            "Set weights.id_column and weights.column to the names it does use."
+        )
+    return table[[id_col, w.column]].rename(columns={id_col: "building_id"})
+
+
+def attach_building_weights(buildings_gdf: gpd.GeoDataFrame, cfg: VerdanceConfig) -> gpd.GeoDataFrame:
+    """Give every footprint the dwelling or resident count the study has for it.
+
+    Attached here, with the rest of the cache, so that every reading of the rule
+    is weighted by the same numbers: a weight read per module could differ
+    between them, and a pass rate that depends on which module answered is not a
+    pass rate. A footprint with no count keeps a null weight rather than a zero —
+    an unmeasured building is not an empty one, and the difference is exactly
+    what the published coverage figure is for.
+    """
+    w = cfg.weights
+    if not w.column:
+        return buildings_gdf
+    if w.path:
+        table = _read_weight_table(cfg)
+        ids = pd.Series([canonical_building_id(v) for v in table["building_id"]], index=table.index)
+        counts = pd.to_numeric(table[w.column], errors="coerce")
+        mapping = pd.Series(counts.to_numpy(), index=ids).dropna()
+        mapping = mapping[~mapping.index.isna()]
+        if mapping.index.has_duplicates:
+            # Two rows for one footprint are two claims about the same thing,
+            # and summing them would invent dwellings wherever a file simply
+            # repeats a building. Refused rather than guessed at.
+            repeated = mapping.index[mapping.index.duplicated()].unique().tolist()
+            raise ValueError(
+                f"weights.path {w.path} gives {len(repeated)} building(s) more than one {w.unit} count "
+                f"(e.g. {repeated[:5]}). Aggregate the file to one row per building first."
+            )
+        weights = buildings_gdf["building_id"].map(mapping)
+    else:
+        if w.column not in buildings_gdf.columns:
+            raise ValueError(
+                f"weights.column {w.column!r} is not in the buildings layer "
+                f"(found: {sorted(c for c in buildings_gdf.columns if c != 'geometry')[:20]}). "
+                "Set weights.path to read the counts from their own file."
+            )
+        weights = pd.to_numeric(buildings_gdf[w.column], errors="coerce")
+
+    negative = int((weights < 0).sum())
+    if negative:
+        logger.warning(
+            f"{negative} buildings have a negative {w.unit} count; treated as unmeasured, not as zero"
+        )
+        weights = weights.where(weights >= 0)
+
+    out = buildings_gdf.assign(**{WEIGHT_COLUMN: weights.astype(float)})
+    known = int(out[WEIGHT_COLUMN].notna().sum())
+    total = len(out)
+    if known == 0:
+        logger.warning(
+            f"weights.column {w.column!r} matched no building: every weighted figure will be null. "
+            "Check the id column and that the counts cover this study area."
+        )
+    else:
+        logger.info(
+            f"{known}/{total} buildings ({100 * known / total:.1f} %) have a {w.unit} count, "
+            f"{out[WEIGHT_COLUMN].sum():.0f} {w.unit} in all"
+        )
+    return out
 
 
 def _use_filter_mask(buildings_gdf: gpd.GeoDataFrame, cfg: VerdanceConfig) -> "pd.Series | None":

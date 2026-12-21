@@ -308,6 +308,40 @@ class TerrainConfig:
     """Download resolution in metres for the GEE sources (native is about 30 m)."""
 
 
+WEIGHT_UNITS = ("dwellings", "residents")
+"""What one unit of `weights.column` counts. Both are recorded with the results."""
+
+
+@dataclass
+class WeightsConfig:
+    """Per-building dwelling or resident counts, for a population-weighted reading of the rule.
+
+    Counting buildings answers "what share of the building stock meets the rule";
+    counting the people or homes inside them answers "what share of residents live
+    somewhere that meets it". The two part company wherever buildings differ in
+    size — a tower of 100 flats and a bungalow are one building each — and the
+    rule is about people, so a study with dwelling or population counts should
+    publish both, with the weight's provenance attached so a reader can tell what
+    the second figure represents.
+    """
+
+    column: str | None = None
+    """Column holding each building's weight. Nothing is weighted until this is set."""
+    path: str | None = None
+    """File of per-building weights (CSV, parquet or vector), joined to the footprints on
+    `id_column`. None reads `column` from the buildings layer itself."""
+    id_column: str | None = None
+    """Column of `path` holding the building id. Defaults to `columns.building_id`."""
+    unit: str = "dwellings"
+    """What one unit of `column` counts: `dwellings` or `residents`. Named in every
+    weighted column, so an export says what it is a percentage of."""
+    year: int | None = None
+    """Reference year of the counts. A 2011 dwelling count over 2024 footprints
+    represents the 2011 population, not today's, and the record says so."""
+    source: str | None = None
+    """Where the counts came from, in words, recorded with the results."""
+
+
 @dataclass
 class VerdanceConfig:
     """A complete verdance study-area configuration, loaded from YAML by
@@ -366,6 +400,8 @@ class VerdanceConfig:
     """Options for the Visibility process."""
     terrain: TerrainConfig = field(default_factory=TerrainConfig)
     """Ground elevation under buildings and trees, for raster Visibility."""
+    weights: WeightsConfig = field(default_factory=WeightsConfig)
+    """Per-building dwelling or resident counts, for a population-weighted reading."""
     context_buffer: float = 100.0
     """Metres around the study area from which context is gathered: buildings that
     block views (Visibility) and trees that count for edge buildings (Trees, so T3
