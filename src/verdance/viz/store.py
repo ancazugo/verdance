@@ -458,7 +458,9 @@ def study_summary(con: duckdb.DuckDBPyConnection, catalog: Catalog, layers: dict
             median = con.execute(
                 f"SELECT median({col}) FILTER (WHERE {col} IS NOT NULL AND isfinite(CAST({col} AS DOUBLE))) FROM buildings"
             ).fetchone()[0]
-            summary["medians"].append(asdict(describe(metric)) | {"value": _sanitize_json(median)})
+            summary["medians"].append(
+                asdict(describe(metric, t3_metric=catalog.t3_metric)) | {"value": _sanitize_json(median)}
+            )
 
     summary["canopy_cover"] = _study_canopy(con, catalog)
     return summary
@@ -585,7 +587,7 @@ def build_store(catalog: Catalog, path: Path, include_trees: bool = True) -> Non
 
 
 def _metric_meta(metric: str, module: str, catalog: Catalog, layer: str, layer_metrics: list[str]) -> dict:
-    meta = asdict(describe(metric, module))
+    meta = asdict(describe(metric, module, catalog.t3_metric))
     if layer == "buildings" and catalog.rule_gradients.get(metric) in layer_metrics:
         meta["gradient"] = catalog.rule_gradients[metric]
     return meta

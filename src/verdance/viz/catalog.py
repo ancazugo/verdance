@@ -116,6 +116,8 @@ class Catalog:
     parks: ParkSource | None = None
     # rule flag -> metric it tests (see Metric.gradient)
     rule_gradients: dict[str, str] = field(default_factory=dict)
+    t3_metric: str | None = None
+    """Which metric the run's `meets_3` followed, from Merge's `verdance_rule` record."""
 
     def fingerprint_paths(self) -> list[Path]:
         """Every input file the viz store is built from, for staleness checks."""
@@ -129,21 +131,22 @@ class Catalog:
         return sorted(set(paths))
 
 
-def describe(name: str, module: str = "") -> Metric:
+def describe(name: str, module: str = "", t3_metric: str | None = None) -> Metric:
     """Metric metadata inferred from its column name (rule thresholds, which end is good).
 
     `mean_<metric>` (a building metric averaged per unit) inherits its metric's
     kind and threshold.
     """
     if name.startswith("mean_"):
-        m = describe(name[len("mean_"):], module)
+        m = describe(name[len("mean_"):], module, t3_metric)
         return replace(m, name=name, label="Mean " + m.label[0].lower() + m.label[1:])
     base = name
     label = name.replace("_", " ")
     if base in RULE_FLAGS:
-        return Metric(name, _rule_label(base), module or "Rule", "boolean", better="high", note=_rule_note(base))
+        return Metric(name, _rule_label(base, t3_metric), module or "Rule", "boolean", better="high",
+                      note=_rule_note(base, t3_metric))
     if (m := re.fullmatch(r"pct_(meets_\w+)", base)) and m.group(1) in RULE_FLAGS:
-        criterion = _rule_label(m.group(1)).removeprefix("Meets ")
+        criterion = _rule_label(m.group(1), t3_metric).removeprefix("Meets ")
         # "% of buildings" named the wrong denominator. The mean skips nulls, so
         # it is the share of buildings where the criterion is *known* — a
         # district whose T3 run failed reports the rate of the buildings that
@@ -164,7 +167,8 @@ def describe(name: str, module: str = "") -> Metric:
     if base == "unit_canopy_cover":
         return Metric(name, "Canopy cover of the building's unit (%)", module or "Rule", "percent", RULE_MIN_CANOPY, "high")
     if base == CRITERIA_MET:
-        return Metric(name, "3-30-300 criteria met (of 3)", module or "Rule", "count", 3, "high")
+        how = f", 3 = {T3_METRIC_LABELS[t3_metric]}" if t3_metric in T3_METRIC_LABELS else ""
+        return Metric(name, f"3-30-300 criteria met (of 3){how}", module or "Rule", "count", 3, "high")
     if m := re.fullmatch(rf"{CRITERIA_MET}_({'|'.join(T3_METRICS)})", base):
         return Metric(name, f"3-30-300 criteria met (of 3), 3 = {T3_METRIC_LABELS[m.group(1)]}", module or "Rule",
                       "count", 3, "high")
@@ -192,12 +196,21 @@ def describe(name: str, module: str = "") -> Metric:
     return Metric(name, label, module or "Other", "index" if module == "Spectral" else "value")
 
 
-def _rule_label(flag: str) -> str:
+def _rule_label(flag: str, t3_metric: str | None = None) -> str:
+    """The flag's heading, naming which metric the run's bare `meets_3` followed.
+
+    `meets_3` is whichever of the two the run chose, and the heading used to say
+    only "trees" — so a map of a visibility run and a map of a proximity run
+    carried the same words over different measurements. `t3_metric` comes from
+    Merge's own `verdance_rule` record, so the heading follows the run rather
+    than a guess from which columns happen to be present.
+    """
+    chosen = T3_METRIC_LABELS.get(t3_metric or "", "trees")
     return {
-        "meets_3": "Meets 3 (trees)",
+        "meets_3": f"Meets 3 ({chosen})",
         "meets_30": "Meets 30 (canopy)",
         "meets_300": "Meets 300 (park)",
-        "meets_3_30_300": "Meets 3-30-300",
+        "meets_3_30_300": "Meets 3-30-300" + (f" with 3 = {chosen}" if t3_metric in T3_METRIC_LABELS else ""),
         **{f"meets_3_{m}": f"Meets 3 ({lbl})" for m, lbl in T3_METRIC_LABELS.items()},
         **{f"meets_3_30_300_{m}": f"Meets 3-30-300 with 3 = {lbl}" for m, lbl in T3_METRIC_LABELS.items()},
     }[flag]
@@ -219,7 +232,9 @@ def _denominator_note(flag: str) -> str:
     return f"{base} {extra}" if extra else base
 
 
-def _rule_note(flag: str) -> str | None:
+def _rule_note(flag: str, t3_metric: str | None = None) -> str | None:
+    if flag in ("meets_3", "meets_3_30_300") and t3_metric in T3_METRIC_LABELS:
+        return _rule_note(f"{flag}_{t3_metric}")
     if flag.endswith("_visibility"):
         return "The rule's 3 counted as trees in view from some window (Visibility), not trees nearby."
     if flag.endswith("_proximity"):
@@ -420,6 +435,15 @@ def _heights_parquet(cfg: VerdanceConfig, db: Path) -> Path | None:
     return path if path.exists() else None
 
 
+def _t3_metric(db: Path) -> str | None:
+    """Which metric the run counted the rule's "3" by, from Merge's own record."""
+    from ..merge import read_rule_metadata
+
+    rule = db / "T3_30_300_buildings.parquet"
+    meta = read_rule_metadata(rule) if rule.exists() else None
+    return (meta or {}).get("t3_metric")
+
+
 def _rule_gradients(db: Path) -> dict[str, str]:
     """Which metric each rule flag tests: Merge's verdance_rule metadata, else the columns beside the flags."""
     from ..merge import read_rule_metadata
@@ -487,4 +511,5 @@ def build_catalog(cfg: VerdanceConfig) -> Catalog:
         census_levels=list(cfg.columns.geo_levels),
         parks=_park_source(cfg, db),
         rule_gradients=_rule_gradients(db),
+        t3_metric=_t3_metric(db),
     )

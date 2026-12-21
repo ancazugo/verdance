@@ -104,6 +104,9 @@ columns:
 
   # Optional filter for file-based buildings: keep only rows where
   # building_use_col matches building_use_value (a string or list of strings).
+  # Rows that fail it leave the study, not the world: they are written to
+  # database/excluded_buildings.parquet and still block views in Visibility.
+  # Rows with no recorded use are kept (unrecorded is not non-residential).
   building_use_col: null
   building_use_value: null
 
@@ -152,6 +155,8 @@ output:
 # osm:
 #   network_type: walk          # osmnx network type for roads
 #   building_types:             # building=* values; omit for residential defaults; [all] = every building
+#                               # this decides what is *fetched*, so the uses it leaves out
+#                               # are never downloaded and cannot block a view in Visibility
 #     - residential
 #     - house
 #     - apartments
