@@ -127,8 +127,9 @@ def process_geo_code(
                 "check date range, cloud_coverage, and imagery_ee_path"
             )
 
-        from ..utils.data_processing import write_csv_atomic
+        from ..utils.data_processing import with_parent_code, write_csv_atomic
 
+        geo_spectral_df = with_parent_code(geo_spectral_df, geo_level, geo_code, sub_geo_level)
         write_csv_atomic(geo_spectral_df, out_path)
 
         end_time = time.time()

@@ -351,6 +351,26 @@ def get_sub_geo_boundaries(
     return sdf
 
 
+def with_parent_code(df, geo_level: str, geo_code, sub_geo_level: str):
+    """Record the parent code a module looped over as a column of its per-region output.
+
+    A sub-level code identifies its unit only within its parent: two districts
+    that each have a `Ward 01` are ordinary, and a child code alone cannot say
+    which one a row belongs to. The module knows — it is processing one parent
+    and writing one CSV for it — but until now that knowledge lived only in the
+    filename, which `save_csv_as_parquet` discards when it concatenates.
+
+    Inserted first so the key reads parent-then-child, and skipped when the two
+    levels are the same (the code is already there) or the column already
+    exists.
+    """
+    if geo_level == sub_geo_level or geo_level in df.columns:
+        return df
+    out = df.copy()
+    out.insert(0, geo_level, geo_code)
+    return out
+
+
 def save_csv_as_parquet(in_directory: Path, path_pattern: str, out_path: Path) -> pd.DataFrame:
     """Concatenate all CSVs matching path_pattern into a single parquet file."""
     csv_files = list(in_directory.glob(path_pattern))

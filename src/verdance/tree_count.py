@@ -16,7 +16,7 @@ from pyspark.sql.functions import monotonically_increasing_id
 from pyspark.sql.session import SparkSession
 
 from .config.schema import VerdanceConfig
-from .utils.data_processing import get_geometries, load_trees_gdf, sql_str, view_suffix, drop_geo_views, write_csv_atomic
+from .utils.data_processing import get_geometries, load_trees_gdf, sql_str, view_suffix, drop_geo_views, with_parent_code, write_csv_atomic
 from .utils.sedona_rdd import create_spatial_rdds, count_trees_rdd
 
 
@@ -92,6 +92,7 @@ def process_geo_code(
             sedona, sub_geo_rdd, geo_trees_rdd, sub_geo_level, using_index=True, unique_objects=True
         )
         geo_tree_count_df = geo_tree_count_sdf.toPandas()
+        geo_tree_count_df = with_parent_code(geo_tree_count_df, geo_level, geo_code, sub_geo_level)
         write_csv_atomic(geo_tree_count_df, out_path)
 
         end_time = time.time()

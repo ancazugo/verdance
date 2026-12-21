@@ -26,6 +26,7 @@ from .utils.data_processing import (
     find_overlapping_rasters,
     load_trees_gdf,
     drop_geo_views,
+    with_parent_code,
     write_csv_atomic,
 )
 
@@ -277,6 +278,7 @@ def process_geo_code(
             )
 
         geo_canopy_cover_df = geo_canopy_cover_df[[sub_geo_level, "canopy_cover", "total_pixels"]]
+        geo_canopy_cover_df = with_parent_code(geo_canopy_cover_df, geo_level, geo_code, sub_geo_level)
         write_csv_atomic(geo_canopy_cover_df, out_path)
 
         end_time = time.time()

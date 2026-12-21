@@ -440,6 +440,35 @@ def _build_overlay(buildings_gdf: gpd.GeoDataFrame, boundaries_gdf: gpd.GeoDataF
     points_gdf["geometry"] = points_gdf.representative_point()
     overlay_gdf = gpd.sjoin(points_gdf, boundaries_gdf[code_cols + ["geometry"]], how="inner", predicate="intersects")
     overlay_df = pd.DataFrame(overlay_gdf[["building_id"] + code_cols]).drop_duplicates(subset="building_id")
+
+    # The overlay defines the city: a building absent from it has no unit, so it
+    # leaves the per-building table and `eligible_buildings` with it. Both ways
+    # that happens were silent.
+    #
+    # `how="inner"` drops a building whose representative point lies in no unit
+    # — a footprint outside the boundary file, or a boundary file that does not
+    # cover the footprints' extent. Those are eligible buildings excluded from
+    # every denominator, which is the fault plan item 1 exists to prevent, and
+    # it happens before any of item 1's machinery can see it.
+    unplaced = len(points_gdf) - overlay_df["building_id"].nunique()
+    if unplaced:
+        logger.warning(
+            f"{unplaced} of {len(points_gdf)} buildings fall in no {'/'.join(code_cols)} unit and are "
+            "excluded from the overlay, so they appear in no output and in no denominator. Check that the "
+            "boundary file covers the buildings' extent and shares their CRS."
+        )
+
+    # `intersects` keeps a point lying exactly on a shared edge, which then
+    # matches two units and is assigned to whichever the join returned first.
+    # One assignment is the invariant Merge needs, so the dedupe stays, but
+    # which one is arbitrary and the user should be told how often it was.
+    ambiguous = len(overlay_gdf) - len(overlay_df)
+    if ambiguous:
+        logger.warning(
+            f"{ambiguous} buildings lie on a boundary between two {'/'.join(code_cols)} units and were "
+            "assigned to the first match. Their unit is arbitrary; if that share matters for your study, "
+            "disambiguate the boundaries or the footprints."
+        )
     _write_parquet_atomic(overlay_df, out_path)
 
 

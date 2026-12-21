@@ -198,6 +198,19 @@ Because the rule is a test every home should pass, Merge also evaluates it **per
 
 A criterion with missing input is left null and excluded from that percentage; the combined rule is only evaluated where all three are known. A criterion whose region the run recorded as **failed** is left null too, value or no value: modules write their per-region CSV only on success, so a region that succeeded once and failed on a later run keeps the earlier CSV on disk, and a number measured under a configuration the run has since superseded is not one the run stands behind. The one exception is the 300 m rule when `osm.fetch_buffer >= 300` (the 2 km default): a building with null park distance had no reachable park within the search buffer, so `meets_300` evaluates to `False` rather than null — but only where T300 actually searched that building's region (`t300_status` of `measured` or `unreachable`). Where T300 failed on the region or never ran it, the distance is null for an entirely different reason, and `meets_300` stays null rather than reporting a district as non-compliant because the run crashed on it. T3 and Visibility counts are proxies for "seeing" trees: T3 counts trees near the building, Visibility checks line of sight.
 
+### Parent and child unit codes
+
+A sub-geo code identifies its unit only within its parent. Two districts that each have a `Ward 01` are ordinary in census hierarchies, and until the parent code was carried through, Merge looked the parent up from the child code alone and matched both: on a fixture where one district's `Ward 01` had 10 % canopy and the other's had 60 %, **both districts reported 35 %** — and 55 trees, the sum of the two. Not a crash, and not an implausible figure; the same wrong figure in both units.
+
+T30, Tree_count and Spectral each loop over a parent code and write one CSV per parent, so they know the parent. They now record it as a column, and Merge joins on the full parent–child key: `aggregate_t30`, `aggregate_tree_count`, the spectral roll-up, and the per-building canopy join all use it. An output written before this still works — the lookup through `census_boundaries.parquet` is all a bare child code supports — but Merge logs a warning naming the table, because a halved canopy figure nobody was told about is worse than a noisy one. Re-run the module to record the code.
+
+### What the overlay decides
+
+`census_buildings_overlay.parquet` maps each building to its units and, since plan item 1, defines the row set of every per-building output. Two of its decisions used to be silent and are now reported:
+
+- A building whose representative point falls in **no** unit is dropped — the overlay is an inner join — so it appears in no output and in no denominator. That is usually a boundary file that does not cover the footprints' extent, or a CRS mismatch.
+- A building on the edge two units share matches both (the join uses `intersects`, so a point exactly on the line is kept) and is assigned to the first match. Merge needs exactly one unit per building, so the choice stands, but it is arbitrary and the count is logged.
+
 ### Counts and denominators
 
 A percentage does not say what it is over, and this one is not over what a reader assumes. `pct_meets_3` is the share of buildings meeting the criterion **among those where it is known** — a district whose T3 run failed on half its buildings reports the rate of the half that survived. That is the right denominator (a run that crashed should not drag a district's score down as though it had been measured and failed) but reading it as "% of buildings in the district" overstates how much of the district was looked at, and two runs over the same city can report the same 40 % with a thousand buildings behind it and with twelve.
