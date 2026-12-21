@@ -3,7 +3,7 @@
 ## Current state
 
 - **0.4.0 is released and has a GitHub Release.** `v0.4.0` is tagged on `upstream` at `89c3c76`, PyPI serves `verdance 0.4.0`, and the release carries the changelog notes plus both artefacts. Every later `v*` tag is automatic.
-- `master` is synced with `upstream/master` at `b0f896b`, which merged plan item 9 (PR #30). PRs #19–#30 are all merged.
+- `master` is synced with `upstream/master` at `0e592f3`, which merged plan item 7's apparatus (PR #31). PRs #19–#31 are all merged.
 - `feat/plan-7-validation` (item 7's apparatus) is the working branch, off that `master`. Otherwise only `master` and `gh-pages` exist locally and on `origin`. The superseded release branch is kept as the local tag `archive/release-0.4.0-superseded` (`806ca9a`) and nowhere else — delete it once you are sure nothing on it is wanted.
 - Docs are deployed; <https://sdgresearch.github.io/verdance/> serves 200.
 - The worldwide 3-30-300 review plan is at [docs/superpowers/plans/2026-11-28-global-3-30-300-review.md](docs/superpowers/plans/2026-11-28-global-3-30-300-review.md). Sections 1 to 6, 8 and 9 are done. **Section 7's boxes stay open on purpose**: the apparatus is built (`verdance.assess`, `verdance sample`, `verdance assess`) and what remains is field observations, which no code can supply — see the dated note under section 7 and [docs/assessment.md](docs/assessment.md).
@@ -38,7 +38,7 @@
 
 ## Next steps
 
-1. **Plan items 1 to 6, 8 and 9 are done and merged (PRs #19–#30).** Item 7's apparatus is on `feat/plan-7-validation`, awaiting a PR into `sdgresearch/verdance`.
+1. **All nine plan items are done and merged (PRs #19–#31).** Item 7 merged its apparatus only; its three boxes in the plan stay unticked, with a dated note saying why.
 2. Plan item 7's remaining half is research, not code: choose the strata, reserve whole cities before tuning anything, and collect the observations — window views, interpreted imagery or local lidar, walked routes to verified entrances. `verdance sample` writes the protocol and the empty sample file; `verdance assess` turns the filled-in file into the held-out assessment. Cambridge has the richest local data to start from, and a second Merge run under the alternative canopy setting would let the span cover the "30" too.
 3. Implement the T30 heightless-crown decision: mark the unit `incomplete` and record the share of crowns with no recorded height. Item 4's bounds machinery is the natural vehicle — a heightless crown is canopy of unknown eligibility.
 4. Give the Overture reader a test with a mocked `record_batch_reader` — nothing exercises that path today.
