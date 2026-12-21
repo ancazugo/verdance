@@ -321,6 +321,20 @@ weights:
   year: null            # reference year of the counts
   source: null          # where they came from, in words
 
+# Optional Spectral module: which observations count, and when. A scene-level
+# cloud filter (--cloud_coverage) keeps whole images, clouds and shadows
+# included, so pixels are screened individually; and a growing season south of
+# the equator crosses the new year, which --start_date/--end_date cannot say.
+spectral:
+  cloud_mask: cloud_score_plus   # cloud_score_plus | scl | none (scene-level only)
+  cloud_score_threshold: 0.6     # cs_cdf at or above which a pixel is clear (0.50-0.65)
+  cloud_score_band: cs_cdf       # cs_cdf | cs
+  mask_shadows: true             # also drop SCL cloud shadow, where the band exists
+  season_start: null             # "10-01": with an earlier season_end the window wraps
+  season_end: null               # "03-31"
+  years: []                      # calendar years each season begins in, e.g. [2022, 2023]
+  min_observations: 1            # below this many clear looks a unit is reported unknown
+
 # Metres around the study area gathered as context: remote-source buildings
 # in this ring block views (never observers), and `-p Trees` segments the
 # ring's trees so they count for edge buildings in T3 and Visibility. 0 = off.

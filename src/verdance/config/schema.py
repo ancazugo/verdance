@@ -386,6 +386,48 @@ class WeightsConfig:
 
 
 @dataclass
+class SpectralConfig:
+    """Options for the optional Spectral process: which observations count, and when.
+
+    A spectral index is an average of whatever the satellite saw. Two things
+    decide whether that average means anything: which pixels were actually
+    looking at the ground, and which part of the year they were looking in. A
+    scene-level cloud filter answers neither — it keeps whole scenes under a
+    cloud percentage, clouds and shadows included, and a date range written in
+    calendar years cannot express a growing season that crosses the new year,
+    which is every growing season south of the equator.
+    """
+
+    cloud_mask: str = "cloud_score_plus"
+    """Per-pixel screening: `cloud_score_plus` (Google's Cloud Score+ `cs_cdf`, which
+    scores clear-sky confidence per pixel for clouds and their shadows alike),
+    `scl` (Sentinel-2 L2A scene classification: shadow, medium and high cloud,
+    cirrus) or `none` (scene-level filtering only, as before — kept so an older
+    run can be reproduced)."""
+    cloud_score_threshold: float = 0.6
+    """Cloud Score+ `cs_cdf` at or above which a pixel counts as clear. Google's
+    documented working range is 0.50-0.65; higher keeps less and cleaner."""
+    cloud_score_band: str = "cs_cdf"
+    """Cloud Score+ band: `cs_cdf` (the default, a cumulative distribution score) or
+    `cs` (the direct score)."""
+    mask_shadows: bool = True
+    """Also drop pixels the scene classification calls cloud shadow, where the
+    collection carries an `SCL` band. Cloud Score+ already accounts for shadow, so
+    this is a second opinion with `cloud_score_plus` and the only one with `scl`."""
+    season_start: str | None = None
+    """Start of the growing season as `MM-DD`, e.g. `10-01`. With `season_end`
+    earlier in the year the window wraps into the next calendar year, which is how a
+    southern-hemisphere season is written."""
+    season_end: str | None = None
+    """End of the growing season as `MM-DD`, e.g. `03-31`."""
+    years: list[int] = field(default_factory=list)
+    """Calendar years each season *begins* in. One window is built per year."""
+    min_observations: int = 1
+    """Fewest clear observations a unit may be measured from. Below it the indices
+    are published as unknown rather than as the average of one lucky pixel."""
+
+
+@dataclass
 class VerdanceConfig:
     """A complete verdance study-area configuration, loaded from YAML by
     `verdance.load_config`.
@@ -445,6 +487,8 @@ class VerdanceConfig:
     """Ground elevation under buildings and trees, for raster Visibility."""
     weights: WeightsConfig = field(default_factory=WeightsConfig)
     """Per-building dwelling or resident counts, for a population-weighted reading."""
+    spectral: SpectralConfig = field(default_factory=SpectralConfig)
+    """Options for the optional Spectral process."""
     context_buffer: float = 100.0
     """Metres around the study area from which context is gathered: buildings that
     block views (Visibility) and trees that count for edge buildings (Trees, so T3

@@ -87,6 +87,8 @@ def process_gee(
         else:
             raise ValueError("Provide one of: boundary_fc, boundary_asset, or adm0_name")
 
-    imagery_ic = get_imagery(boundary_fc, imagery_ee_path, start_date, end_date, cloud_coverage, spectral_indexes)
+    imagery_ic = get_imagery(
+        boundary_fc, imagery_ee_path, [(start_date, end_date)], cloud_coverage, spectral_indexes
+    )
     spectral_index_path = f"spectral_{start_date}_{end_date}"
     download_imagery(imagery_ic, spectral_index_path, region=boundary_fc.geometry().bounds())

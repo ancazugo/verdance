@@ -201,6 +201,14 @@ def describe(name: str, module: str = "", t3_metric: str | None = None) -> Metri
     if base == "building_height":
         return Metric(name, "Building height (m)", module or "Heights", "value",
                       note="From the heights chain (first source with a valid height); used for Visibility's floors.")
+    if base == "clear_observations":
+        return Metric(
+            name, "Clear satellite observations", module or "Spectral", "count", better="high",
+            note="How many cloud-free and shadow-free observations the unit's spectral indices were measured "
+                 "from, as the median over its pixels. Zero means the unit was never seen clear in the "
+                 "window, so its indices are unknown rather than low. Aggregated to a region as its "
+                 "lowest unit, not its mean.",
+        )
     if base == "n_buildings":
         return Metric(name, "Buildings in unit", module or "Other", "count")
     if base in ("total_trees", "tree_count"):
