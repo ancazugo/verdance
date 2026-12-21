@@ -535,6 +535,27 @@ A building with no count is absent from the weighted figures entirely, rather th
 
 What the weighted figures represent is recorded with them, in a `verdance_weights` key on both parquets: the `unit`, the `column` and where it was `read_from`, the `source` and `reference_year` as the study stated them, the `represented` total, and `buildings_counted` / `buildings_total` / `coverage_pct`. The coverage is the figure that misleads if it is missing — a city whose dwelling file reaches a third of its footprints can publish a confident-looking percentage over that third — and a 2011 count over 2024 footprints represents the 2011 population, not today's.
 
+### A locally adopted target beside the rule
+
+In a dry city, tree canopy is the wrong thing to ask for: a municipality may
+adopt a vegetation-cover target met by drought-adapted shrub, irrigated grass
+or shade structures, and meeting it is a real achievement that is not a 30 %
+canopy share. The `local_target` config block declares one — its name, the
+published column it is tested on, the threshold, and who adopted it — and Merge
+publishes `meets_local_target` beside the rule's flags with its own pass rate
+and denominators, plus a `verdance_local_target` record saying whose target it
+is. It never enters `meets_30` or `meets_3_30_300`: folding the two together
+would make two cities' "30" mean different things under the same name. See
+[Assessing a run](assessment.md#a-locally-adopted-target-beside-the-rule).
+
+### How far the settings move the answer
+
+The rule fixes three numbers and leaves open what each is measured over. On a
+400-building fixture the combined pass rate ran from **3.8 % to 21.0 %** across
+the eight combinations of settings an ordinary run already publishes columns
+for. `verdance assess` reports that span, with or without field observations —
+see [Assessing a run](assessment.md).
+
 ### Detecting a partial run
 
 A run that failed on one district writes the same full table as a clean one, with the same plausible percentages, so a script driving the pipeline needs something to branch on. Merge writes `database/merge_outcome.json` (`merge_outcome_<grid>.json` under a DGGS) beside the merged table:

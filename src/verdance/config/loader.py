@@ -24,9 +24,11 @@ from .schema import (
     TileSystemConfig,
     TerrainConfig,
     TreeSegmentationConfig,
+    LocalTargetConfig,
     SpectralConfig,
     VisibilityConfig,
     CANOPY_PRODUCTS,
+    TARGET_COMPARISONS,
     TREE_UNITS,
     WEIGHT_UNITS,
     WeightsConfig,
@@ -128,6 +130,7 @@ def load_config(path: str | Path) -> VerdanceConfig:
     terrain_cfg = _parse_terrain_section(raw["terrain"] if "terrain" in raw else {})
     weights_cfg = _parse_weights_section(_require_dict(raw.get("weights"), "weights"))
     spectral_cfg = _parse_spectral_section(_require_dict(raw.get("spectral"), "spectral"))
+    target_cfg = _parse_local_target_section(_require_dict(raw.get("local_target"), "local_target"))
     context_buffer = raw.get("context_buffer", 100.0)
     if not _is_num(context_buffer) or context_buffer < 0:
         raise ValueError(f"context_buffer must be a non-negative number (metres), got {context_buffer!r}")
@@ -242,9 +245,41 @@ def load_config(path: str | Path) -> VerdanceConfig:
         terrain=terrain_cfg,
         weights=weights_cfg,
         spectral=spectral_cfg,
+        local_target=target_cfg,
         context_buffer=float(context_buffer),
         max_snap_distance=float(max_snap_distance),
     )
+
+
+def _parse_local_target_section(t_raw: dict) -> LocalTargetConfig:
+    """Parse and validate the `local_target` block.
+
+    A target is three things at once — a column, a threshold and a name — and
+    any one of them alone describes nothing that can be published, so the three
+    are required together or not at all.
+    """
+    _reject_unknown(t_raw, {f.name for f in fields(LocalTargetConfig)}, "local_target")
+    cfg = LocalTargetConfig(**t_raw)
+    declared = [name for name in ("name", "column", "threshold") if getattr(cfg, name) is not None]
+    if declared and len(declared) < 3:
+        raise ValueError(
+            "local_target needs name, column and threshold together (a threshold with no column cannot be "
+            f"tested, and a column with no name cannot be labelled); got only {declared}"
+        )
+    if cfg.threshold is not None and not _is_num(cfg.threshold):
+        raise ValueError(f"local_target.threshold must be a number, got {cfg.threshold!r}")
+    if cfg.comparison not in TARGET_COMPARISONS:
+        raise ValueError(
+            f"local_target.comparison must be 'ge' (reach the threshold) or 'le' (stay under it), "
+            f"got {cfg.comparison!r}"
+        )
+    for name in ("name", "column", "adopted_by", "units", "note"):
+        value = getattr(cfg, name)
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"local_target.{name} must be text, got {value!r}")
+        if isinstance(value, str) and name in ("name", "column") and not value.strip():
+            raise ValueError(f"local_target.{name} must not be empty")
+    return cfg
 
 
 def _parse_spectral_section(s_raw: dict) -> SpectralConfig:

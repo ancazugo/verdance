@@ -21,6 +21,9 @@ T3_METRICS = ("proximity", "visibility")
 RULE_FLAGS = (
     "meets_3", "meets_30", "meets_300", "meets_3_30_300",
     *(f"meets_3_{m}" for m in T3_METRICS), *(f"meets_3_30_300_{m}" for m in T3_METRICS),
+    # last, and deliberately outside the rule: a locally adopted vegetation
+    # target is published beside the three criteria, never as one of them
+    "meets_local_target",
 )
 # per-building number of rule criteria met (0-3), derived in the store from the flags;
 # criteria_met_<metric> counts the "3" of that metric instead of meets_3
@@ -233,6 +236,10 @@ def _rule_label(flag: str, t3_metric: str | None = None) -> str:
         "meets_3_30_300": "Meets 3-30-300" + (f" with 3 = {chosen}" if t3_metric in T3_METRIC_LABELS else ""),
         **{f"meets_3_{m}": f"Meets 3 ({lbl})" for m, lbl in T3_METRIC_LABELS.items()},
         **{f"meets_3_30_300_{m}": f"Meets 3-30-300 with 3 = {lbl}" for m, lbl in T3_METRIC_LABELS.items()},
+        # The target's own name lives in the parquet's `verdance_local_target`
+        # record, which a column label cannot carry; what the heading has to say
+        # is that this is not one of the three.
+        "meets_local_target": "Meets the local vegetation target",
     }[flag]
 
 
@@ -253,6 +260,10 @@ def _denominator_note(flag: str) -> str:
 
 
 def _rule_note(flag: str, t3_metric: str | None = None) -> str | None:
+    if flag == "meets_local_target":
+        return ("A target the study's own city adopted, not part of the 3-30-300 rule and not counted in "
+                "it. What it measures, its threshold and who adopted it are in the table's "
+                "`verdance_local_target` record.")
     if flag in ("meets_3", "meets_3_30_300") and t3_metric in T3_METRIC_LABELS:
         return _rule_note(f"{flag}_{t3_metric}")
     if flag.endswith("_visibility"):

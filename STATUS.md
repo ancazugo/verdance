@@ -3,18 +3,20 @@
 ## Current state
 
 - **0.4.0 is released and has a GitHub Release.** `v0.4.0` is tagged on `upstream` at `89c3c76`, PyPI serves `verdance 0.4.0`, and the release carries the changelog notes plus both artefacts. Every later `v*` tag is automatic.
-- `master` is synced with `upstream/master` at `28e914f`, which merged plan item 6 (PR #29). PRs #19–#29 are all merged.
-- `feat/plan-9-spectral` (item 9) is the working branch, off that `master`. Otherwise only `master` and `gh-pages` exist locally and on `origin`. The superseded release branch is kept as the local tag `archive/release-0.4.0-superseded` (`806ca9a`) and nowhere else — delete it once you are sure nothing on it is wanted.
+- `master` is synced with `upstream/master` at `b0f896b`, which merged plan item 9 (PR #30). PRs #19–#30 are all merged.
+- `feat/plan-7-validation` (item 7's apparatus) is the working branch, off that `master`. Otherwise only `master` and `gh-pages` exist locally and on `origin`. The superseded release branch is kept as the local tag `archive/release-0.4.0-superseded` (`806ca9a`) and nowhere else — delete it once you are sure nothing on it is wanted.
 - Docs are deployed; <https://sdgresearch.github.io/verdance/> serves 200.
-- The worldwide 3-30-300 review plan is at [docs/superpowers/plans/2026-11-28-global-3-30-300-review.md](docs/superpowers/plans/2026-11-28-global-3-30-300-review.md). Sections 1 to 6, 8 and 9 are done; only 7 (independent field validation) is left.
-- Local verification on this HPC: `pytest` 815 passed, `ruff check .` clean, `mkdocs build --strict` clean.
+- The worldwide 3-30-300 review plan is at [docs/superpowers/plans/2026-11-28-global-3-30-300-review.md](docs/superpowers/plans/2026-11-28-global-3-30-300-review.md). Sections 1 to 6, 8 and 9 are done. **Section 7's boxes stay open on purpose**: the apparatus is built (`verdance.assess`, `verdance sample`, `verdance assess`) and what remains is field observations, which no code can supply — see the dated note under section 7 and [docs/assessment.md](docs/assessment.md).
+- Local verification on this HPC: `pytest` 901 passed, `ruff check .` clean, `mkdocs build --strict` clean.
 
 ## What's broken / watch out for
 
 - **Nothing exercises the Overture reader.** `_read_overture` needs live S3, so neither the suite nor CI covers the `overturemaps` 2.x path — compatibility rests on a signature check against the 2.2.0 wheel.
+- **No study has been validated against field observations.** The assessment apparatus is tested against synthetic observations only; every published pass rate in this project is still unvalidated, and `verdance assess` without `--reference` says only how far the settings move it, not whether it is right.
 - **Nothing exercises the real Earth Engine Spectral path either.** The screening, compositing and counting code is tested against a numpy-backed stand-in for `ee`; `linkCollection` against the live Cloud Score+ collection, and eemont's index formulas, have never run here.
 - **`merge_output_csv` consolidates per-region CSVs for regions the manifest records as failed.** A region that succeeded once and failed on a retry keeps the earlier CSV, so its stale values enter the parquet. The rule flags now null themselves on a `failed` status, but the stale `tree_count_<N>m` and `park_distance_*` are still published, and they satisfy the unit-row guard. The fix is to filter consolidation by the manifest.
 - **`total_trees` undercounts a partially measured unit.** Where Tree_count ran finer than the merge and some sub-units failed, a unit whose finished sub-units had trees gets their partial sum with nothing marking it partial. The fabricated-zero case is fixed; this one needs the per-unit completeness column from plan item 1.
+- **A published pass rate is partly a choice.** On a 400-building fixture the combined rate ran from 3.8 % to 21.0 % across the eight setting combinations an ordinary run already publishes columns for. `verdance assess` reports the span; the per-building table carries only the canopy setting Merge was run with, so varying the "30" needs a second Merge run.
 - **Spectral screening changes published index values**, by design: an existing Spectral output was composited from unscreened pixels, so re-running a study will move its indices (measured on a fixture, NDBI from +0.011 to −0.25 for a pixel cloudy on one of two dates) and may report units as unknown where `clear_observations` falls below `min_observations`. `spectral.cloud_mask: none` reproduces the old numbers.
 - `viz/catalog.py` still sets `src.zero_fill` from CSV filenames regardless of `query_method`, so `verdance viz` zero-fills `sql` runs where Merge now leaves null — the dashboard contradicts the parquet. Its own follow-up.
 - A building whose `building_id` is null survives into `t3_300` but is dropped by `compute_compliance`'s overlay join, since SQL `NULL = NULL` is false. Pre-existing, and arguably right — a building with no identifier cannot be reported. No longer silent at the input end (`normalise_building_ids` counts the ids it had to null and says they will be dropped), but still silent at the join.
@@ -36,8 +38,8 @@
 
 ## Next steps
 
-1. **Plan items 1 to 6, 8 and 9 are done.** Items 1–6 and 8 are merged (PRs #19–#29); item 9 is on `feat/plan-9-spectral`, awaiting a PR into `sdgresearch/verdance`.
-2. Plan item 7, the last section: an independent held-out validation of all three decisions — sampling protocol, reserved cities, comparison against observed window views, interpreted imagery or lidar, and verified entrances, with false passes, false failures and uncertainty per city.
+1. **Plan items 1 to 6, 8 and 9 are done and merged (PRs #19–#30).** Item 7's apparatus is on `feat/plan-7-validation`, awaiting a PR into `sdgresearch/verdance`.
+2. Plan item 7's remaining half is research, not code: choose the strata, reserve whole cities before tuning anything, and collect the observations — window views, interpreted imagery or local lidar, walked routes to verified entrances. `verdance sample` writes the protocol and the empty sample file; `verdance assess` turns the filled-in file into the held-out assessment. Cambridge has the richest local data to start from, and a second Merge run under the alternative canopy setting would let the span cover the "30" too.
 3. Implement the T30 heightless-crown decision: mark the unit `incomplete` and record the share of crowns with no recorded height. Item 4's bounds machinery is the natural vehicle — a heightless crown is canopy of unknown eligibility.
 4. Give the Overture reader a test with a mocked `record_batch_reader` — nothing exercises that path today.
 5. Org-repo settings on `sdgresearch/verdance` are still unset: Pages source -> `gh-pages`, Actions write access, and a social preview image. `v0.3.0` has no GitHub Release and cannot be backfilled — it predates `CITATION.cff`, so the build job's citation gate fails on the missing file.
