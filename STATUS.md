@@ -7,7 +7,7 @@
 - Only `master` and `gh-pages` exist locally and on `origin`. The superseded release branch is kept as the local tag `archive/release-0.4.0-superseded` (`806ca9a`) and nowhere else — delete it once you are sure nothing on it is wanted.
 - Docs are deployed; <https://sdgresearch.github.io/verdance/> serves 200.
 - The worldwide 3-30-300 review plan is at [docs/superpowers/plans/2026-11-28-global-3-30-300-review.md](docs/superpowers/plans/2026-11-28-global-3-30-300-review.md). Section 1 is done — both bullets and its acceptance. The remaining eight sections and independent field validation are pending.
-- Local verification on this HPC: `pytest` 527 passed, `ruff check .` clean, `mkdocs build --strict` clean.
+- Local verification on this HPC: `pytest` 534 passed, `ruff check .` clean, `mkdocs build --strict` clean.
 
 ## What's broken / watch out for
 
@@ -27,8 +27,8 @@
 
 ## Next steps
 
-1. **Two branches are pushed and unmerged; open their PRs in this order.** `feat/plan-1-acceptance-fixture` (plan item 1's acceptance — the first end-to-end test of `process_data`), then `feat/plan-1-summary-counts` (item 1's second bullet: counts, denominator labelling, `merge_outcome.json`), which is stacked on it. The join rewrite merged as PR #19 (`a4e7df0`) and the fourth pass's leftovers as PR #20 (`0b7dd51`); both branches are rebased onto `0b7dd51`.
-2. Plan item 2: carry the full parent–child key through the unit CSVs and Merge joins, and validate one geographic assignment per building. Its first bullet *is* the deferred `building_id` normalisation, and its second (input fingerprints and cache compatibility) is the cache-version bump that normalisation needs — do them together.
+1. **Plan item 1 is merged** (PRs #19–#22). `feat/plan-2-parent-key` is pushed and unmerged: it is the first half of plan item 2's first bullet — sub-level outputs carry their parent code, so a `Ward 01` in two districts no longer averages across both. Open its PR.
+2. The rest of plan item 2. Still to do: the deferred `building_id` normalisation (the other half of the first bullet — Spark's join coercion makes `1` match `'1'`, `'01'` and `' 1 '` alike, and the fix must land at cache-build time), and the whole second bullet — identifying compatible results by boundary, input fingerprint, CRS, software version and effective parameters, which is the cache-version bump the normalisation needs. Do those two together; `heights/enrich.py`'s existing fingerprinting is the starting point the plan names.
 3. Implement the T30 heightless-crown decision: mark the unit `incomplete` and record the share of crowns with no recorded height.
 4. Give the Overture reader a test with a mocked `record_batch_reader` — nothing exercises that path today.
 5. Org-repo settings on `sdgresearch/verdance` are still unset: Pages source -> `gh-pages`, Actions write access, and a social preview image. `v0.3.0` has no GitHub Release and cannot be backfilled — it predates `CITATION.cff`, so the build job's citation gate fails on the missing file.

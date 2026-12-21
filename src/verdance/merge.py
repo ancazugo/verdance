@@ -205,11 +205,50 @@ def read_parquet_files(
 
 
 def _sub_to_geo_join(geo_level: str, sub_geo_level: str) -> str:
-    """SQL fragment joining a sub_geo_level table alias `t` up to geo_level via boundaries."""
+    """SQL fragment joining a sub_geo_level table alias `t` up to geo_level via boundaries.
+
+    Correct only where a sub_geo_level code identifies its unit on its own. Where
+    it does not — two districts that both have a `Ward 01` — the lookup returns
+    both parents and multiplies the row. Prefer `_sub_level_parent`, which uses
+    the table's own parent code when the module recorded one.
+    """
     return f"""
     LEFT JOIN (SELECT DISTINCT {sub_geo_level}, {geo_level} FROM boundaries) b
     ON t.{sub_geo_level} = b.{sub_geo_level}
     """
+
+
+_PARENT_KEY_WARNED: set[tuple[str, str]] = set()
+
+
+def _sub_level_parent(sedona: SparkSession, table: str, geo_level: str, sub_geo_level: str) -> tuple[str, str]:
+    """`(parent_expr, join_sql)` for rolling a sub_geo_level `table` up to geo_level.
+
+    A sub-level code is unique only within its parent. Two districts that each
+    have a `Ward 01` are ordinary in census hierarchies, and looking the parent
+    up through `boundaries` by the child code alone then matches both: the
+    measured 10 % of one district's Ward 01 and the 60 % of the other's are
+    joined to both districts, and each reports 35 % — not merely wrong but
+    identically wrong for both, so nothing in the output looks out of place.
+
+    T30, Tree_count and Spectral loop over a parent code and write one CSV per
+    parent, so they know the parent; they now record it as a column, and this
+    returns it. A table written before that lands has only the child code, and
+    the lookup is the best that can be done with it — so the fallback stays,
+    with a warning naming the table, because a silently halved canopy figure is
+    worse than a noisy one.
+    """
+    cols = {c.lower() for c in sedona.table(table).columns}
+    if geo_level.lower() in cols:
+        return f"t.{geo_level}", ""
+    if (table, geo_level) not in _PARENT_KEY_WARNED:
+        _PARENT_KEY_WARNED.add((table, geo_level))
+        logger.warning(
+            f"{table} carries no {geo_level} column, so its {sub_geo_level} codes are matched to a parent "
+            f"through boundaries. Any {sub_geo_level} code used in more than one {geo_level} will be counted "
+            f"in each of them. Re-run that module to record the parent code."
+        )
+    return f"b.{geo_level}", _sub_to_geo_join(geo_level, sub_geo_level)
 
 
 def aggregate_t30(sedona: SparkSession, geo_level: str, sub_geo_level: str) -> DataFrame:
@@ -226,16 +265,17 @@ def aggregate_t30(sedona: SparkSession, geo_level: str, sub_geo_level: str) -> D
         GROUP BY {geo_level}
         """
     else:
+        parent, join = _sub_level_parent(sedona, "t30", geo_level, sub_geo_level)
         query = f"""
-        SELECT b.{geo_level},
+        SELECT {parent} AS {geo_level},
         ROUND(
             SUM(CASE WHEN t.canopy_cover IS NOT NULL THEN t.canopy_cover * t.total_pixels END)
             / NULLIF(SUM(CASE WHEN t.canopy_cover IS NOT NULL THEN t.total_pixels END), 0),
             2
         ) AS canopy_cover
         FROM t30 t
-        {_sub_to_geo_join(geo_level, sub_geo_level)}
-        GROUP BY b.{geo_level}
+        {join}
+        GROUP BY {parent}
         """
     t30_agg = sedona.sql(query)
     t30_agg.createOrReplaceTempView("t30_agg")
@@ -247,11 +287,12 @@ def aggregate_tree_count(sedona: SparkSession, geo_level: str, sub_geo_level: st
     if geo_level == sub_geo_level:
         query = f"SELECT {geo_level}, SUM(tree_count) AS total_trees FROM tree_count GROUP BY {geo_level}"
     else:
+        parent, join = _sub_level_parent(sedona, "tree_count", geo_level, sub_geo_level)
         query = f"""
-        SELECT b.{geo_level}, SUM(t.tree_count) AS total_trees
+        SELECT {parent} AS {geo_level}, SUM(t.tree_count) AS total_trees
         FROM tree_count t
-        {_sub_to_geo_join(geo_level, sub_geo_level)}
-        GROUP BY b.{geo_level}
+        {join}
+        GROUP BY {parent}
         """
     tree_count_agg = sedona.sql(query)
     tree_count_agg.createOrReplaceTempView("tree_count_agg")
@@ -725,7 +766,19 @@ def compute_compliance(
     if rule_t30_buffer is None:
         canopy_col = "canopy_cover"
         canopy_sel = ", c.canopy_cover"
-        canopy_join = f"LEFT JOIN t30 c ON o.{sub_geo_level} = c.{sub_geo_level}"
+        # The building's own unit, matched on the full parent-child key where
+        # T30 recorded its parent. On the child code alone a building in D1's
+        # Ward 01 also matches D2's Ward 01 row, which both duplicates the
+        # building and can hand it the wrong district's canopy; the
+        # `SELECT DISTINCT` below collapsed the duplicate rows but could not
+        # choose between two different canopy values.
+        canopy_keys = [sub_geo_level]
+        if geo_level != sub_geo_level and geo_level.lower() in {
+            c.lower() for c in sedona.table("t30").columns
+        }:
+            canopy_keys.append(geo_level)
+        canopy_on = " AND ".join(f"o.{k} = c.{k}" for k in canopy_keys)
+        canopy_join = f"LEFT JOIN t30 c ON {canopy_on}"
     else:
         if rule_t30_buffer not in t30_buildings_buffers:
             raise FileNotFoundError(
@@ -937,11 +990,12 @@ def merge_t30_and_spectral(sedona: SparkSession, geo_level: str, sub_geo_level: 
             f"SELECT t.{geo_level}, {avg_cols} FROM spectral t GROUP BY t.{geo_level}"
         ).createOrReplaceTempView("spectral_agg")
     else:
+        parent, join = _sub_level_parent(sedona, "spectral", geo_level, sub_geo_level)
         sedona.sql(f"""
-        SELECT b.{geo_level}, {avg_cols}
+        SELECT {parent} AS {geo_level}, {avg_cols}
         FROM spectral t
-        {_sub_to_geo_join(geo_level, sub_geo_level)}
-        GROUP BY b.{geo_level}
+        {join}
+        GROUP BY {parent}
         """).createOrReplaceTempView("spectral_agg")
 
     sel = ", ".join(f"s.{c}" for c in index_cols)
