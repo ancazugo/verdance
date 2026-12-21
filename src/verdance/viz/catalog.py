@@ -27,8 +27,14 @@ RULE_FLAGS = (
 CRITERIA_MET = "criteria_met"
 # how the rule's "3" reads for each metric
 T3_METRIC_LABELS = {"proximity": "trees nearby", "visibility": "trees in view"}
-# columns that are bookkeeping, not metrics
-_SKIP_COLUMNS = {"total_pixels", "tree_pixels", "area", "geometry", "closest_park_access_id", "closest_park_site_id"}
+# columns that are bookkeeping, not metrics — the canopy areas in m² among them:
+# they are what the cover percentage is computed from and what an audit reads,
+# not another thing to map
+_SKIP_COLUMNS = {
+    "total_pixels", "tree_pixels", "area", "geometry",
+    "canopy_area_m2", "canopy_modelled_m2",
+    "closest_park_access_id", "closest_park_site_id",
+}
 
 
 @dataclass(frozen=True)

@@ -165,6 +165,10 @@ def load_config(path: str | Path) -> VerdanceConfig:
             census_boundaries=data_raw["census_boundaries"],
             road_nodes=data_raw.get("road_nodes"),
             trees_dir=data_raw.get("trees_dir"),
+            tree_survey_extent=data_raw.get("tree_survey_extent"),
+            tree_survey_includes_private=_parse_optional_bool(
+                data_raw.get("tree_survey_includes_private"), "data.tree_survey_includes_private"
+            ),
             chm_tiles_dir=data_raw.get("chm_tiles_dir"),
             chm_pattern=data_raw.get("chm_pattern") or "*.tif",
             chm_overlap=_parse_chm_overlap(data_raw.get("chm_overlap")),
@@ -369,6 +373,17 @@ def _level_mapping(columns_raw: dict, key: str) -> dict[str, str]:
     if unknown:
         raise ValueError(f"columns.{key} has levels not in columns.geo_levels: {sorted(unknown)}")
     return dict(value)
+
+
+def _parse_optional_bool(value, name: str) -> bool | None:
+    """A declared yes/no, or None for "the study has not said" — never a guess."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in {"true", "false", "yes", "no"}:
+        return value.strip().lower() in {"true", "yes"}
+    raise ValueError(f"{name} must be true or false (or left unset), got {value!r}")
 
 
 def _parse_chm_overlap(value) -> str:

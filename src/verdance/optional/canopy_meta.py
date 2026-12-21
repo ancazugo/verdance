@@ -10,6 +10,7 @@ as an already-binary tile, t30_buildings.get_canopy_cover_buildings_raster.
 """
 
 import hashlib
+import json
 from pathlib import Path
 
 import geopandas as gpd
@@ -85,5 +86,18 @@ def meta_binary_canopy(
     if cache_path is not None:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         write_raster(da, cache_path)
+        # Beside the mask, what it was made from. The imagery dates are a
+        # property of the tiles that covered this area and of nothing else, so
+        # without a sidecar they live only in this run's log — and a published
+        # canopy figure cannot say what year it describes.
+        (cache_path.with_suffix(".provenance.json")).write_text(
+            json.dumps({
+                "source": "meta_chm",
+                "release": version,
+                "height_band_m": [low_threshold, high_threshold],
+                "imagery_dates": list(dates) if dates else None,
+                "tiles": sorted(Path(x).name for x in paths),
+            }, indent=2)
+        )
 
     return da

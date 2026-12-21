@@ -110,6 +110,17 @@ class DataPaths:
     """Single vector/parquet file or directory of segmented tree crowns — written by
     `Trees`, read by `T3`, `Tree_count`, `Visibility`, and as a fallback by `T30` /
     `T30_buildings` when no CHM source is configured."""
+    tree_survey_extent: str | None = None
+    """Polygon file bounding what the tree inventory actually covers. A street-tree
+    survey covers the highway, not the city: without this, every unit is assumed to be
+    fully surveyed, so a unit the survey barely touches reports the cover of the strip
+    that was surveyed as if it were the whole unit's. With it, T30 publishes the
+    observed area beside the eligible one and bounds the whole-unit share."""
+    tree_survey_includes_private: bool | None = None
+    """Whether the inventory represents trees on private land. `None` (the default)
+    means the study has not said — which is recorded as not-said rather than read as
+    either answer, since a public-realm-only survey understates canopy wherever gardens
+    hold most of it."""
     chm_tiles_dir: str | None = None
     """Directory of canopy height model tiles. Suits survey tiles; globally-tiled
     models belong in `meta_chm`, which reads only the boundary window."""

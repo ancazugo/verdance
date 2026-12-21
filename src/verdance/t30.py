@@ -21,6 +21,14 @@ from loguru import logger
 from pyspark.sql.session import SparkSession
 
 from .config.schema import VerdanceConfig
+from .utils.canopy import (
+    AREA_COLUMNS,
+    BOUND_COLUMNS,
+    crown_geometries,
+    load_survey_extent,
+    observed_area,
+    with_coverage_bounds,
+)
 from .utils.data_processing import (
     get_sub_geo_boundaries,
     find_overlapping_rasters,
@@ -140,7 +148,15 @@ def get_canopy_cover_raster(subgeo_gdf: gpd.GeoDataFrame, binary_chm_xr: xr.Data
     fraction of canopy sub-pixels for a coarsened GEE download. Cover is the
     mean fraction over valid pixels (pixel centres inside the unit). Nodata
     (NaN) pixels are excluded from both numerator and denominator;
-    total_pixels is the number of valid pixels per unit.
+    total_pixels is the number of valid pixels per unit, and
+    `canopy_area_m2` the observed canopy in square metres.
+
+    A pixel belongs to the unit containing its **centre** — `rasterstats`
+    credits a pixel to one unit — where T30_buildings counts every pixel
+    touching a buffer. Both conventions are recorded in
+    `utils.canopy.PIXEL_EDGE_CONVENTION`: at 1 m they differ by less than the
+    boundary itself is accurate to, but a crown lying on a unit boundary is
+    split between units here and credited whole to both buffers there.
     """
     logger.debug("Calculating canopy cover from raster")
 
@@ -153,58 +169,82 @@ def get_canopy_cover_raster(subgeo_gdf: gpd.GeoDataFrame, binary_chm_xr: xr.Data
     )
     canopy = [z["sum"] or 0 for z in zs]
     valid = [z["count"] or 0 for z in zs]
+    xres, yres = binary_chm_xr.rio.resolution()
+    pixel_area = abs(xres * yres)
     subgeo_gdf = subgeo_gdf.copy()
     subgeo_gdf["canopy_cover"] = [
         round(100 * c / t, 3) if t else np.nan for c, t in zip(canopy, valid)
     ]
+    subgeo_gdf["canopy_area_m2"] = [round(c * pixel_area, 3) for c in canopy]
+    # Nothing is assumed on the raster path: a canopy pixel was observed as one
+    subgeo_gdf["canopy_modelled_m2"] = 0.0
+    # What the raster actually saw, against what the unit is: nodata is not canopy
+    # and not bare ground, and the difference is what the bounds are made of.
+    subgeo_gdf["observed_area_m2"] = [round(v * pixel_area, 3) for v in valid]
+    subgeo_gdf["eligible_area_m2"] = subgeo_gdf.geometry.area.round(3)
     subgeo_gdf["total_pixels"] = valid
-    return subgeo_gdf
+    return with_coverage_bounds(subgeo_gdf)
 
 
-def get_canopy_cover_vector(subgeo_gdf: gpd.GeoDataFrame, trees_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
-    """
-    Vector-based canopy cover: canopy area inside each census unit / unit area.
+def get_canopy_cover_vector(
+    subgeo_gdf: gpd.GeoDataFrame,
+    trees_gdf: gpd.GeoDataFrame,
+    survey_extent: gpd.GeoDataFrame | None = None,
+) -> gpd.GeoDataFrame:
+    """Vector-based canopy cover: canopy area inside each census unit / unit area.
 
-    Polygon crowns are clipped to each unit and unioned per unit, so a crown
-    straddling two units contributes only its own part to each, and
-    overlapping crowns are not double-counted. Point trees (no crown geometry)
-    fall back to their stored `tree_area`, credited to the unit containing the
-    point — their overlaps cannot be resolved. `total_pixels` holds the unit
-    area in m² (1 m² ≈ one pixel) so the Merge step can area-weight its
-    aggregation, consistent with the raster path.
+    Every tree becomes a crown polygon first — a mapped crown as it stands, a
+    point as a disc of its recorded area (see `utils.canopy.crown_geometries`)
+    — and the crowns are then clipped to each unit and unioned per unit. A
+    crown straddling two units therefore contributes only its own part to each,
+    overlapping crowns are not double-counted, and the canopy credited to a
+    unit cannot exceed the unit: before the discs, two 60 m² point records in a
+    100 m² unit reported 120 % cover.
+
+    Alongside the cover, `canopy_area_m2` is the measured canopy and
+    `canopy_modelled_m2` the part of it coming from modelled discs — the share
+    of the answer that rests on the point assumption rather than on a surveyed
+    crown. Where a disc overlaps a mapped crown the overlap is counted in
+    both, so the modelled figure is an upper bound on what the assumption
+    contributed. `total_pixels` holds the unit area in m² (1 m² ≈ one pixel)
+    so the Merge step can area-weight its aggregation, consistent with the
+    raster path.
     """
     logger.debug("Calculating canopy cover from tree vectors")
 
     subgeo_gdf = subgeo_gdf.copy()
     unit_areas = subgeo_gdf.geometry.area
     units = subgeo_gdf[["geometry"]].reset_index(names="_idx")
-    trees_gdf = trees_gdf[trees_gdf.geometry.notna() & ~trees_gdf.geometry.is_empty]
 
-    is_poly = trees_gdf.geometry.geom_type.isin(["Polygon", "MultiPolygon"])
     canopy_area = pd.Series(0.0, index=subgeo_gdf.index)
+    modelled_area = pd.Series(0.0, index=subgeo_gdf.index)
 
-    crowns = trees_gdf.loc[is_poly, ["geometry"]]
+    crowns = crown_geometries(trees_gdf)
     if not crowns.empty:
         pieces = gpd.overlay(crowns, units, how="intersection", keep_geom_type=True)
         if not pieces.empty:
-            per_unit = pieces.groupby("_idx").geometry.agg(lambda g: shapely.union_all(g.values).area)
-            canopy_area = canopy_area.add(per_unit, fill_value=0)
+            def _union_area(group):
+                return shapely.union_all(group.values).area
 
-    points = trees_gdf.loc[~is_poly]
-    if not points.empty:
-        if "tree_area" not in points.columns:
-            raise ValueError(
-                "Non-polygon trees need a tree_area column (columns.tree_area_col) to compute canopy cover"
-            )
-        # `intersects` + drop_duplicates on point index keeps points lying exactly on shared unit edges
-        hits = gpd.sjoin(points[["tree_area", "geometry"]], units, predicate="intersects")
-        hits = hits[~hits.index.duplicated(keep="first")]
-        canopy_area = canopy_area.add(hits.groupby("_idx")["tree_area"].sum(), fill_value=0)
+            canopy_area = canopy_area.add(pieces.groupby("_idx").geometry.agg(_union_area), fill_value=0)
+            modelled = pieces[pieces["crown_modelled"]]
+            if not modelled.empty:
+                modelled_area = modelled_area.add(
+                    modelled.groupby("_idx").geometry.agg(_union_area), fill_value=0
+                )
 
-    valid_area = unit_areas.where(unit_areas > 0)
-    subgeo_gdf["canopy_cover"] = (canopy_area.reindex(subgeo_gdf.index).fillna(0) / valid_area * 100).round(3)
+    canopy_area = canopy_area.reindex(subgeo_gdf.index).fillna(0)
+    modelled_area = modelled_area.reindex(subgeo_gdf.index).fillna(0)
+    surveyed = observed_area(subgeo_gdf, survey_extent)
+    subgeo_gdf["canopy_area_m2"] = canopy_area.round(3)
+    subgeo_gdf["canopy_modelled_m2"] = modelled_area.round(3)
+    subgeo_gdf["observed_area_m2"] = surveyed.round(3)
+    subgeo_gdf["eligible_area_m2"] = unit_areas.round(3)
+    # Cover is over what was surveyed, not over the whole unit: a street-tree
+    # survey that touches a corner of a unit says nothing about the rest of it.
+    subgeo_gdf["canopy_cover"] = (canopy_area / surveyed.where(surveyed > 0) * 100).round(3)
     subgeo_gdf["total_pixels"] = unit_areas.fillna(0).round().astype(int)
-    return subgeo_gdf
+    return with_coverage_bounds(subgeo_gdf)
 
 
 def process_geo_code(
@@ -225,8 +265,9 @@ def process_geo_code(
     (cfg.data.chm_tiles_dir) > the Meta/WRI CHM from AWS (cfg.data.meta_chm,
     v1 or v2) > a GEE canopy-height asset binarised server-side and
     downloaded at gee_scale metres (cfg.data.canopy_height_ee_path) > tree
-    polygon areas (cfg.data.trees_dir). Writes `T30_<geo_code>.csv` with
-    columns <sub_geo_level>, canopy_cover, total_pixels. Returns the
+    polygon areas (cfg.data.trees_dir). Writes `T30_<geo_code>.csv` with columns <sub_geo_level>, canopy_cover,
+    canopy_area_m2, canopy_modelled_m2 (the part of the canopy modelled from
+    point records) and total_pixels. Returns the
     DataFrame, the cached CSV when overwrite is False, or None on error.
     """
     start_time = time.time()
@@ -269,7 +310,9 @@ def process_geo_code(
             if "tree_height" in trees_gdf.columns:
                 h = pd.to_numeric(trees_gdf["tree_height"], errors="coerce")
                 trees_gdf = trees_gdf[(h >= low_threshold) & (h <= high_threshold)]
-            geo_canopy_cover_df = get_canopy_cover_vector(geo_boundary_gdf, trees_gdf)
+            geo_canopy_cover_df = get_canopy_cover_vector(
+                geo_boundary_gdf, trees_gdf, survey_extent=load_survey_extent(cfg)
+            )
 
         else:
             raise ValueError(
@@ -277,7 +320,9 @@ def process_geo_code(
                 "canopy_height_ee_path, or trees_dir to compute T30"
             )
 
-        geo_canopy_cover_df = geo_canopy_cover_df[[sub_geo_level, "canopy_cover", "total_pixels"]]
+        geo_canopy_cover_df = geo_canopy_cover_df[
+            [sub_geo_level, "canopy_cover", *AREA_COLUMNS, *BOUND_COLUMNS, "total_pixels"]
+        ]
         geo_canopy_cover_df = with_parent_code(geo_canopy_cover_df, geo_level, geo_code, sub_geo_level)
         write_csv_atomic(geo_canopy_cover_df, out_path)
 

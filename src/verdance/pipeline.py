@@ -2,6 +2,7 @@
 Data loading and setup pipeline. All paths and column names come from VerdanceConfig.
 """
 
+import json
 import os
 import threading
 from pathlib import Path
@@ -14,6 +15,7 @@ from pyspark.sql.session import SparkSession
 from .config.schema import VerdanceConfig, building_source, is_open_buildings, is_osm, is_overture
 from .dggs import get_system
 from .utils.cache import cache_dir_for
+from .utils.canopy import PIXEL_EDGE_CONVENTION, POINT_CROWN_MODEL
 from .utils import provenance as prov
 from .utils.data_processing import normalise_building_ids
 from .utils import run_status as prov_access
@@ -717,6 +719,90 @@ def park_eligibility(cfg: VerdanceConfig) -> dict:
         "public_access_evidence": access,
         "quality_assessed": False,
     }
+
+
+def canopy_provenance(
+    cfg: VerdanceConfig,
+    *,
+    process: str,
+    params: dict | None = None,
+    sub_geo_level: str | None = None,
+    buffer: float | None = None,
+) -> dict:
+    """What the canopy figure was measured from, and over what neighbourhood.
+
+    Two cities' canopy percentages are only comparable if they answered the same
+    question, and four things decide it — none of which the number itself
+    carries:
+
+    - `source` / `release` — the canopy data. The same city reads 7.63 % under
+      Meta CHM v1 and 12.78 % under v2, so the release is part of the figure.
+    - `height_band_m` — what counted as a tree. Read from the module's own run
+      manifest, so it is the band that actually ran rather than the one the
+      config holds now.
+    - `pixel_size_m` — the sampling the cover was counted at, where the run
+      chose it (`--gee_scale`); null where it is the source's native grid.
+    - `neighbourhood` — what "neighbourhood" meant: a census unit at a named
+      level, or a buffer of a given radius around each footprint.
+
+    `imagery_dates` comes from the sidecar written beside a cached Meta mask;
+    it is the range across the tiles that covered the area, and null when the
+    source does not declare dates. A vector inventory adds the point-crown
+    assumption, the survey extent it was declared to cover, and whether private
+    trees are represented — `None` there meaning the study has not said, which
+    is recorded as not-said rather than read as a no.
+    """
+    data = cfg.data
+    params = params or {}
+    if data.chm_tiles_dir:
+        source, release = "chm_tiles", None
+    elif data.meta_chm:
+        source, release = "meta_chm", data.meta_chm
+    elif data.canopy_height_ee_path:
+        source, release = "gee_asset", data.canopy_height_ee_path
+    elif data.trees_dir:
+        source, release = "tree_polygons", None
+    else:
+        source, release = None, None
+
+    band = [params.get("low_threshold"), params.get("high_threshold")]
+    record = {
+        "source": source,
+        "release": release,
+        "height_band_m": band if any(v is not None for v in band) else None,
+        "pixel_size_m": params.get("gee_scale") if source == "gee_asset" else None,
+        "imagery_dates": _canopy_imagery_dates(cfg),
+        "neighbourhood": (
+            {"definition": "building buffer", "buffer_m": buffer}
+            if buffer is not None
+            else {"definition": "census unit", "level": sub_geo_level}
+        ),
+        "pixel_edge_convention": PIXEL_EDGE_CONVENTION.get(process),
+        "crowns_clipped_and_unioned": True,
+    }
+    if source == "tree_polygons":
+        record |= {
+            "point_crown_model": POINT_CROWN_MODEL,
+            "survey_extent": data.tree_survey_extent,
+            "survey_includes_private": data.tree_survey_includes_private,
+        }
+    return record
+
+
+def _canopy_imagery_dates(cfg: VerdanceConfig) -> list[str] | None:
+    """The imagery date range across the cached Meta masks of this study, if any."""
+    cache = Path(cfg.output.base_dir) / "database" / "meta_canopy"
+    if not cache.exists():
+        return None
+    dates: list[str] = []
+    for sidecar in sorted(cache.glob("*.provenance.json")):
+        try:
+            recorded = json.loads(sidecar.read_text()).get("imagery_dates")
+        except (OSError, ValueError):
+            continue
+        if recorded:
+            dates += [d for d in recorded if d]
+    return [min(dates), max(dates)] if dates else None
 
 
 def _filter_parks(parks_sites_gdf: gpd.GeoDataFrame, cfg: VerdanceConfig) -> gpd.GeoDataFrame:

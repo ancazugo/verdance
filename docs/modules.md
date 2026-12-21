@@ -122,9 +122,77 @@ T30 and T30_buildings pick their canopy source by what's configured, in priority
    ```
 
    Downloaded rasters are cached under `<base_dir>/database/gee_canopy/`, named by geo code, height band and scale. At the native 1 m scale large regions can be slow — use `--gee_scale 10` to trade detail for speed: the mask is binarised at the native 1 m and averaged to canopy fraction per 10 m pixel server-side, so cover estimates stay consistent with 1 m runs.
-4. **Tree polygons** (`trees_dir`) — canopy cover as the area of the union of crowns clipped to each unit / unit area (a crown straddling two units counts only its own part in each; overlapping crowns are not double-counted); used when no raster or GEE source is set. Point trees fall back to their `tree_area` attribute.
+4. **Tree polygons** (`trees_dir`) — canopy cover as the area of the union of crowns clipped to each unit / unit area; used when no raster or GEE source is set. A point tree is given a crown first, from its `tree_area` — see [What the canopy area is](#what-the-canopy-area-is-t30-t30_buildings).
 
 Where T30 reports canopy per sub-geo unit, `T30_buildings` reports it per building, within `--buffer` metres of each footprint (`--buffer 0` for the footprint alone). Raster sources run distributed through Sedona (`RS_TileExplode` + `RS_ZonalStats`), so large CHM tile sets scale across Spark workers; the vector source uses an `ST_Intersection` area ratio. CHM nodata pixels are excluded from `total_pixels` in both modules. Where CHM tiles overlap (e.g. several survey years), `data.chm_overlap` decides which heights are used — `latest` (default; the last path in sorted order, i.e. the latest year for `<dir>/<year>/` layouts) or `max` (per-pixel maximum) — in T30, T30_buildings and Trees alike; T30_buildings first composites overlapping tiles into non-overlapping chunks under the CHM cache, since it sums pixel counts per tile. One difference to keep in mind: T30_buildings counts every pixel *touching* a buffer while T30 counts pixels whose *centre* falls in the unit. CHM tiles are searched recursively under `chm_tiles_dir`, matching `data.chm_pattern` (default `*.tif`); Defra VOM hillshades (`VOM_HS_*`, stored beside every height tile) are always skipped. In `Merge`, per-building canopy is averaged up to the geo level as `building_canopy_cover_<buffer>m` (included automatically when T30_buildings output exists).
+
+## What the canopy area is (T30, T30_buildings)
+
+Canopy cover is a share of ground, so the canopy it is measured from has to be an area that exists. Both modules therefore clip and union before they divide: crowns are cut to the unit or buffer, and the union of the pieces is taken, so a crown straddling a boundary contributes only its own part to each side, two records of the same overlapping canopy are counted once, and the canopy credited to an area can never exceed it.
+
+### A point is not a crown
+
+An inventory often records a trunk position and a crown area rather than a crown. Adding those areas up is not a measurement: before this was fixed, **two 60 m² point records in a 100 m² unit reported 120 % cover**, and in building buffers a single point among the crowns switched the whole calculation to summing recorded areas — a 20 m crown overlapping a 10 m buffer by a quarter went from 25 % to **129.7 %**.
+
+Each point is now given a crown: a circle of the recorded `tree_area`, centred on the trunk, discretised as a 64-sided polygon whose area is exactly the recorded figure. The same clip-and-union arithmetic then runs over mapped and modelled crowns alike, and one point in a polygon inventory no longer changes how the polygons are treated.
+
+The circle is an assumption, and it is reported as one. Beside `canopy_area_m2` — the measured canopy in square metres — every row carries `canopy_modelled_m2`, the part of that canopy coming from discs. A unit whose canopy is mostly modelled is a different measurement from one resting on surveyed crowns, and the cover percentage alone does not say which it is. Where a disc overlaps a mapped crown the overlap counts in both figures, so the modelled number is an upper bound on what the assumption contributed. On a raster source nothing is modelled and the column is 0: a canopy pixel was observed as one.
+
+A point with no positive `tree_area` gets no crown, since there is nothing to model it from, and the run says how many it dropped.
+
+### How much of the area was observed
+
+Cover is reported over the ground that was actually observed, which is the only honest reading of it — and not the number the 30 % criterion asks about. A unit a fifth observed with canopy over half of what was observed observes 50 % cover; its whole-unit share is anywhere from 10 % (the unobserved four fifths hold nothing) to 90 % (they are all canopy). Published as "50 %" the unit passes the criterion, and the run established nothing of the sort.
+
+Every canopy row therefore carries four areas and the two ends they allow:
+
+| Column | What it is |
+|---|---|
+| `canopy_area_m2` | the canopy measured, after clipping and unioning |
+| `canopy_modelled_m2` | the part of it modelled from point records |
+| `observed_area_m2` | the area the source actually saw: valid (non-nodata) pixels, or the surveyed extent |
+| `eligible_area_m2` | the area in question — the unit, or the buffer |
+| `canopy_cover_min` | the whole-area share if none of the unobserved ground is canopy |
+| `canopy_cover_max` | the whole-area share if all of it is |
+
+Where the whole area was observed both bounds equal the observed cover, so a fully surveyed study reads exactly as it did before — including a treeless unit, which reports 0 % with both bounds at 0 rather than becoming unknown. Where the bounds straddle 30 %, `meets_30` is left **unknown** and `t30_status` becomes `incomplete`, with `t30_evidence` naming the two ends and the share of the area behind them. The percentages in the unit table then carry it in `unknown_meets_30`, as any other unmeasured criterion does.
+
+Rolling up to a coarser geography re-derives the bounds from the summed areas rather than averaging them — a district is not the mean of its wards' uncertainty — and weights the cover by `observed_area_m2`, so a ward surveyed down one street does not speak for the ground nobody looked at.
+
+#### Declaring what a tree inventory covers
+
+A raster says what it did not see: nodata. A vector inventory does not, so without a declaration every unit is taken to be fully surveyed — which is what the vector path has always assumed, and is wrong for the common case of a street-tree register covering the highway and nothing else. Two optional keys say otherwise:
+
+```yaml
+data:
+  trees_dir: trees/
+  tree_survey_extent: highway_boundary.gpkg   # what the survey covers
+  tree_survey_includes_private: false         # whether garden trees are in it
+```
+
+`tree_survey_extent` bounds `observed_area_m2` to the unit's intersection with it; canopy *outside* it is still measured, since the extent says what was looked at, not what may be counted. `tree_survey_includes_private` is recorded, not used: a public-realm-only survey understates canopy wherever gardens hold most of it, and left unset the record says the study has not said rather than reading it as a no. The guess verdance declines to make is the tempting one — deriving the extent from the trees' own convex hull would call a gap in the survey a gap in the canopy, or the reverse, with nothing to say which.
+
+### What the figure was measured from
+
+Two cities' canopy percentages are comparable only if they answered the same question, and the number carries none of that. The compliance and unit parquets hold a `verdance_canopy` record:
+
+- `source` / `release` — the canopy data. The same Cambridge square reads 7.63 % under Meta CHM v1 and 12.78 % under v2, so the release is part of the figure.
+- `height_band_m` — what counted as a tree, read from the module's own run manifest rather than from the config in hand, which may have moved since.
+- `pixel_size_m` — the sampling the cover was counted at where the run chose it (`--gee_scale`); null where it is the source's native grid.
+- `imagery_dates` — the range across the tiles covering the area, from the sidecar written beside each cached Meta mask; null where the source declares no dates.
+- `neighbourhood` — what "neighbourhood" meant: a census unit at a named level, or a buffer of a given radius around each footprint.
+- `pixel_edge_convention`, `crowns_clipped_and_unioned`, and for a vector inventory `point_crown_model`, `survey_extent` and `survey_includes_private`.
+
+### Which pixels belong to which unit
+
+The two modules count raster pixels by different rules, and both are recorded in `utils.canopy.PIXEL_EDGE_CONVENTION`:
+
+| Module | Convention |
+|---|---|
+| T30 | a pixel belongs to the unit containing its **centre** — counted once, for one unit |
+| T30_buildings | every pixel **touching** the buffer counts, so a pixel can serve several buildings |
+
+The difference is deliberate: units tile the city and must not double-count, where buffers overlap by design. On a 20 m crown centred on a unit boundary, the two paths agree — the vector path clips it to 200 m² a side, and at 1 m the pixel centres fall the same way — but they would not agree on a grid offset by half a pixel, which is why the convention is written down rather than inferred. At 1 m the discrepancy is smaller than the boundary itself is accurate to; at 10 m (`--gee_scale 10`) it is not, and a unit smaller than a few pixels should be read with that in mind.
 
 ## Tree segmentation (Trees)
 
