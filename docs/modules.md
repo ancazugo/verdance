@@ -10,7 +10,7 @@
 | `Tree_count` | Total tree count per sub-geo unit, each tree counted once in the unit containing its centroid (no size filter, unlike T3) | sub-geo code, `tree_count` |
 | `Heights` | A height for every building footprint from an ordered chain of sources (footprint attributes, GlobalBuildingAtlas, UT-GLOBUS, Open Buildings 2.5D Temporal, GHS-BUILT-H, local files) | `database/building_heights_<key>.parquet`: `building_id`, `building_height`, `height_source`, `height_quality`, `height_res_m` |
 | `Visibility` *(optional)* | Trees within `--buffer` metres that can be seen from some window of each building, with buildings and trees blocking the view | `building_id`, `visible_trees`, `visible_trees_ground`, `candidate_trees`, `n_floors`, `building_height`, `height_source`, sub-geo code |
-| `Spectral` *(optional)* | Spectral indices (NDVI, NDWI, …) per sub-geo unit via Google Earth Engine: a per-pixel temporal composite over the date range (`--composite max`, the default, or `median`), then the spatial median over each unit | sub-geo code, one column per index |
+| `Spectral` *(optional)* | Spectral indices (NDVI, NDWI, …) per sub-geo unit via Google Earth Engine: a per-pixel temporal composite of the observations screened clear of cloud and shadow (`--composite max`, the default, or `median`), then the spatial median over each unit | sub-geo code, one column per index, `clear_observations` |
 | `Merge` | Evaluates the 3-30-300 rule per building and consolidates all module outputs into `database/T3_30_300_buildings.parquet` and `database/T3_30_300_spectral.parquet` | one row per building and one row per geo unit (see [Merge](#merge-and-the-3-30-300-rule)) |
 
 
@@ -48,7 +48,7 @@ Useful options:
 - `--vis_engine raster|vector` — Visibility engine (default `visibility.engine`, i.e. `raster`; see [Tree visibility](#tree-visibility-visibility-optional))
 - `--low_threshold` / `--high_threshold` — canopy-height band in metres for T30/T30_buildings binarisation (default 3–60)
 - `--gee_scale` — download resolution in metres for the T30/T30_buildings GEE canopy source (default `1.0`; raise to e.g. `10` for faster, lighter downloads over large regions — canopy is still thresholded at native resolution and each coarse pixel stores its canopy fraction, so cover stays unbiased)
-- `--composite max|median`, `--start_date`, `--end_date`, `--imagery_ee_path`, `--cloud_coverage`, `--spectral_indexes` — Spectral temporal composite, Sentinel-2 date window, Earth Engine collection, cloud filter and indices to compute
+- `--composite max|median`, `--start_date`, `--end_date`, `--imagery_ee_path`, `--cloud_coverage`, `--spectral_indexes` — Spectral temporal composite, Sentinel-2 date window, Earth Engine collection, scene-level cloud filter and indices to compute. Per-pixel cloud screening, the observation floor and a seasonal window that may cross the new year are config-only, in the [`spectral` block](#spectral-indices-spectral-optional)
 - `--rule_t3_buffer`, `--rule_t3_metric`, `--rule_t30_buffer`, `--rule_distance` — how Merge evaluates the rule per building (see [Merge](#merge-and-the-3-30-300-rule))
 - `--log_level` — console log verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`)
 
@@ -343,6 +343,83 @@ First results (raster engine, 16 threads):
 | | 100 m | 9 min | 20.9 | 2.8 (2.1) | 60.7 % → 17.5 % |
 
 These runs used flat ground and no context ring. With FABDEM terrain and the 100 m ring (210 k ring trees, 10.6 k ring buildings), Bogotá took 13 min per buffer; the share meeting the 3 by visibility barely moved (10.7 % → 10.7 % at 50 m, 17.5 % → 17.6 % at 100 m) — most of the city sits on the flat Sabana — but terrain changed the visible-tree count of 27–34 % of buildings on the eastern hillsides (Chapinero, La Candelaria, Santa Fe) against 6–8 % on the plain, and the ring added candidates for 0.3 % (50 m) and 0.9 % (100 m) of buildings. Rerunning T3 with the ring trees raised the count of 6,328 edge buildings at 50 m (the share meeting the 3 by proximity went from 28.9 % to 29.0 %). After Merge, 0.2 % of Bogotá's buildings meet 3-30-300 with 3 = trees nearby and 0.1 % with 3 = trees in view — the 30 is the binding criterion (0.3 % of buildings have 30 % canopy within 100 m) — and per UPZ 21–36 % of the trees within 50 m of a building are in view from it (10–19 % within 100 m). Peak memory was 0.6 GB (Cambridge) and 4.3 GB (Bogotá). Swapping Verisk for GBA heights in Cambridge changed `meets_3` for 1.6 % of buildings. Where vegetation comes from the CHM, every canopy pixel blocks — street trees hide each other — so a smaller share of the candidates is visible than with crown polygons.
+
+## Spectral indices (Spectral, optional)
+
+A spectral index is an average of what a satellite saw. Two things decide
+whether that average means anything: which pixels were looking at the ground,
+and which part of the year they were looking in.
+
+### Which pixels were looking at the ground
+
+Filtering scenes by `--cloud_coverage` keeps or drops a whole image. A scene
+that is 6 % cloudy passes a 10 % filter and brings its clouds and their shadows
+into the composite with it, pixel for pixel. So `spectral.cloud_mask` screens
+each pixel instead:
+
+| `cloud_mask` | What it reads | When to use it |
+| --- | --- | --- |
+| `cloud_score_plus` *(default)* | Google's [Cloud Score+](https://developers.google.com/earth-engine/datasets/catalog/GOOGLE_CLOUD_SCORE_PLUS_V1_S2_HARMONIZED) `cs_cdf` band, linked to each Sentinel-2 scene: a per-pixel clear-sky score that accounts for clouds and the shadows they cast | Anything Sentinel-2, top-of-atmosphere or surface reflectance |
+| `scl` | Sentinel-2 L2A's own scene classification: medium and high cloud probability, cirrus, and (with `mask_shadows`) cloud shadow | A surface-reflectance collection where you want the classification's verdict, not Cloud Score+'s |
+| `none` | Nothing — scene-level filtering only | Reproducing a study published before per-pixel screening existed |
+
+`cloud_score_threshold` is the `cs_cdf` value at or above which a pixel counts
+as clear (default `0.6`; Google documents 0.50–0.65 as the working range).
+Higher keeps fewer, cleaner pixels.
+
+What this changes is not subtle. Over a pixel of vegetation seen clear on one
+date and under cloud on another, with both scenes inside a 10 % cloud filter:
+
+| | Scene filter only | Screened per pixel |
+| --- | --- | --- |
+| NDBI, max composite | **+0.011** (the cloud: bright in both bands, so `max` picks it) | **−0.25** (the vegetation) |
+| NDVI, median composite | **0.256** (halved by the cloudy date) | **0.500** |
+
+A pixel that was *never* seen clear is worse than wrong: the scene-level filter
+published NDVI 0.091 and NDBI +0.011 for it — a reading of cloud tops,
+indistinguishable in the output from bare ground.
+
+### How many clear looks the number rests on
+
+Every run writes `clear_observations` beside the indices: the number of
+screened observations behind each unit's value, as the median over its pixels.
+A unit backed by forty clear days and one backed by a single lucky glimpse no
+longer read alike, and a unit whose count is `0` was never seen clear at all —
+its indices are **unknown**, not low. `spectral.min_observations` sets the
+fewest looks a unit may be measured from; below it the indices are published as
+null rather than as an average of too little. Aggregated to a region, the count
+is the region's **lowest** unit rather than its mean: a region's indices are
+only as well observed as its worst-observed unit, and a mean would let forty
+clear days in one unit cover for none in the next.
+
+### Which part of the year
+
+`--start_date` and `--end_date` are absolute, so they cannot express a growing
+season that crosses the new year — which is every growing season south of the
+equator. `spectral.season_start` and `season_end` are written as `MM-DD` and
+`spectral.years` lists the calendar years each season *begins* in:
+
+```yaml
+spectral:
+  season_start: "10-01"   # Bogotá, Nairobi, Melbourne: a season that wraps
+  season_end: "03-31"
+  years: [2022, 2023]
+```
+
+That queries 1 October 2022 – 31 March 2023 and 1 October 2023 – 31 March 2024,
+and nothing in between. Both boundaries are inclusive. Where the closing
+boundary falls later in the year than the opening one the window stays inside
+one calendar year, so a northern-hemisphere season needs no special handling.
+A season set here wins over `--start_date`/`--end_date`.
+
+### What the figure was measured from
+
+The run manifest records the sensor, the resolved windows, the compositing
+method, the cloud mask and its threshold, and `min_observations` — and, beside
+them, the dates and scene count that actually came back, which is not the same
+thing as the window that was asked for. `Merge` copies that record onto
+`database/T3_30_300_spectral.parquet` as `verdance_spectral`, so a published
+index can still say what it was measured from years later.
 
 ## Walking distance to a park (T300)
 

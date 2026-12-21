@@ -3,7 +3,10 @@ Google Earth Engine spectral index computation (optional module).
 Requires gee_project and gee_boundaries_asset in config.
 """
 
+import calendar
+import re
 import time
+from datetime import date, datetime, timedelta, timezone
 from loguru import logger
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -12,6 +15,24 @@ import pandas as pd
 
 if TYPE_CHECKING:
     import ee
+
+#: How a pixel is judged clear. `cloud_score_plus` reads Google's Cloud Score+
+#: `cs_cdf` band, which scores clear-sky confidence per pixel and accounts for
+#: clouds and their shadows together; `scl` reads Sentinel-2 L2A's own scene
+#: classification; `none` keeps the old scene-level-only behaviour, so a study
+#: published before per-pixel screening existed can still be reproduced.
+CLOUD_MASKS = ("cloud_score_plus", "scl", "none")
+
+#: The Cloud Score+ collection, linked to Sentinel-2 scenes by image index.
+CLOUD_SCORE_COLLECTION = "GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED"
+
+#: Sentinel-2 L2A scene classification band, and the classes screened out of it.
+SCL_BAND = "SCL"
+SCL_CLOUD_CLASSES = (8, 9, 10)  # cloud medium probability, cloud high probability, thin cirrus
+SCL_SHADOW_CLASSES = (3,)  # cloud shadow
+
+#: Column holding how many clear observations a unit's value was measured from.
+OBSERVATIONS_COLUMN = "clear_observations"
 
 
 def setup_gee(project: str | None = None) -> None:
@@ -25,37 +46,273 @@ def setup_gee(project: str | None = None) -> None:
     ensure_gee(project)
 
 
-def get_imagery(
-    geo_level_filt_fc: "ee.FeatureCollection",
-    imagery_ee_path: str,
+def parse_month_day(value: str, where: str) -> tuple[int, int]:
+    """The month and day in an `MM-DD` season boundary, or a ValueError naming the field.
+
+    A season is written without a year on purpose: it is the same weeks of
+    every year, and which calendar years it is measured over is a separate
+    choice (`spectral.years`).
+    """
+    if not isinstance(value, str) or not re.fullmatch(r"\d{2}-\d{2}", value):
+        raise ValueError(f"{where} must be a month and day as MM-DD, e.g. '10-01', got {value!r}")
+    month, day = int(value[:2]), int(value[3:])
+    try:
+        # A leap year, so 02-29 is accepted as a boundary; `_season_end` clamps
+        # it in the years that do not have one.
+        date(2000, month, day)
+    except ValueError as exc:
+        raise ValueError(f"{where} is not a real month and day: {value!r}") from exc
+    return month, day
+
+
+def _boundary(year: int, month: int, day: int) -> date:
+    """A season boundary in `year`, with 02-29 clamped to the 28th in a common year."""
+    return date(year, month, min(day, calendar.monthrange(year, month)[1]))
+
+
+def season_windows(season_start: str, season_end: str, years: list[int]) -> list[tuple[str, str]]:
+    """One date range per year for a season written as `MM-DD` boundaries.
+
+    Where the closing boundary falls earlier in the year than the opening one,
+    the window runs into the next calendar year: `10-01` to `03-31` over 2022
+    and 2023 is October 2022 to March 2023 and October 2023 to March 2024. That
+    is how a southern-hemisphere growing season is written, and an absolute
+    start and end date cannot express it without dragging in the intervening
+    winter.
+
+    Both boundaries are inclusive here; the returned end is the following day,
+    because Earth Engine's `filterDate` excludes it.
+    """
+    start_month, start_day = parse_month_day(season_start, "season_start")
+    end_month, end_day = parse_month_day(season_end, "season_end")
+    wraps = (end_month, end_day) < (start_month, start_day)
+    windows = []
+    for year in sorted(set(years)):
+        opens = _boundary(year, start_month, start_day)
+        closes = _boundary(year + 1 if wraps else year, end_month, end_day)
+        windows.append((opens.isoformat(), (closes + timedelta(days=1)).isoformat()))
+    return windows
+
+
+def date_windows(
     start_date: str,
     end_date: str,
-    cloud_coverage: float,
-    spectral_indexes: list[str],
-    composite: str = "max",
-) -> "ee.Image":
-    """Build a temporal composite image of the requested spectral indices over the boundary.
+    *,
+    season_start: str | None = None,
+    season_end: str | None = None,
+    years: list[int] | tuple[int, ...] = (),
+) -> list[tuple[str, str]]:
+    """The date ranges to query: the configured season per year, or the plain range.
 
-    Scenes are filtered by scene-level CLOUDY_PIXEL_PERCENTAGE only (no
-    per-pixel cloud mask). Each index is composited independently per pixel
-    over the date range with `composite`: "max" (default; the greenest-pixel
-    style composite used by earlier verdance results) or "median".
+    The seasonal window wins where one is configured, because it is the more
+    specific statement of the same thing.
     """
-    if composite not in ("max", "median"):
-        raise ValueError(f"composite must be 'max' or 'median', got {composite!r}")
-    logger.debug("Querying GEE for imagery")
+    if season_start and season_end:
+        return season_windows(season_start, season_end, list(years))
+    return [(start_date, end_date)]
+
+
+def _window_filter(windows: list[tuple[str, str]]) -> "ee.Filter":
+    """An Earth Engine filter matching any of the date windows."""
     import ee
-    import eemont  # noqa: F401 — registers .spectralIndices() on ee.ImageCollection
+
+    if not windows:
+        raise ValueError("Spectral: no date window to query — set start_date/end_date or spectral.season_start")
+    dates = [ee.Filter.date(start, end) for start, end in windows]
+    return dates[0] if len(dates) == 1 else ee.Filter.Or(*dates)
+
+
+def has_band(collection: "ee.ImageCollection", band: str) -> bool:
+    """Whether the collection's images carry `band` (one `getInfo` round trip)."""
+    try:
+        return band in list(collection.first().bandNames().getInfo() or [])
+    except Exception:
+        logger.warning(f"Spectral: could not read band names, assuming no {band} band")
+        return False
+
+
+def _scl_masker(classes: tuple[int, ...]):
+    """Map function dropping pixels the scene classification puts in `classes`."""
+
+    def mask(image):
+        scl = image.select(SCL_BAND)
+        bad = None
+        for value in classes:
+            flagged = scl.eq(value)
+            bad = flagged if bad is None else bad.Or(flagged)
+        return image.updateMask(bad.Not())
+
+    return mask
+
+
+def screen_clouds(
+    collection: "ee.ImageCollection",
+    *,
+    cloud_mask: str = "cloud_score_plus",
+    cloud_score_band: str = "cs_cdf",
+    cloud_score_threshold: float = 0.6,
+    mask_shadows: bool = True,
+    has_scl: bool = False,
+) -> "ee.ImageCollection":
+    """Mask the cloudy and shadowed *pixels* of each scene, not whole scenes.
+
+    A scene-level cloud percentage keeps or drops an entire image, so the
+    clouds inside a kept scene — and the shadows they cast, which read as dark,
+    low-index ground — are composited along with the ground. Masking per pixel
+    leaves those pixels out of both the composite and the observation count, so
+    a unit's value comes from the times it was actually visible.
+    """
+    if cloud_mask not in CLOUD_MASKS:
+        raise ValueError(f"cloud_mask must be one of {list(CLOUD_MASKS)}, got {cloud_mask!r}")
+    if cloud_mask == "none":
+        logger.warning(
+            "Spectral: cloud_mask is 'none' — pixels are screened by scene cloud percentage only, so "
+            "clouds and their shadows inside a kept scene stay in the composite"
+        )
+        return collection
+    if cloud_mask == "scl" and not has_scl:
+        raise ValueError(
+            f"spectral.cloud_mask 'scl' needs the {SCL_BAND} band, which this collection does not carry — "
+            "Sentinel-2 surface reflectance (COPERNICUS/S2_SR_HARMONIZED) does, top-of-atmosphere does not. "
+            "Use 'cloud_score_plus', which is linked to both."
+        )
+
+    if cloud_mask == "cloud_score_plus":
+        import ee
+
+        band, threshold = cloud_score_band, cloud_score_threshold
+        collection = collection.linkCollection(ee.ImageCollection(CLOUD_SCORE_COLLECTION), [band])
+        collection = collection.map(lambda image: image.updateMask(image.select(band).gte(threshold)))
+        if mask_shadows and has_scl:
+            collection = collection.map(_scl_masker(SCL_SHADOW_CLASSES))
+    else:
+        classes = SCL_CLOUD_CLASSES + (SCL_SHADOW_CLASSES if mask_shadows else ())
+        collection = collection.map(_scl_masker(classes))
+    return collection
+
+
+def build_collection(
+    geo_level_filt_fc: "ee.FeatureCollection",
+    imagery_ee_path: str,
+    windows: list[tuple[str, str]],
+    cloud_coverage: float,
+    *,
+    cloud_mask: str = "cloud_score_plus",
+    cloud_score_band: str = "cs_cdf",
+    cloud_score_threshold: float = 0.6,
+    mask_shadows: bool = True,
+) -> "ee.ImageCollection":
+    """The scenes over the boundary within the windows, screened pixel by pixel."""
+    import ee
+
     union_geom = geo_level_filt_fc.union().geometry()
     collection = (
         ee.ImageCollection(imagery_ee_path)
-        .filterDate(start_date, end_date)
+        .filter(_window_filter(windows))
         .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", cloud_coverage))
         .filterBounds(union_geom)
-        .spectralIndices(spectral_indexes)
-        .select(spectral_indexes)
     )
-    return collection.max() if composite == "max" else collection.median()
+    return screen_clouds(
+        collection,
+        cloud_mask=cloud_mask,
+        cloud_score_band=cloud_score_band,
+        cloud_score_threshold=cloud_score_threshold,
+        mask_shadows=mask_shadows,
+        has_scl=has_band(collection, SCL_BAND) if cloud_mask != "none" else False,
+    )
+
+
+def composite_indices(
+    collection: "ee.ImageCollection",
+    spectral_indexes: list[str],
+    composite: str = "max",
+) -> "ee.Image":
+    """Composite each index over the collection, with a clear-observation count band.
+
+    Each index is composited independently per pixel with `composite`: "max"
+    (default; the greenest-pixel style composite used by earlier verdance
+    results) or "median". The extra `clear_observations` band counts how many
+    screened observations each pixel's value came from, which is the difference
+    between a value and a lucky glimpse — and is 0 where the pixel was never
+    seen clear, which is how "unknown" is told from "low".
+    """
+    if composite not in ("max", "median"):
+        raise ValueError(f"composite must be 'max' or 'median', got {composite!r}")
+    if not spectral_indexes:
+        raise ValueError("Spectral: no spectral index requested")
+    import eemont  # noqa: F401 — registers .spectralIndices() on ee.ImageCollection
+
+    indices = collection.spectralIndices(spectral_indexes).select(spectral_indexes)
+    image = indices.max() if composite == "max" else indices.median()
+    counts = indices.select([spectral_indexes[0]]).count().rename(OBSERVATIONS_COLUMN).unmask(0)
+    return image.addBands(counts)
+
+
+def get_imagery(
+    geo_level_filt_fc: "ee.FeatureCollection",
+    imagery_ee_path: str,
+    windows: list[tuple[str, str]],
+    cloud_coverage: float,
+    spectral_indexes: list[str],
+    composite: str = "max",
+    *,
+    cloud_mask: str = "cloud_score_plus",
+    cloud_score_band: str = "cs_cdf",
+    cloud_score_threshold: float = 0.6,
+    mask_shadows: bool = True,
+) -> "ee.Image":
+    """Screened composite of the requested indices over the boundary (see `composite_indices`)."""
+    logger.debug("Querying GEE for imagery")
+    collection = build_collection(
+        geo_level_filt_fc, imagery_ee_path, windows, cloud_coverage,
+        cloud_mask=cloud_mask, cloud_score_band=cloud_score_band,
+        cloud_score_threshold=cloud_score_threshold, mask_shadows=mask_shadows,
+    )
+    return composite_indices(collection, spectral_indexes, composite)
+
+
+def observation_dates(collection: "ee.ImageCollection") -> dict | None:
+    """When the scenes behind a composite were actually taken, or None if unobtainable.
+
+    A date range the user asked for is not the dates they got: a season can be
+    half missing and the average still looks like a season. Recorded next to
+    the sensor so a figure can be read years later.
+    """
+    try:
+        stamps = [s for s in (collection.aggregate_array("system:time_start").getInfo() or []) if s]
+    except Exception:
+        logger.warning("Spectral: could not read observation dates from the collection")
+        return None
+    if not stamps:
+        return {"scenes": 0, "first": None, "last": None}
+    days = sorted(datetime.fromtimestamp(ms / 1000, tz=timezone.utc).date().isoformat() for ms in stamps)
+    return {"scenes": len(days), "first": days[0], "last": days[-1]}
+
+
+def mark_sparse_observations(
+    df: pd.DataFrame,
+    spectral_indexes: list[str],
+    min_observations: int = 1,
+) -> pd.DataFrame:
+    """Report a unit measured from too few clear observations as unknown, not as a number.
+
+    The count is the median over the unit's pixels, so a unit that was mostly
+    under cloud for the whole window is unknown even where its clear corner
+    produced a number: that number describes the corner, not the unit.
+    """
+    if OBSERVATIONS_COLUMN not in df.columns:
+        return df
+    counts = pd.to_numeric(df[OBSERVATIONS_COLUMN], errors="coerce").fillna(0)
+    sparse = counts < min_observations
+    columns = [name for name in spectral_indexes if name in df.columns]
+    if columns and sparse.any():
+        df.loc[sparse, columns] = float("nan")
+        logger.warning(
+            f"Spectral: {int(sparse.sum())}/{len(df)} units had fewer than {min_observations} clear "
+            "observations and are reported unknown"
+        )
+    df[OBSERVATIONS_COLUMN] = counts
+    return df
 
 
 def calculate_median_index(
@@ -80,23 +337,32 @@ def process_geo_code(
     geo_level: str,
     sub_geo_level: str,
     imagery_ee_path: str,
-    start_date: str,
-    end_date: str,
+    windows: list[tuple[str, str]],
     cloud_coverage: float,
     spectral_indexes: list[str],
     output_dir: Path,
     gee_boundaries_asset: str,
     overwrite: bool = True,
     composite: str = "max",
+    *,
+    cloud_mask: str = "cloud_score_plus",
+    cloud_score_band: str = "cs_cdf",
+    cloud_score_threshold: float = 0.6,
+    mask_shadows: bool = True,
+    min_observations: int = 1,
+    dates_out: dict | None = None,
 ) -> pd.DataFrame | None:
     """Compute spectral indices per sub_geo_level unit within one geo_code via GEE.
 
-    Each index is a temporal `composite` (max or median) over the date range,
-    then the spatial median of that composite over each unit.
+    Each index is a temporal `composite` (max or median) of the pixels screened
+    clear over `windows`, then the spatial median of that composite over each
+    unit. A unit measured from fewer than `min_observations` clear observations
+    is reported unknown.
 
-    Writes `Spectral_<geo_code>.csv` with columns <sub_geo_level> plus one
-    column per index in spectral_indexes. Returns the DataFrame, the cached
-    CSV when overwrite is False, or None on error.
+    Writes `Spectral_<geo_code>.csv` with columns <sub_geo_level>, one column
+    per index in spectral_indexes, and `clear_observations`. Returns the
+    DataFrame, the cached CSV when overwrite is False, or None on error. Fills
+    `dates_out` with the scenes actually observed, for the run manifest.
     """
     start_time = time.time()
     logger.info(f"Spectral: processing {geo_code}")
@@ -111,7 +377,16 @@ def process_geo_code(
         boundaries_fc = ee.FeatureCollection(gee_boundaries_asset)
         filt_fc = boundaries_fc.filter(ee.Filter.eq(geo_level, geo_code))
         sub_values = filt_fc.aggregate_array(sub_geo_level).distinct()
-        imagery_ic = get_imagery(filt_fc, imagery_ee_path, start_date, end_date, cloud_coverage, spectral_indexes, composite)
+        collection = build_collection(
+            filt_fc, imagery_ee_path, windows, cloud_coverage,
+            cloud_mask=cloud_mask, cloud_score_band=cloud_score_band,
+            cloud_score_threshold=cloud_score_threshold, mask_shadows=mask_shadows,
+        )
+        imagery_ic = composite_indices(collection, spectral_indexes, composite)
+        if dates_out is not None:
+            observed = observation_dates(collection)
+            if observed:
+                dates_out[geo_code] = observed
 
         def dissolve_by_code(sub_code):
             geom = filt_fc.filter(ee.Filter.eq(sub_geo_level, sub_code)).union().geometry()
@@ -122,10 +397,27 @@ def process_geo_code(
         geo_spectral_df = pd.DataFrame([f["properties"] for f in results])
         missing_idx = [idx for idx in spectral_indexes if idx not in geo_spectral_df.columns]
         if missing_idx:
-            raise ValueError(
-                f"Spectral: GEE returned no values for {missing_idx} in {geo_code} — "
-                "check date range, cloud_coverage, and imagery_ee_path"
+            counts = (
+                pd.to_numeric(geo_spectral_df[OBSERVATIONS_COLUMN], errors="coerce").fillna(0)
+                if OBSERVATIONS_COLUMN in geo_spectral_df.columns
+                else None
             )
+            # Nothing came back and nothing was seen clear: the region is
+            # unknown, which is a result. Nothing came back although pixels
+            # *were* seen clear: the index itself never computed, which is a
+            # fault worth stopping for.
+            if counts is None or bool((counts >= min_observations).any()):
+                raise ValueError(
+                    f"Spectral: GEE returned no values for {missing_idx} in {geo_code} — check the date or "
+                    "season window, cloud_coverage, spectral.cloud_mask and its threshold, and imagery_ee_path"
+                )
+            logger.warning(
+                f"Spectral: {geo_code} — no pixel was seen clear for {missing_idx}; reported unknown"
+            )
+            for name in missing_idx:
+                geo_spectral_df[name] = float("nan")
+
+        geo_spectral_df = mark_sparse_observations(geo_spectral_df, spectral_indexes, min_observations)
 
         from ..utils.data_processing import with_parent_code, write_csv_atomic
 

@@ -440,6 +440,11 @@ class ModuleStatus:
     #: included), as `provenance.module_params` scoped them. `None` for a
     #: manifest written before they were recorded.
     params: dict | None = None
+    #: When the observations behind a remotely-sensed module's numbers were
+    #: actually taken, per region. A requested window is not the dates that came
+    #: back — a season can be half missing and the average still look seasonal —
+    #: so the outcome is recorded beside the parameters rather than inside them.
+    observed_dates: dict | None = None
 
     def status_for(self, geo_code) -> str:
         """`MEASURED`, `FAILED` or `INCOMPLETE` for one geo code.
@@ -575,6 +580,7 @@ def read_module_status(output_dir: Path, variant: str | None = None) -> ModuleSt
         return value if isinstance(value, str) else None
 
     recorded_params = manifest.get("params")
+    recorded_dates = manifest.get("observed_dates")
     return ModuleStatus(
         succeeded, failed, attempted, recorded=True,
         geo_level=text("geo_level"),
@@ -582,6 +588,7 @@ def read_module_status(output_dir: Path, variant: str | None = None) -> ModuleSt
         config_hash=text("config_hash"),
         inputs_key=text("inputs_key"),
         params=recorded_params if isinstance(recorded_params, dict) else None,
+        observed_dates=recorded_dates if isinstance(recorded_dates, dict) else None,
     )
 
 

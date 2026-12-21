@@ -259,7 +259,7 @@ def run(
     if process == "Spectral":
         import geopandas as gpd
 
-        from .optional.spectral import process_geo_code as process_spectral, setup_gee
+        from .optional.spectral import date_windows, process_geo_code as process_spectral, setup_gee
         from .pipeline import _read_vector, setup_output_dirs
 
         if not cfg.gee_boundaries_asset:
@@ -274,19 +274,35 @@ def run(
             codes = list(gpd.read_parquet(census_parquet, columns=[spectral_geo_level])[spectral_geo_level].dropna().unique())
         else:
             codes = list(_read_vector(cfg.data.census_boundaries)[spectral_geo_level].dropna().unique())
+        spec = cfg.spectral
+        windows = date_windows(
+            start_date, end_date,
+            season_start=spec.season_start, season_end=spec.season_end, years=spec.years,
+        )
+        logger.info(
+            "Spectral: querying " + ", ".join(f"{opens}..{closes}" for opens, closes in windows)
+            + f" with per-pixel cloud mask '{spec.cloud_mask}'"
+        )
         setup_gee(cfg.gee_project)
         start = time.time()
         succeeded, failed = [], []
+        observed: dict = {}
         for code in tqdm(codes, desc="Regions"):
             try:
                 res = process_spectral(
                     code, spectral_geo_level, sub_geo_level or geo_levels[-1],
-                    imagery_ee_path, start_date, end_date, cloud_coverage,
+                    imagery_ee_path, windows, cloud_coverage,
                     spectral_indexes,
                     output_dir=dirs["spectral"],
                     composite=composite,
                     gee_boundaries_asset=cfg.gee_boundaries_asset,
                     overwrite=overwrite,
+                    cloud_mask=spec.cloud_mask,
+                    cloud_score_band=spec.cloud_score_band,
+                    cloud_score_threshold=spec.cloud_score_threshold,
+                    mask_shadows=spec.mask_shadows,
+                    min_observations=spec.min_observations,
+                    dates_out=observed,
                 )
                 (succeeded if res is not None else failed).append(code)
             except Exception:
@@ -294,7 +310,21 @@ def run(
                 failed.append(code)
         write_run_manifest(
             dirs["spectral"], "Spectral", codes, succeeded, failed, cfg=cfg, duration_s=time.time() - start,
-            extra={"geo_level": spectral_geo_level, "sub_geo_level": sub_geo_level or geo_levels[-1]},
+            extra={
+                "geo_level": spectral_geo_level, "sub_geo_level": sub_geo_level or geo_levels[-1],
+                # The sensor, the windows and the compositing method, so a
+                # published index can say what it was measured from (plan item 9).
+                "params": provenance.module_params(cfg, "Spectral", {
+                    "windows": [list(w) for w in windows], "imagery_ee_path": imagery_ee_path,
+                    "cloud_coverage": cloud_coverage, "spectral_indexes": list(spectral_indexes),
+                    "composite": composite, "cloud_mask": spec.cloud_mask,
+                    "cloud_score_band": spec.cloud_score_band,
+                    "cloud_score_threshold": spec.cloud_score_threshold,
+                    "mask_shadows": spec.mask_shadows, "min_observations": spec.min_observations,
+                }),
+                # What came back, as opposed to what was asked for.
+                "observed_dates": observed,
+            },
             merge_existing=(geo_code is not None),
         )
         return

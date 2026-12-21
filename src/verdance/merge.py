@@ -18,6 +18,7 @@ from pyspark.sql.dataframe import DataFrame
 from pyspark.sql.session import SparkSession
 
 from .config.schema import VerdanceConfig
+from .optional.spectral import OBSERVATIONS_COLUMN
 from .pipeline import (
     WEIGHT_COLUMN,
     build_buildings_overlay,
@@ -691,6 +692,43 @@ def canopy_record(
     return canopy_provenance(
         cfg, process=process, params=status.params, sub_geo_level=sub_geo_level, buffer=buffer
     )
+
+
+def spectral_record(
+    cfg: VerdanceConfig,
+    *,
+    dggs: str | None = None,
+    dggs_resolution: int | None = None,
+) -> dict | None:
+    """`verdance_spectral` filled in from the Spectral module's own run manifest.
+
+    What a spectral index means depends entirely on how it was measured: which
+    sensor, which weeks of which years, whether a cloudy pixel was thrown out
+    or averaged in, and how many clear looks each number rests on. None of that
+    is recoverable from the number itself, and the config in hand can have
+    moved since — so it is read back from the run that produced the figure, and
+    is None where that run predates the record.
+    """
+    status = read_module_status(module_output_dirs(Path(cfg.output.base_dir), dggs, dggs_resolution)["Spectral"])
+    params = status.params
+    if not params:
+        return None
+    record = {
+        "sensor": params.get("imagery_ee_path"),
+        "indexes": params.get("spectral_indexes"),
+        "windows": params.get("windows"),
+        "composite": params.get("composite"),
+        "cloud_mask": params.get("cloud_mask"),
+        "cloud_score_band": params.get("cloud_score_band"),
+        "cloud_score_threshold": params.get("cloud_score_threshold"),
+        "mask_shadows": params.get("mask_shadows"),
+        "scene_cloud_coverage": params.get("cloud_coverage"),
+        "min_observations": params.get("min_observations"),
+        "observations_col": OBSERVATIONS_COLUMN,
+    }
+    if status.observed_dates:
+        record["observed_dates"] = status.observed_dates
+    return record
 
 
 def _canopy_area_select(sedona: SparkSession, table: str, alias: str) -> str:
@@ -1454,7 +1492,15 @@ def merge_t30_and_spectral(sedona: SparkSession, geo_level: str, sub_geo_level: 
         return t30_spectral
 
     index_cols = [c for c in sedona.table("spectral").columns if c not in (geo_level, sub_geo_level)]
-    avg_cols = ", ".join(f"ROUND(AVG(t.{c}), 2) AS {c}" for c in index_cols)
+    # The indices are averaged over the region's units, skipping the units left
+    # unknown for want of a clear observation. The observation count is not
+    # averaged with them: a region's indices are only as well observed as its
+    # least observed unit, and a mean would let forty clear days in one unit
+    # cover for none in the next.
+    avg_cols = ", ".join(
+        f"MIN(t.{c}) AS {c}" if c == OBSERVATIONS_COLUMN else f"ROUND(AVG(t.{c}), 2) AS {c}"
+        for c in index_cols
+    )
     if geo_level == sub_geo_level:
         sedona.sql(
             f"SELECT t.{geo_level}, {avg_cols} FROM spectral t GROUP BY t.{geo_level}"
@@ -2123,6 +2169,7 @@ def process_data(
                     dggs=dggs, dggs_resolution=dggs_resolution,
                 ),
                 "verdance_weights": weight_record(cfg, result_df),
+                "verdance_spectral": spectral_record(cfg, dggs=dggs, dggs_resolution=dggs_resolution),
             },
         )
         write_run_outcome(
