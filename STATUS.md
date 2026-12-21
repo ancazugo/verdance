@@ -6,8 +6,8 @@
 - `master` is synced with `upstream/master` at `a4e7df0`, which merged the join rewrite (PR #19). CI is green there on all four checks (`test (py3.12)`, `test (py3.13)`, `lint (ruff)`, `docs`).
 - Only `master` and `gh-pages` exist locally and on `origin`. The superseded release branch is kept as the local tag `archive/release-0.4.0-superseded` (`806ca9a`) and nowhere else — delete it once you are sure nothing on it is wanted.
 - Docs are deployed; <https://sdgresearch.github.io/verdance/> serves 200.
-- The worldwide 3-30-300 review plan is at [docs/superpowers/plans/2026-11-28-global-3-30-300-review.md](docs/superpowers/plans/2026-11-28-global-3-30-300-review.md). Section 1 of 9 is most of the way done; the remaining eight sections and independent field validation are pending.
-- Local verification on this HPC: `pytest` 513 passed, `ruff check .` clean, `mkdocs build --strict` clean.
+- The worldwide 3-30-300 review plan is at [docs/superpowers/plans/2026-11-28-global-3-30-300-review.md](docs/superpowers/plans/2026-11-28-global-3-30-300-review.md). Section 1's first bullet and its acceptance are done; its second bullet (summary counts, denominator labelling, a detectable partial-run outcome) and the remaining eight sections are pending.
+- Local verification on this HPC: `pytest` 523 passed, `ruff check .` clean, `mkdocs build --strict` clean.
 
 ## What's broken / watch out for
 
@@ -27,8 +27,8 @@
 
 ## Next steps
 
-1. **The join rewrite is merged** — PR #19, `a4e7df0`, reviewed four times. Round one found six defects, round two seven, round three seven more — four of those in round two's own fixes, including a per-metric flag mask that wiped Visibility's flag when T3 failed, and a `MAX` that should have been `MIN`. Round four found no regressions and no merge blockers. The round-two revert was the important one: the `CAST(... AS STRING)` join keys were written against a 2^53 collision Spark does not produce, and broke the join outright for a DoubleType `building_id`. The reviewer confirmed both points by probe and conceded its original claim. The PR merged at `e8ef66b`, one commit short, so the fourth pass's two leftovers (the `_code_match_sql` comment and the mirror of the per-metric mask test) are on `fix/fourth-pass-leftovers` and still need a PR. What else is left is recorded above as known-unfixed, not pending.
-2. Then the rest of plan item 1: eligible/evaluated/pass/fail/unknown summary counts, denominator labelling in the exports and the map, a detectable partial-run outcome for automated callers, and the two-district acceptance fixture.
+1. **`feat/plan-1-acceptance-fixture` is pushed and unmerged.** The join rewrite merged as PR #19 (`a4e7df0`) and the fourth pass's two leftovers as PR #20 (`0b7dd51`). This branch adds plan item 1's acceptance — `tests/test_two_district_acceptance.py`, the first end-to-end test of `process_data`. Open its PR.
+2. Then plan item 1's second bullet: eligible/evaluated/pass/fail/unknown summary counts, denominator labelling in the exports and the map, a detectable partial-run outcome for automated callers, and the two-district acceptance fixture.
 3. Implement the T30 heightless-crown decision: mark the unit `incomplete` and record the share of crowns with no recorded height.
 4. Give the Overture reader a test with a mocked `record_batch_reader` — nothing exercises that path today.
 5. Org-repo settings on `sdgresearch/verdance` are still unset: Pages source -> `gh-pages`, Actions write access, and a social preview image. `v0.3.0` has no GitHub Release and cannot be backfilled — it predates `CITATION.cff`, so the build job's citation gate fails on the missing file.
