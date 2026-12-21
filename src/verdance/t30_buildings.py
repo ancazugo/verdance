@@ -15,6 +15,7 @@ from pyproj import CRS
 from pyspark.sql.session import SparkSession
 
 from .config.schema import VerdanceConfig
+from .utils.canopy import crown_geometries
 from .utils.data_processing import (
     get_geometries,
     filter_buffer_geometries,
@@ -25,7 +26,10 @@ from .utils.data_processing import (
     write_csv_atomic,
 )
 
-RESULT_COLUMNS = ["building_id", "tree_pixels", "total_pixels", "canopy_cover"]
+RESULT_COLUMNS = [
+    "building_id", "tree_pixels", "canopy_area_m2", "canopy_modelled_m2",
+    "total_pixels", "canopy_cover",
+]
 
 
 def get_canopy_cover_buildings_raster(
@@ -50,8 +54,14 @@ def get_canopy_cover_buildings_raster(
     mask already (e.g. the cached GEE download) and the height-threshold
     binarisation is skipped.
 
-    Returns a DataFrame with building_id, tree_pixels, total_pixels and
+    Returns a DataFrame with building_id, tree_pixels, canopy_area_m2 (the
+    canopy in square metres, from the tiles' own pixel size), canopy_modelled_m2
+    (always 0 here — a canopy pixel was observed, not assumed), total_pixels and
     canopy_cover (0-100, 3 dp); buildings falling entirely in nodata are dropped.
+
+    Every pixel **touching** the buffer counts (`allTouched`), where T30 counts
+    a pixel for the unit containing its centre — both conventions are recorded
+    in `utils.canopy.PIXEL_EDGE_CONVENTION`.
     """
     sfx = view_suffix(geo_code)
 
@@ -61,10 +71,13 @@ def get_canopy_cover_buildings_raster(
     # in another CRS would silently miss every building in RS_Intersects.
     expected_crs = CRS.from_epsg(epsg)
     valid_paths = []
+    pixel_areas: set[float] = set()
     for path in chm_paths:
         try:
             with rxr.open_rasterio(path) as r:
                 tile_crs = CRS.from_user_input(r.rio.crs) if r.rio.crs is not None else None
+                xres, yres = r.rio.resolution()
+                pixel_areas.add(round(abs(xres * yres), 6))
                 if tile_crs != expected_crs:
                     raise ValueError(
                         f"Tile {path} is in {tile_crs} but the config CRS is "
@@ -140,7 +153,16 @@ def get_canopy_cover_buildings_raster(
     result_df = result_df[result_df["total_pixels"] > 0].copy()
     result_df["tree_pixels"] = result_df["tree_pixels"].fillna(0)
     result_df["canopy_cover"] = (100.0 * result_df["tree_pixels"] / result_df["total_pixels"]).round(3)
-    return result_df
+    if len(pixel_areas) > 1:
+        logger.warning(
+            f"CHM tiles for {geo_code} have different pixel sizes ({sorted(pixel_areas)} m²); "
+            "canopy areas in m² use the largest, so a finer tile's canopy is overstated"
+        )
+    pixel_area = max(pixel_areas) if pixel_areas else 1.0
+    result_df["canopy_area_m2"] = (result_df["tree_pixels"] * pixel_area).round(3)
+    # Nothing is assumed on the raster path: a canopy pixel was observed as one
+    result_df["canopy_modelled_m2"] = 0.0
+    return result_df[RESULT_COLUMNS]
 
 
 def get_canopy_cover_buildings_vector(
@@ -152,12 +174,20 @@ def get_canopy_cover_buildings_vector(
 ) -> pd.DataFrame:
     """Per-building canopy cover (%) from tree vectors via a Sedona spatial join.
 
-    For polygon trees the area of the union of crowns clipped to the buffer is
-    used, so overlapping crowns are not double-counted (mirroring
-    t30.get_canopy_cover_vector); for points with a stored `tree_area` the
-    whole tree area counts, so overlapping point canopies can exceed 100%.
-    `total_pixels` holds the buffer area in m² (1 m² ≈ one pixel) for
-    consistency with the raster path. Buildings with no trees get 0.
+    Every tree becomes a crown polygon first — a mapped crown as it stands, a
+    point as a disc of its recorded area (see `utils.canopy.crown_geometries`)
+    — and the crowns are clipped to the buffer and unioned, so overlapping
+    crowns are not double-counted and a crown reaching into the buffer
+    contributes only the part that is inside it. This used to hold for a
+    wholly polygonal inventory only: a single point among the crowns switched
+    the whole calculation to summing recorded areas, and a 20 m crown
+    overlapping a 10 m buffer by a quarter then reported **129.7 %** cover
+    where clipping gives 25 %.
+
+    `canopy_area_m2` is the measured canopy and `canopy_modelled_m2` the part
+    of it coming from discs; `tree_pixels` keeps the canopy area under its
+    original name, and `total_pixels` holds the buffer area in m² (1 m² ≈ one
+    pixel) for consistency with the raster path. Buildings with no trees get 0.
 
     The spatial join is an inner join, which Sedona plans as a partitioned
     spatial join; a LEFT JOIN on ST_Intersects falls back to a nested loop over
@@ -180,37 +210,44 @@ def get_canopy_cover_buildings_vector(
         if high_threshold is not None:
             trees_clean = trees_clean[trees_clean["tree_height"] <= high_threshold]
 
-    if trees_clean.empty:
+    crowns = crown_geometries(trees_clean) if not trees_clean.empty else trees_clean.iloc[:0]
+    if crowns.empty:
         result_df["tree_pixels"] = 0.0
+        result_df["canopy_area_m2"] = 0.0
+        result_df["canopy_modelled_m2"] = 0.0
         result_df["total_pixels"] = result_df["_area"].round()
         result_df["canopy_cover"] = 0.0
         return result_df[RESULT_COLUMNS]
 
-    polygonal = set(trees_clean.geometry.geom_type.unique()) <= {"Polygon", "MultiPolygon"}
-    cols = ["geometry"] + (["tree_area"] if "tree_area" in trees_clean.columns else [])
-    if not polygonal and "tree_area" not in cols:
-        raise ValueError(
-            "Non-polygon trees need a tree_area column (columns.tree_area_col) "
-            "to compute canopy cover per building"
-        )
-    sedona.createDataFrame(trees_clean[cols]).createOrReplaceTempView(f"t30b_trees_{sfx}")
+    def _clipped_union_area(subset: gpd.GeoDataFrame, column: str) -> pd.DataFrame:
+        """Area of (union of these crowns) ∩ each buffer, per building."""
+        view = f"t30b_crowns_{column}_{sfx}"
+        sedona.createDataFrame(subset[["geometry"]]).createOrReplaceTempView(view)
+        return sedona.sql(f"""
+            SELECT b.building_id,
+                   ST_Area(ST_Intersection(FIRST(b.geometry), ST_Union_Aggr(t.geometry))) AS {column}
+            FROM buildings_buffers_{sfx} b
+            JOIN {view} t ON ST_Intersects(b.geometry, t.geometry)
+            GROUP BY b.building_id
+        """).toPandas()
 
-    canopy_expr = (
-        "ST_Area(ST_Intersection(FIRST(b.geometry), ST_Union_Aggr(t.geometry)))"
-        if polygonal else "SUM(t.tree_area)"
-    )
-    canopy_df = sedona.sql(f"""
-        SELECT b.building_id, {canopy_expr} AS _tree_area
-        FROM buildings_buffers_{sfx} b
-        JOIN t30b_trees_{sfx} t ON ST_Intersects(b.geometry, t.geometry)
-        GROUP BY b.building_id
-    """).toPandas()
-    result_df = result_df.merge(canopy_df, on="building_id", how="left")
-    result_df["_tree_area"] = result_df["_tree_area"].fillna(0.0)
+    result_df = result_df.merge(_clipped_union_area(crowns, "canopy_area_m2"), on="building_id", how="left")
+    modelled = crowns[crowns["crown_modelled"]]
+    if modelled.empty:
+        result_df["canopy_modelled_m2"] = 0.0
+    else:
+        result_df = result_df.merge(
+            _clipped_union_area(modelled, "canopy_modelled_m2"), on="building_id", how="left"
+        )
+
+    result_df["canopy_area_m2"] = result_df["canopy_area_m2"].fillna(0.0)
+    result_df["canopy_modelled_m2"] = result_df["canopy_modelled_m2"].fillna(0.0)
     result_df = result_df[result_df["_area"] > 0].copy()
-    result_df["tree_pixels"] = result_df["_tree_area"].round(3)
+    result_df["tree_pixels"] = result_df["canopy_area_m2"].round(3)
+    result_df["canopy_area_m2"] = result_df["canopy_area_m2"].round(3)
+    result_df["canopy_modelled_m2"] = result_df["canopy_modelled_m2"].round(3)
     result_df["total_pixels"] = result_df["_area"].round()
-    result_df["canopy_cover"] = (100.0 * result_df["_tree_area"] / result_df["_area"]).round(3)
+    result_df["canopy_cover"] = (100.0 * result_df["tree_pixels"] / result_df["_area"]).round(3)
     return result_df[RESULT_COLUMNS]
 
 
@@ -233,8 +270,9 @@ def process_geo_code(
     > a GEE canopy-height asset binarised server-side
     (cfg.data.canopy_height_ee_path) > tree polygon areas (cfg.data.trees_dir).
     Writes `T30_buildings_<geo_code>_<buffer>m.csv` with columns building_id,
-    tree_pixels, total_pixels, canopy_cover. Returns the DataFrame, the cached
-    CSV when overwrite is False, or None on error.
+    tree_pixels, canopy_area_m2, canopy_modelled_m2, total_pixels,
+    canopy_cover. Returns the DataFrame, the cached CSV when overwrite is
+    False, or None on error.
     """
     start_time = time.time()
     logger.info(f"T30_buildings: processing {geo_code} with buffer {buffer}m")
