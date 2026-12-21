@@ -334,6 +334,8 @@ def _setup_parquet_files(cfg: VerdanceConfig, db_dir: Path) -> None:
     logger.info("Setting up parquet cache from raw input files")
     col = cfg.columns
 
+    excluded_gdf = None  # footprints the study's use filter excludes: obstacles, never observers
+
     census_gdf = _read_vector(cfg.data.census_boundaries).to_crs(cfg.crs)
     census_gdf["area"] = census_gdf.geometry.area / 1_000_000
     _write_parquet_atomic(census_gdf, db_dir / "census_boundaries.parquet")
@@ -362,14 +364,14 @@ def _setup_parquet_files(cfg: VerdanceConfig, db_dir: Path) -> None:
             build_query_polygon(census_gdf), cfg.open_buildings.confidence_threshold, cfg.crs, cfg.gee_project
         )
     else:
-        buildings_gdf = _read_vector(cfg.data.buildings, layer=col.building_layer).to_crs(cfg.crs)
-        buildings_gdf = _filter_buildings(buildings_gdf, cfg)
-        buildings_gdf = _rename_columns(
-            buildings_gdf, {col.building_id: "building_id", col.building_height_col: "building_height"}
-        )
-        if "building_height" in buildings_gdf.columns:
-            # non-numeric values become NaN and fall back to later Heights sources or default_height
-            buildings_gdf["building_height"] = pd.to_numeric(buildings_gdf["building_height"], errors="coerce")
+        source_gdf = _read_vector(cfg.data.buildings, layer=col.building_layer).to_crs(cfg.crs)
+        use_mask = _use_filter_mask(source_gdf, cfg)
+        buildings_gdf = _as_building_frame(_filter_buildings(source_gdf, cfg), cfg)
+        if use_mask is not None:
+            # Everything the study's use filter excludes, kept as potential
+            # obstructions — including the buildings whose use was never
+            # recorded, which `isin` drops along with the known mismatches.
+            excluded_gdf = _as_building_frame(source_gdf[~use_mask].reset_index(drop=True), cfg)
 
     if is_osm(cfg.data.parks_sites):
         parks_sites_gdf = osm.fetch_osm_parks(query_polygon, cfg.osm.park_tags, cfg.osm.exclude_private, cfg.crs)
@@ -432,6 +434,23 @@ def _setup_parquet_files(cfg: VerdanceConfig, db_dir: Path) -> None:
     # column against a stringified one. See `normalise_building_ids`.
     buildings_gdf = normalise_building_ids(buildings_gdf)
     _warn_on_duplicate_building_ids(buildings_gdf)
+
+    # Footprints excluded from the study but not from the world. Written before
+    # buildings.parquet so the sentinel still arrives last, and dropped when
+    # nothing is excluded, so a rebuild without a use filter leaves no stale
+    # obstacle layer behind.
+    excluded_path = db_dir / "excluded_buildings.parquet"
+    if excluded_gdf is not None and not excluded_gdf.empty:
+        excluded_gdf = normalise_building_ids(excluded_gdf)
+        eligible_ids = set(buildings_gdf["building_id"].astype(str))
+        excluded_gdf = excluded_gdf[~excluded_gdf["building_id"].astype(str).isin(eligible_ids)]
+        _write_parquet_atomic(excluded_gdf, excluded_path)
+        logger.info(
+            f"{len(excluded_gdf)} buildings excluded from the study are kept as obstacles for Visibility "
+            f"-> {excluded_path.name}"
+        )
+    elif excluded_path.exists():
+        excluded_path.unlink()
 
     # Write buildings.parquet last (atomically) so a partial failure never leaves a sentinel behind
     _write_parquet_atomic(buildings_gdf, db_dir / "buildings.parquet")
@@ -541,13 +560,32 @@ def ensure_context_buildings(cfg: VerdanceConfig) -> Path | None:
 
 
 def all_buildings(cfg: VerdanceConfig, columns: list[str] | None = None) -> gpd.GeoDataFrame:
-    """Study-area buildings plus the context-ring buildings (if built), building_id as str."""
+    """Every footprint verdance knows of, building_id as str — the obstacle set.
+
+    Three layers, and only the first of them is the study:
+
+    - `buildings.parquet` — the eligible buildings: observers, denominators,
+      outputs.
+    - `context_buildings.parquet` — the ring beyond the study area, fetched so a
+      building at the edge is not lit from outside by buildings that exist.
+    - `excluded_buildings.parquet` — footprints the use filter excluded from the
+      study. A residential study does not measure a warehouse; the warehouse
+      still blocks the view from the house behind it, and before this layer
+      existed it did not, because the obstacle set was the filtered one.
+
+    The last two carry no overlay row, which is what keeps them obstacles and
+    never observers — `VisibilityInputs` selects observers through the overlay.
+    """
     db_dir = Path(cfg.output.base_dir) / "database"
     parts = [gpd.read_parquet(db_dir / "buildings.parquet", columns=columns)]
     ctx = db_dir / "context_buildings.parquet"
     if ctx.exists() and cfg.context_buffer > 0 and building_source(cfg.data.buildings) is not None:
         c = gpd.read_parquet(ctx)
         parts.append(c[[k for k in (columns or c.columns) if k in c.columns]])
+    excluded = db_dir / "excluded_buildings.parquet"
+    if excluded.exists():
+        e = gpd.read_parquet(excluded)
+        parts.append(e[[k for k in (columns or e.columns) if k in e.columns]])
     out = gpd.GeoDataFrame(pd.concat(parts, ignore_index=True), geometry="geometry", crs=parts[0].crs)
     out["building_id"] = out["building_id"].astype(str)
     return out.drop_duplicates("building_id").reset_index(drop=True)
@@ -657,6 +695,39 @@ def ensure_h3_files(sedona: SparkSession, db_dir: Path, cfg: VerdanceConfig, res
     return ensure_dggs_files(sedona, db_dir, cfg, "h3", resolution)
 
 
+def _as_building_frame(gdf: gpd.GeoDataFrame, cfg: VerdanceConfig) -> gpd.GeoDataFrame:
+    """A read building layer under canonical names, with a numeric height column."""
+    col = cfg.columns
+    gdf = _rename_columns(gdf, {col.building_id: "building_id", col.building_height_col: "building_height"})
+    if "building_height" in gdf.columns:
+        # non-numeric values become NaN and fall back to later Heights sources or default_height
+        gdf["building_height"] = pd.to_numeric(gdf["building_height"], errors="coerce")
+    return gdf
+
+
+def _use_filter_mask(buildings_gdf: gpd.GeoDataFrame, cfg: VerdanceConfig) -> "pd.Series | None":
+    """Which rows the configured use filter keeps, or None when no filter is configured.
+
+    Separated from `_filter_buildings` because the rows it drops are not
+    nothing: a building is excluded from the *study* by its use, not from the
+    *world*. A warehouse still stands between a house and a tree, and a
+    building whose use was never recorded still blocks whatever it blocks.
+    The complement of this mask is written to `excluded_buildings.parquet` and
+    loaded by Visibility as obstacles — never as observers, since it has no
+    overlay row.
+    """
+    col = cfg.columns
+    if not (col.building_use_col and col.building_use_value is not None):
+        return None
+    if col.building_use_col not in buildings_gdf.columns:
+        raise ValueError(
+            f"building_use_col '{col.building_use_col}' not found in buildings columns: "
+            f"{list(buildings_gdf.columns)}"
+        )
+    values = col.building_use_value if isinstance(col.building_use_value, list) else [col.building_use_value]
+    return buildings_gdf[col.building_use_col].isin(values)
+
+
 def _filter_buildings(buildings_gdf: gpd.GeoDataFrame, cfg: VerdanceConfig) -> gpd.GeoDataFrame:
     """Keep only buildings matching building_use_value if a use filter is configured.
 
@@ -664,20 +735,20 @@ def _filter_buildings(buildings_gdf: gpd.GeoDataFrame, cfg: VerdanceConfig) -> g
     are kept. File-based sources only (OSM is filtered at fetch by building_types).
     """
     col = cfg.columns
-    if not (col.building_use_col and col.building_use_value is not None):
+    mask = _use_filter_mask(buildings_gdf, cfg)
+    if mask is None:
         return buildings_gdf
-    if col.building_use_col not in buildings_gdf.columns:
-        raise ValueError(
-            f"building_use_col '{col.building_use_col}' not found in buildings columns: "
-            f"{list(buildings_gdf.columns)}"
-        )
     values = col.building_use_value if isinstance(col.building_use_value, list) else [col.building_use_value]
     n_before = len(buildings_gdf)
-    buildings_gdf = buildings_gdf[buildings_gdf[col.building_use_col].isin(values)].reset_index(drop=True)
-    logger.info(f"Filtered buildings on {col.building_use_col} in {values}: {n_before} → {len(buildings_gdf)}")
-    if buildings_gdf.empty:
+    kept = buildings_gdf[mask].reset_index(drop=True)
+    unrecorded = int(buildings_gdf[col.building_use_col].isna().sum())
+    logger.info(
+        f"Filtered buildings on {col.building_use_col} in {values}: {n_before} → {len(kept)}"
+        + (f" ({unrecorded} with no recorded use)" if unrecorded else "")
+    )
+    if kept.empty:
         raise ValueError(f"No buildings match building_use_value {values} in column '{col.building_use_col}'")
-    return buildings_gdf
+    return kept
 
 
 def park_eligibility(cfg: VerdanceConfig) -> dict:
@@ -719,6 +790,84 @@ def park_eligibility(cfg: VerdanceConfig) -> dict:
         "public_access_evidence": access,
         "quality_assessed": False,
     }
+
+
+def observer_definition(cfg: VerdanceConfig) -> str:
+    """Which buildings this study treats as homes, in words."""
+    col = cfg.columns
+    if col.building_use_col and col.building_use_value is not None:
+        values = col.building_use_value if isinstance(col.building_use_value, list) else [col.building_use_value]
+        return f"buildings with {col.building_use_col} in {values}"
+    if is_osm(cfg.data.buildings) and cfg.osm.building_types:
+        return f"OSM buildings tagged building in {cfg.osm.building_types}"
+    return "every building in the footprint layer"
+
+
+def t3_method(
+    cfg: VerdanceConfig,
+    *,
+    metric: str,
+    buffer: float | None = None,
+    params: dict | None = None,
+) -> dict:
+    """How this run counted the rule's "3", in enough detail to compare two cities.
+
+    Three trees "per home" is a different measurement depending on what a home
+    is, how far counts as near, what counts as a tree, and whether the trees
+    merely stand nearby or can actually be seen — and a bare count of three
+    carries none of it. `metric` is the choice between the two measures, and
+    the rest says what each one was applied to.
+
+    For the modelled measure the record also names what the sightlines were
+    tested against: every footprint verdance holds, the buildings excluded from
+    the study among them, the context ring beyond the study area, the crowns of
+    other trees, and the configured terrain. That entry records
+    what was configured rather than what was applied, because only the raster
+    engine reads it: the vector engine assumes flat ground whatever is set, and
+    which engine ran is not something this record can see.
+    """
+    params = params or {}
+    record = {
+        "metric": metric,
+        "measure": (
+            "trees whose crown is in a clear line of sight from a facade window"
+            if metric == "visibility"
+            else "trees within the buffer, whether in view or not"
+        ),
+        "observer_definition": observer_definition(cfg),
+        "radius_m": params.get("buffer", buffer),
+        "tree_criteria": {
+            "min_area_m2": params.get("tree_area"),
+            "min_height_m": params.get("tree_height"),
+        },
+        "height_sources": [spec.label for spec in cfg.heights.sources],
+    }
+    if metric != "visibility":
+        return record
+    v = cfg.visibility
+    db_dir = Path(cfg.output.base_dir) / "database"
+    record |= {
+        "observers": {
+            "points": f"facade points every {v.facade_spacing:g} m, {v.facade_offset:g} m outside the wall",
+            "eye_height_m": v.eye_height,
+            "storey_height_m": cfg.heights.storey_height,
+            "floors": "every floor; visible_trees_ground reports the ground floor alone",
+        },
+        "obstacles": {
+            "study_buildings": True,
+            "buildings_excluded_from_the_study": (db_dir / "excluded_buildings.parquet").exists(),
+            "context_ring_m": cfg.context_buffer,
+            "other_tree_crowns": True,
+        },
+        "terrain": {
+            "configured": cfg.terrain.source,
+            "note": (
+                "ground elevation is modelled by the raster engine only; the vector engine assumes flat "
+                "ground, which flatters a view uphill and denies one downhill"
+            ),
+        },
+    }
+    return record
 
 
 def canopy_provenance(

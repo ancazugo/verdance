@@ -22,6 +22,7 @@ from .pipeline import (
     build_buildings_overlay,
     canopy_provenance,
     ensure_dggs_files,
+    t3_method,
     park_eligibility,
     unit_output_name,
 )
@@ -654,6 +655,21 @@ def _resolve_status(
     return status, reason
 
 
+def t3_method_record(
+    cfg: VerdanceConfig,
+    *,
+    process: str,
+    metric: str,
+    buffer: float | None,
+    dggs: str | None = None,
+    dggs_resolution: int | None = None,
+) -> dict:
+    """`t3_method` filled in from the module's own run manifest."""
+    module_dir = module_output_dirs(Path(cfg.output.base_dir), dggs, dggs_resolution)[process]
+    status = read_module_status(module_dir, f"{buffer}m" if buffer is not None else None)
+    return t3_method(cfg, metric=metric, buffer=buffer, params=status.params)
+
+
 def canopy_record(
     cfg: VerdanceConfig,
     *,
@@ -1040,6 +1056,12 @@ def compute_compliance(
             cfg,
             process="T30" if rule_t30_buffer is None else "T30_buildings",
             buffer=rule_t30_buffer, sub_geo_level=sub_geo_level,
+            dggs=dggs, dggs_resolution=dggs_resolution,
+        ),
+        "verdance_t3": t3_method_record(
+            cfg,
+            process="Visibility" if rule_t3_metric == "visibility" else "T3",
+            metric=rule_t3_metric, buffer=rule_t3_buffer,
             dggs=dggs, dggs_resolution=dggs_resolution,
         ),
     })
@@ -1954,6 +1976,12 @@ def process_data(
                 "verdance_park_eligibility": park_eligibility(cfg),
                 "verdance_canopy": canopy_record(
                     cfg, process="T30", buffer=None, sub_geo_level=sub_geo_level,
+                    dggs=dggs, dggs_resolution=dggs_resolution,
+                ),
+                "verdance_t3": t3_method_record(
+                    cfg,
+                    process="Visibility" if rule_t3_metric == "visibility" else "T3",
+                    metric=rule_t3_metric, buffer=rule_t3_buffer,
                     dggs=dggs, dggs_resolution=dggs_resolution,
                 ),
             },

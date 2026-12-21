@@ -155,7 +155,7 @@ def build_building_heights(cfg: VerdanceConfig, overwrite: bool = False) -> Path
 
     from ..pipeline import all_buildings
 
-    buildings = all_buildings(cfg)  # the study area plus the context ring (obstacles for Visibility)
+    buildings = all_buildings(cfg)  # the study plus every other footprint: obstacles for Visibility need heights too
     boundaries = gpd.read_parquet(db_dir / "census_boundaries.parquet")
     results = [
         (spec.label, source_heights(cfg, spec, buildings, boundaries, overwrite=overwrite))
