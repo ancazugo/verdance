@@ -190,13 +190,44 @@ These runs used flat ground and no context ring. With FABDEM terrain and the 100
 
 Per unit it reports means — `tree_count_<b>m`, `canopy_cover` (area-weighted), `park_distance_manhattan` (road network) and `park_distance_euclidean`, plus `building_canopy_cover_<b>m`, `visible_trees_<b>m` and `visible_trees_ground_<b>m` when available — and `total_trees`. `total_trees` is filled with 0 for a unit absent from Tree_count's output, whose spatial join is inner-join by construction so an absent unit holds no tree — but only where Tree_count's manifest records that it finished that unit's region. For a unit in a region Tree_count failed on, or never attempted, the column is null rather than a zero that would read as a count. With Visibility it also reports `share_visible_<b>m`: the % of the unit's building–tree pairs within the buffer where the tree is in view (Σ visible ÷ Σ candidates).
 
-Because the rule is a test every home should pass, Merge also evaluates it **per building** and writes `database/T3_30_300_buildings.parquet` with `meets_3`, `meets_30`, `meets_300` and `meets_3_30_300`. The per-unit table gains `pct_meets_3`, `pct_meets_30`, `pct_meets_300` and `pct_meets_3_30_300` (% of buildings passing):
+Because the rule is a test every home should pass, Merge also evaluates it **per building** and writes `database/T3_30_300_buildings.parquet` with `meets_3`, `meets_30`, `meets_300` and `meets_3_30_300`. The per-unit table gains `pct_meets_3`, `pct_meets_30`, `pct_meets_300` and `pct_meets_3_30_300`, each with the counts behind it (see [Counts and denominators](#counts-and-denominators)):
 
 - **3** — at least 3 trees within `--rule_t3_buffer` metres (default `50`): counted by T3 (`--rule_t3_metric proximity`, the default) or visible from some floor (`--rule_t3_metric visibility`, needs Visibility at that buffer). Whenever both outputs exist the table keeps `meets_3_proximity` and `meets_3_visibility` beside `meets_3`, and the combined rule under each, `meets_3_30_300_proximity` and `meets_3_30_300_visibility` (with `pct_` of all four per unit), and the parquet's `verdance_rule` metadata records which metric and columns the rule used
 - **30** — canopy cover of the building's sub-geo unit (the neighbourhood reading of the rule) is ≥ 30 %; with `--rule_t30_buffer N`, T30_buildings canopy within N metres of the building instead
 - **300** — distance to the nearest park is ≤ 300 m, straight-line by default (`--rule_distance euclidean`, as in the WHO guideline) or `network`
 
 A criterion with missing input is left null and excluded from that percentage; the combined rule is only evaluated where all three are known. A criterion whose region the run recorded as **failed** is left null too, value or no value: modules write their per-region CSV only on success, so a region that succeeded once and failed on a later run keeps the earlier CSV on disk, and a number measured under a configuration the run has since superseded is not one the run stands behind. The one exception is the 300 m rule when `osm.fetch_buffer >= 300` (the 2 km default): a building with null park distance had no reachable park within the search buffer, so `meets_300` evaluates to `False` rather than null — but only where T300 actually searched that building's region (`t300_status` of `measured` or `unreachable`). Where T300 failed on the region or never ran it, the distance is null for an entirely different reason, and `meets_300` stays null rather than reporting a district as non-compliant because the run crashed on it. T3 and Visibility counts are proxies for "seeing" trees: T3 counts trees near the building, Visibility checks line of sight.
+
+### Counts and denominators
+
+A percentage does not say what it is over, and this one is not over what a reader assumes. `pct_meets_3` is the share of buildings meeting the criterion **among those where it is known** — a district whose T3 run failed on half its buildings reports the rate of the half that survived. That is the right denominator (a run that crashed should not drag a district's score down as though it had been measured and failed) but reading it as "% of buildings in the district" overstates how much of the district was looked at, and two runs over the same city can report the same 40 % with a thousand buildings behind it and with twelve.
+
+So every percentage is published with its own denominator. Per unit, for each criterion and for the combined rule:
+
+| Column | Meaning |
+|---|---|
+| `eligible_buildings` | Buildings of the unit in the overlay. One column, not one per criterion: eligibility is a property of the city, not of a module's run |
+| `evaluated_<flag>` | Buildings where the criterion is known — **the denominator of `pct_<flag>`** |
+| `pass_<flag>` / `fail_<flag>` | The two measured outcomes |
+| `unknown_<flag>` | `eligible_buildings` − `evaluated_<flag>`: a module that failed on the region, a value no run stands behind, or an identifier that never joined |
+
+`pass + fail + unknown` equals `eligible_buildings` for every criterion in every unit, and `pct_<flag>` is null rather than 0 % where nothing was evaluated. The parquet's `verdance_denominators` metadata maps each `pct_` column to its denominator column, so an export or a map can label a percentage without re-deriving the convention. The map labels these metrics "% of evaluated buildings meeting …" for the same reason.
+
+### Detecting a partial run
+
+A run that failed on one district writes the same full table as a clean one, with the same plausible percentages, so a script driving the pipeline needs something to branch on. Merge writes `database/merge_outcome.json` (`merge_outcome_<grid>.json` under a DGGS) beside the merged table:
+
+```json
+{
+  "outcome": "partial",
+  "eligible_buildings": 48213,
+  "units": 112,
+  "unknown": {"meets_3": 1840, "meets_30": 0, "meets_300": 1840, "meets_3_30_300": 1840},
+  "units_with_unknowns": {"meets_3": 4, "meets_30": 0, "meets_300": 4, "meets_3_30_300": 4}
+}
+```
+
+`outcome` is `complete` only when no criterion has an unknown anywhere. `units_with_unknowns` is there because one unmeasured building and half the city are both "partial" and a caller usually needs to tell them apart. A partial run still exits 0, since failing on one district of forty is ordinary and the rest of the table is worth having; `verdance --process Merge --fail_on_partial` exits 2 instead, for callers that must not publish a half-measured city.
 
 ### Status and evidence columns
 

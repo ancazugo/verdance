@@ -70,7 +70,7 @@ def _write_run(base, process, *, succeeded, failed=(), buffer=None, query_method
         region_output_path(directory, process, code, buffer).write_text("building_id,value\n1,1\n")
 
 
-def _city(base, *, t3_failed=(), t300_failed=(), stale_values=False):
+def _city(base, *, t3_failed=(), t300_failed=(), stale_values=False, t3_missing=()):
     """Write the consolidated parquets and manifests for a two-district city.
 
     A module that failed on a district leaves no CSV for it, so its rows are
@@ -85,6 +85,13 @@ def _city(base, *, t3_failed=(), t300_failed=(), stale_values=False):
     That is the only arrangement in which the status mask does any work — with
     the rows absent the value is null and `evaluate_rule` nulls the flag on its
     own, so a fixture without this case cannot tell the two apart.
+   
+    `t3_missing` drops a building from T3's output while its district finished,
+    which is what a building_id that did not match looks like on disk: the
+    region is `measured`, the building is eligible, and its count is null. It is
+    the only way to get a unit where eligible and evaluated differ without
+    failing the whole region, and so the only way to tell the two denominators
+    apart.
     """
     db = base / "database"
     db.mkdir(parents=True, exist_ok=True)
@@ -93,7 +100,7 @@ def _city(base, *, t3_failed=(), t300_failed=(), stale_values=False):
     t300_districts = [d for d in DISTRICTS if d not in t300_failed]
     if stale_values:
         t3_districts, t300_districts = list(DISTRICTS), list(DISTRICTS)
-    t3_ids = [b for d in t3_districts for b in DISTRICTS[d]]
+    t3_ids = [b for d in t3_districts for b in DISTRICTS[d] if b not in t3_missing]
     t300_ids = [b for d in t300_districts for b in DISTRICTS[d]]
 
     gpd.GeoDataFrame(
@@ -294,3 +301,111 @@ def test_a_stale_value_from_a_superseded_run_publishes_no_flag(spark, tmp_path):
     for flag in [*CRITERIA, "meets_3_30_300"]:
         passed, failed_n, unknown = _counts(out, flag)
         assert passed + failed_n + unknown == len(BUILDINGS)
+
+
+def test_the_counts_account_for_every_building_in_the_unit_table(spark, tmp_path):
+    """The published counts, not just the per-building flags, must close.
+
+    The invariant above is checked on the per-building table. This is the same
+    arithmetic on the unit table a user actually reads, which is computed by a
+    different path (`summarise_rule` groups, then `merge_all` joins the result
+    onto units from `boundaries`). A unit could drop out of that join and leave
+    the per-building table intact.
+    """
+    base = tmp_path / "counts"
+    _city(base, t3_failed=["D1"])
+    _run(spark, base)
+    units = pd.read_parquet(base / "database" / "T3_30_300_spectral.parquet").set_index("district")
+
+    assert sorted(units.index) == ["D1", "D2"]
+    assert units["eligible_buildings"].sum() == len(BUILDINGS)
+    for flag in [*CRITERIA, "meets_3_30_300"]:
+        closes = units[f"pass_{flag}"] + units[f"fail_{flag}"] + units[f"unknown_{flag}"]
+        assert (closes == units["eligible_buildings"]).all(), f"{flag} does not close per unit"
+        assert (units[f"evaluated_{flag}"] == units[f"pass_{flag}"] + units[f"fail_{flag}"]).all()
+
+    # D1's T3 failed, so its 3 is unknown for both buildings and its percentage
+    # has nothing behind it. D2 measured both.
+    assert units.loc["D1", "unknown_meets_3"] == 2
+    assert units.loc["D1", "evaluated_meets_3"] == 0
+    assert pd.isna(units.loc["D1", "pct_meets_3"]), "a percentage over nothing is not 0%"
+    assert units.loc["D2", "evaluated_meets_3"] == 2
+    assert units.loc["D2", "pct_meets_3"] == 100.0
+
+
+def test_a_percentage_is_over_evaluated_buildings_not_eligible_ones(spark, tmp_path):
+    """Which denominator `pct_` actually uses, in the one case that can tell.
+
+    D2 finished, but b4 is absent from T3's output — a building_id that did not
+    match. So D2 has two eligible buildings, one evaluated, and that one passes.
+    Over evaluated buildings that is 100%; over eligible buildings it would be
+    50%. Both are defensible numbers and only one is published, which is exactly
+    why the denominator has to be stated rather than assumed.
+
+    With D2's buildings either all measured or all unknown the two denominators
+    coincide, and the first version of this test passed under both.
+    """
+    base = tmp_path / "denominator"
+    _city(base, t3_missing=["b4"])
+    _run(spark, base)
+    units = pd.read_parquet(base / "database" / "T3_30_300_spectral.parquet").set_index("district")
+
+    assert units.loc["D2", "eligible_buildings"] == 2
+    assert units.loc["D2", "evaluated_meets_3"] == 1, "b4 never matched, so its 3 is unknown"
+    assert units.loc["D2", "unknown_meets_3"] == 1
+    assert units.loc["D2", "pass_meets_3"] == 1
+    assert units.loc["D2", "pct_meets_3"] == 100.0, "over evaluated buildings, not eligible ones"
+
+
+def test_the_unit_table_records_which_column_each_percentage_is_over(spark, tmp_path):
+    """Denominator labelling, in the file rather than only in the docs.
+
+    An export or a map reading the parquet can name the denominator without
+    re-deriving the `pct_` / `evaluated_` convention from column names.
+    """
+    import json
+
+    import pyarrow.parquet as pq
+
+    base = tmp_path / "meta"
+    _city(base)
+    _run(spark, base)
+
+    meta = pq.read_schema(base / "database" / "T3_30_300_spectral.parquet").metadata
+    denominators = json.loads(meta[b"verdance_denominators"])
+
+    assert denominators["pct_meets_3"] == "evaluated_meets_3"
+    assert denominators["pct_meets_3_30_300"] == "evaluated_meets_3_30_300"
+    units = pd.read_parquet(base / "database" / "T3_30_300_spectral.parquet")
+    for pct, denom in denominators.items():
+        assert pct in units.columns and denom in units.columns
+
+
+def test_a_partial_run_is_detectable_without_reading_the_table(spark, tmp_path):
+    """The plan's third clause: an automated caller needs something to branch on.
+
+    A partial run writes the same full table as a complete one and the same
+    plausible percentages. Before this, a script driving the pipeline had no way
+    to tell them apart short of recomputing the counts itself.
+    """
+    import json
+
+    partial = tmp_path / "partial"
+    _city(partial, t300_failed=["D2"])
+    _run(spark, partial)
+    out = json.loads((partial / "database" / "merge_outcome.json").read_text())
+
+    assert out["outcome"] == "partial"
+    assert out["eligible_buildings"] == len(BUILDINGS)
+    assert out["unknown"]["meets_300"] == 2
+    assert out["units_with_unknowns"]["meets_300"] == 1
+    assert out["unknown"]["meets_30"] == 0, "only the criterion that failed is unknown"
+
+    complete = tmp_path / "complete"
+    _city(complete)
+    _run(spark, complete)
+    done = json.loads((complete / "database" / "merge_outcome.json").read_text())
+
+    assert done["outcome"] == "complete"
+    assert all(v == 0 for v in done["unknown"].values())
+    assert done["units_with_unknowns"] == {c: 0 for c in done["unknown"]}
