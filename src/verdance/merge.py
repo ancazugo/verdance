@@ -866,12 +866,71 @@ def mask_flags_by_status(df: pd.DataFrame, sources: "list[CriterionSource]") -> 
     return df
 
 
+#: A locally adopted vegetation target's flag. Summarised like a rule flag and
+#: kept out of the rule itself — see `attach_local_target`.
+LOCAL_TARGET_FLAG = "meets_local_target"
+
+
 def rule_flag_columns(df: pd.DataFrame) -> list[str]:
-    """The rule flags present in `df`: the three criteria, the combined rule, and each per-metric variant."""
+    """The rule flags present in `df`: the three criteria, the combined rule, and each per-metric variant.
+
+    A locally adopted target is summarised alongside them, so a study that has
+    one gets its pass rate and its denominators published the same way — but it
+    is listed last and never enters `meets_3_30_300`.
+    """
     flags = ["meets_3", "meets_30", "meets_300", "meets_3_30_300"]
     # per-metric flags: meets_3_<metric> and meets_3_30_300_<metric>
     flags += [c for c in df.columns if c.startswith("meets_3_") and c != "meets_3_30_300"]
+    flags.append(LOCAL_TARGET_FLAG)
     return [f for f in dict.fromkeys(flags) if f in df.columns]
+
+
+def attach_local_target(df: pd.DataFrame, cfg: VerdanceConfig) -> pd.DataFrame:
+    """Add `meets_local_target` where the config declares one, beside the rule's flags.
+
+    Deliberately not part of `evaluate_rule`: the target is not a fourth
+    criterion of the rule, and a building meeting it has not met the rule's
+    "30". Keeping the two apart is the whole point — a dry city's vegetation
+    target and a temperate city's canopy share are both worth publishing and
+    are not the same measurement.
+    """
+    target = cfg.local_target
+    if not (target.name and target.column and target.threshold is not None):
+        return df
+    if target.column not in df.columns:
+        logger.warning(
+            f"local_target '{target.name}' tests {target.column!r}, which this run does not publish — "
+            f"{LOCAL_TARGET_FLAG} is left out"
+        )
+        return df
+    values = pd.to_numeric(df[target.column], errors="coerce")
+    met = values >= target.threshold if target.comparison == "ge" else values <= target.threshold
+    df = df.copy()
+    df[LOCAL_TARGET_FLAG] = met.astype("boolean").mask(values.isna())
+    logger.info(
+        f"local_target '{target.name}': {int((df[LOCAL_TARGET_FLAG] == True).sum())} of "  # noqa: E712
+        f"{int(df[LOCAL_TARGET_FLAG].notna().sum())} evaluated buildings meet it "
+        "(reported beside the rule, not inside it)"
+    )
+    return df
+
+
+def local_target_record(cfg: VerdanceConfig) -> dict | None:
+    """`verdance_local_target`: what the target is, who adopted it, and that it is not the rule's 30."""
+    target = cfg.local_target
+    if not (target.name and target.column and target.threshold is not None):
+        return None
+    return {
+        "name": target.name,
+        "column": target.column,
+        "threshold": target.threshold,
+        "comparison": target.comparison,
+        "units": target.units or None,
+        "adopted_by": target.adopted_by,
+        "note": target.note or None,
+        "flag": LOCAL_TARGET_FLAG,
+        "part_of_rule": False,
+    }
 
 
 def summarise_rule(
@@ -1205,6 +1264,7 @@ def compute_compliance(
     )
     evaluated = mark_partial_canopy(evaluated)
     evaluated = mask_flags_by_status(evaluated, sources)
+    evaluated = attach_local_target(evaluated, cfg)
 
     db_dir = Path(cfg.output.base_dir) / "database"
     write_parquet_with_metadata(evaluated, db_dir / f"{out_name}.parquet", {
@@ -1227,6 +1287,7 @@ def compute_compliance(
             dggs=dggs, dggs_resolution=dggs_resolution,
         ),
         "verdance_weights": weight_record(cfg, evaluated),
+        "verdance_local_target": local_target_record(cfg),
     })
 
     summary = summarise_rule(
@@ -2170,6 +2231,7 @@ def process_data(
                 ),
                 "verdance_weights": weight_record(cfg, result_df),
                 "verdance_spectral": spectral_record(cfg, dggs=dggs, dggs_resolution=dggs_resolution),
+                "verdance_local_target": local_target_record(cfg),
             },
         )
         write_run_outcome(

@@ -335,6 +335,19 @@ spectral:
   years: []                      # calendar years each season begins in, e.g. [2022, 2023]
   min_observations: 1            # below this many clear looks a unit is reported unknown
 
+# A locally adopted vegetation target, published beside the rule and never
+# inside it: in a dry city a municipality may adopt a vegetation-cover target
+# met by shrub, grass or shade structures, which is not a 30 % canopy share.
+# Name, column and threshold are declared together or not at all.
+local_target:
+  name: null            # e.g. "20 % vegetation cover"
+  column: null          # a published column: NDVI, canopy_cover, a local index
+  threshold: null
+  comparison: ge        # ge: reach the threshold | le: stay under it
+  units: ""             # for the label: "% cover", "index", "m2/person"
+  adopted_by: null      # the body whose target this is
+  note: ""              # the document it comes from, what vegetation it counts
+
 # Metres around the study area gathered as context: remote-source buildings
 # in this ring block views (never observers), and `-p Trees` segments the
 # ring's trees so they count for edge buildings in T3 and Visibility. 0 = off.

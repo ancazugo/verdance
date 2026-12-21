@@ -385,6 +385,38 @@ class WeightsConfig:
     """Where the counts came from, in words, recorded with the results."""
 
 
+#: Which way a locally adopted target is met.
+TARGET_COMPARISONS = ("ge", "le")
+
+
+@dataclass
+class LocalTargetConfig:
+    """A locally adopted vegetation target, reported beside the rule and never inside it.
+
+    The rule's "30" is tree canopy, and in a dry city tree canopy is the wrong
+    thing to ask for: an arid-climate municipality may adopt a vegetation-cover
+    target met by drought-adapted shrub, irrigated grass or shade structures,
+    and meeting it is a real achievement that is not a 30 % canopy share. Both
+    get published, labelled as what they are — folding the local target into
+    `meets_30` would make two cities' "30" mean different things while carrying
+    the same name.
+    """
+
+    name: str | None = None
+    """What the target is called locally, e.g. "20 % vegetation cover"."""
+    column: str | None = None
+    """The published column it is tested on (e.g. `NDVI`, `canopy_cover`, a local index)."""
+    threshold: float | None = None
+    comparison: str = "ge"
+    """`ge` — the column must reach the threshold; `le` — it must stay under it."""
+    units: str = ""
+    """The threshold's units, for the label: `% cover`, `m²/person`, an index value."""
+    adopted_by: str | None = None
+    """Who adopted it — the body whose target this is, which is what makes it local."""
+    note: str = ""
+    """Anything a reader needs: the document it comes from, what vegetation it counts."""
+
+
 @dataclass
 class SpectralConfig:
     """Options for the optional Spectral process: which observations count, and when.
@@ -489,6 +521,8 @@ class VerdanceConfig:
     """Per-building dwelling or resident counts, for a population-weighted reading."""
     spectral: SpectralConfig = field(default_factory=SpectralConfig)
     """Options for the optional Spectral process."""
+    local_target: LocalTargetConfig = field(default_factory=LocalTargetConfig)
+    """A locally adopted vegetation target, published beside the rule."""
     context_buffer: float = 100.0
     """Metres around the study area from which context is gathered: buildings that
     block views (Visibility) and trees that count for edge buildings (Trees, so T3

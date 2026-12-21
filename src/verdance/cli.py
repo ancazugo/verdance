@@ -6,6 +6,7 @@ verdance CLI — measure the 3-30-300 rule of urban greening.
 import inspect
 import concurrent.futures
 import time
+from datetime import date
 from pathlib import Path
 from typing import Optional
 
@@ -715,6 +716,179 @@ def validate(
         typer.echo(f"\n{len(errors)} error(s) found.", err=True)
         raise typer.Exit(1)
     typer.echo(f"\nConfig OK ({len(warnings)} warning(s)).")
+
+
+@app.command()
+def sample(
+    config: Path = typer.Option(..., "--config", "-c", exists=True, dir_okay=False, readable=True, help="Path to study-area YAML config file"),
+    size: int = typer.Option(..., "--size", help="How many reference units to examine in total"),
+    strata: list[str] = typer.Option(..., "--strata", help="Column(s) defining a stratum; repeat per column (e.g. --strata city --strata built_form)"),
+    table: Optional[Path] = typer.Option(None, "--table", help="Published table to sample from (default: database/T3_30_300_buildings.parquet)"),
+    id_column: str = typer.Option("building_id", "--id_column", help="Column identifying a unit in that table"),
+    allocation: str = typer.Option("proportional", "--allocation", help="proportional, equal or neyman"),
+    seed: int = typer.Option(0, "--seed", help="Any integer; the draw is reproducible from it"),
+    min_per_stratum: int = typer.Option(30, "--min_per_stratum", help="Fewest units any populated stratum may get"),
+    holdout: list[str] = typer.Option([], "--holdout", help="City reserved for evaluation, never used for tuning; repeat per city"),
+    city_column: Optional[str] = typer.Option(None, "--city_column", help="Column naming the city, required with --holdout"),
+    note: str = typer.Option("", "--note", help="What this sample is for, recorded in the protocol"),
+    out_dir: Optional[Path] = typer.Option(None, "--out_dir", help="Where to write protocol.json and sample.csv (default: <output>/assessment)"),
+    log_level: str = typer.Option("INFO", "--log_level", help="Logging level"),
+):
+    """Draw a reference sample from a finished run, and write the protocol it was drawn under.
+
+    The protocol records the strata, the allocation, the seed and the cities
+    held out, plus a fingerprint of the table sampled. `verdance assess` redraws
+    from it and reports whether the units examined are the units it chose — so a
+    sample reshaped after the results were seen no longer passes as a held-out
+    one. Fill in the reference columns of `sample.csv` from the field work, then
+    hand it back to `verdance assess`.
+    """
+    setup_logger(log_level)
+    cfg = load_config(config)
+    import pandas as pd
+
+    from .assess.sampling import SampleDesign, draw_sample, frame_fingerprint, split_holdout, write_protocol
+
+    frame = _published_table(cfg, table)
+    if id_column not in frame.columns:
+        typer.echo(f"Error: the table has no column '{id_column}'", err=True)
+        raise typer.Exit(1)
+    design = SampleDesign(
+        strata=list(strata), size=size, allocation=allocation, seed=seed,
+        holdout=list(holdout), city_column=city_column, min_per_stratum=min_per_stratum,
+        created=date.today().isoformat(), note=note,
+    )
+    try:
+        design.validate()
+        if design.holdout:
+            _, frame = split_holdout(frame, design)
+            typer.echo(f"Sampling within the held-out cities only: {len(frame)} units")
+        drawn = draw_sample(frame, design, id_column)
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1)
+
+    directory = Path(out_dir) if out_dir else Path(cfg.output.base_dir) / "assessment"
+    directory.mkdir(parents=True, exist_ok=True)
+    protocol_path = directory / "protocol.json"
+    write_protocol(protocol_path, design, frame_fingerprint(frame, id_column))
+    # The reference columns are written empty, for the field work to fill in.
+    from .assess.components import CRITERIA
+
+    for spec in CRITERIA.values():
+        drawn[spec.reference_column] = pd.NA
+    for column in ("survey_date", "source", "completeness"):
+        drawn[column] = pd.NA
+    sample_path = directory / "sample.csv"
+    drawn.to_csv(sample_path, index=False)
+    typer.echo(f"Drew {len(drawn)} units across {drawn['stratum'].nunique()} strata")
+    for stratum, count in drawn["stratum"].value_counts().sort_index().items():
+        typer.echo(f"  {stratum}: {count}")
+    typer.echo(f"Protocol: {protocol_path}")
+    typer.echo(f"Sample:   {sample_path}  (fill in {[s.reference_column for s in CRITERIA.values()]})")
+
+
+@app.command()
+def assess(
+    config: Path = typer.Option(..., "--config", "-c", exists=True, dir_okay=False, readable=True, help="Path to study-area YAML config file"),
+    reference: Optional[Path] = typer.Option(None, "--reference", exists=True, dir_okay=False, readable=True, help="Reference observations (CSV/parquet) with one row per examined unit"),
+    protocol: Optional[Path] = typer.Option(None, "--protocol", exists=True, dir_okay=False, readable=True, help="The sampling protocol the sample was drawn under"),
+    table: Optional[Path] = typer.Option(None, "--table", help="Published table to assess (default: database/T3_30_300_buildings.parquet)"),
+    id_column: str = typer.Option("building_id", "--id_column", help="Column identifying a unit in both tables"),
+    city_column: Optional[str] = typer.Option(None, "--city_column", help="Column naming the city, for per-city results"),
+    min_examined: int = typer.Option(30, "--min_examined", help="Fewest reference units a comparable figure may rest on"),
+    max_half_width: float = typer.Option(5.0, "--max_half_width", help="Widest half-interval, in percentage points, a comparable figure may carry"),
+    out_dir: Optional[Path] = typer.Option(None, "--out_dir", help="Where to write assessment.json and assessment.md (default: <output>/assessment)"),
+    log_level: str = typer.Option("INFO", "--log_level", help="Logging level"),
+):
+    """Assess a finished run against reference observations, and report where its evidence runs out.
+
+    Without `--reference` it still runs: the settings-sensitivity half of the
+    assessment needs no field work at all, and is the part that applies to every
+    study — the same buildings read under the settings the rule leaves open.
+    With reference observations it adds the component errors, the pass rate
+    corrected for them, and a per-criterion verdict on whether the figure can
+    carry a comparison between cities.
+    """
+    setup_logger(log_level)
+    cfg = load_config(config)
+    import pandas as pd
+
+    from .assess.report import EvidenceRule, assess_run, write_report
+    from .assess.sampling import read_protocol
+    from .merge import local_target_record
+    from .pipeline import WEIGHT_COLUMN
+
+    frame = _published_table(cfg, table)
+    design = None
+    if protocol is not None:
+        design, _ = read_protocol(protocol)
+    sample = frame.iloc[:0].copy()
+    if reference is not None:
+        observations = (
+            pd.read_parquet(reference) if reference.suffix == ".parquet"
+            else pd.read_csv(reference, dtype={id_column: "string"})
+        )
+        if id_column not in observations.columns:
+            typer.echo(f"Error: the reference file has no column '{id_column}'", err=True)
+            raise typer.Exit(1)
+        keep = [c for c in observations.columns if c not in frame.columns or c == id_column]
+        merged = frame.assign(**{id_column: frame[id_column].astype("string")}).merge(
+            observations[keep].assign(**{id_column: observations[id_column].astype("string")}),
+            on=id_column, how="inner",
+        )
+        missed = len(observations) - len(merged)
+        if missed:
+            typer.echo(f"  ! {missed} reference unit(s) are not in the published table and were left out", err=True)
+        sample = merged
+
+    report = assess_run(
+        frame, sample, design=design, id_column=id_column, city_column=city_column,
+        weight_col=WEIGHT_COLUMN if cfg.weights.column else None,
+        value_columns=_assessment_value_columns(frame.columns),
+        rule=EvidenceRule(min_examined=min_examined, max_half_width=max_half_width / 100),
+        local_target=local_target_record(cfg),
+    )
+    paths = write_report(Path(out_dir) if out_dir else Path(cfg.output.base_dir) / "assessment", report)
+    span = report["sensitivity"]["span"]
+    if span.get("points") is not None:
+        typer.echo(
+            f"Pass rate across {span['combinations']} setting combinations: "
+            f"{span['lowest']:.1f} % to {span['highest']:.1f} % ({span['points']:.1f} points)"
+        )
+    if len(sample):
+        for flag, result in report["criteria"].items():
+            if not result.get("available"):
+                continue
+            verdict = "comparable" if result["evidence"]["sufficient"] else "not comparable"
+            typer.echo(f"  {result['label']}: {result['examined']} examined, {verdict}")
+    else:
+        typer.echo("  ! No reference observations given: component accuracy was not assessed", err=True)
+    typer.echo(f"Report: {paths['markdown']}")
+
+
+def _published_table(cfg, table: Optional[Path]):
+    """The run's published per-building table, or whichever table was named."""
+    import pandas as pd
+
+    path = Path(table) if table else Path(cfg.output.base_dir) / "database" / "T3_30_300_buildings.parquet"
+    if not path.exists():
+        typer.echo(f"Error: no published table at {path} — run Merge first, or pass --table", err=True)
+        raise typer.Exit(1)
+    return pd.read_parquet(path) if path.suffix == ".parquet" else pd.read_csv(path)
+
+
+def _assessment_value_columns(columns) -> dict[str, str]:
+    """Which published column holds each criterion's own measurement, for the error table."""
+    from .assess.sensitivity import available_settings
+
+    settings = available_settings(columns)
+    chosen = {}
+    for criterion, flag in (("3", "meets_3"), ("30", "meets_30"), ("300", "meets_300")):
+        options = settings.get(criterion)
+        if options:
+            chosen[flag] = next(iter(options.values()))
+    return chosen
 
 
 def main():

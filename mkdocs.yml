@@ -80,6 +80,7 @@ nav:
   - Modules: modules.md
   - Data sources: data-sources.md
   - Visualising results: visualising.md
+  - Assessing a run: assessment.md
   - Troubleshooting: troubleshooting.md
   - Development: development.md
   - Licence and data: licence.md
@@ -89,4 +90,5 @@ nav:
       - Pipeline: api/pipeline.md
       - Data sources: api/data-sources.md
       - Optional modules: api/optional.md
+      - Assessment: api/assessment.md
       - Utilities: api/utils.md
