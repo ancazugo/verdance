@@ -371,6 +371,87 @@ def with_parent_code(df, geo_level: str, geo_code, sub_geo_level: str):
     return out
 
 
+def canonical_building_id(value) -> str | None:
+    """One building identifier as the string every verdance output keys it by.
+
+    - Integral numbers lose the decimal tail: a footprints column holding any
+      null comes back from pandas as float64, so id `1001` arrives as `1001.0`
+      and a plain `str()` writes `"1001"` in one place and `"1001.0"` in
+      another. (Same reason as `manifest._code_str`, for the same kind of harm.)
+    - Surrounding whitespace is stripped, so `" 1 "` and `"1"` are one building
+      rather than two rows that each hold half the measurements.
+    - Leading zeros are kept. `"01"` and `"1"` stay *different* buildings:
+      Colombian DANE and IGAC codes are fixed-width strings where the zero is
+      part of the identifier, and a run that folded them together would merge
+      two buildings' measurements into one row.
+    - Null, empty, or whitespace-only becomes None — a building with no
+      identifier cannot be reported, and saying so is better than inventing the
+      id `"nan"` or `""` and joining every such building to every other.
+    """
+    if value is None or (isinstance(value, float) and pd.isna(value)) or value is pd.NA or value is pd.NaT:
+        return None
+    if isinstance(value, bool):
+        # bool is an int subclass; True would canonicalise to "1" and collide
+        # with a real id. Nothing sane produces it, so it is not a valid id.
+        return None
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    text = str(value).strip()
+    return text or None
+
+
+def normalise_building_ids(df, column: str = "building_id"):
+    """Return `df` with `column` canonicalised to strings, reporting what that changed.
+
+    Applied once, at parquet-cache build time, so every module reads already
+    canonical identifiers and no join anywhere depends on Spark's implicit
+    coercion. That coercion was the problem: comparing a numeric `building_id`
+    with a string one casts the *string* side to the numeric type, which makes
+    `1`, `'1'`, `'01'` and `' 1 '` all the same building; collides past 2^53
+    when the numeric side is a double; and, under `spark.sql.ansi.enabled`
+    (optional in Spark 3.5, the default in Spark 4.0), aborts the whole job with
+    `CAST_INVALID_INPUT` on the first non-numeric id.
+
+    Normalising only the overlay would have been worse than doing nothing: T3
+    and T300 stringify their ids with `.astype(str)`, so the two sides would
+    disagree in a new way. Hence the cache, before any module reads it, and the
+    cache format version that goes with it (`utils.provenance.CACHE_VERSION`).
+
+    Two things are reported rather than silently fixed, because each means the
+    footprints cannot be measured per building as they stand: ids that
+    canonicalise to nothing, and distinct source values that canonicalise to the
+    same string.
+    """
+    if column not in df.columns:
+        return df
+    out = df.copy()
+    raw = out[column]
+    canonical = pd.Series([canonical_building_id(v) for v in raw], index=raw.index, dtype="object")
+
+    lost = int(canonical.isna().sum()) - int(pd.isna(raw).sum())
+    if lost > 0:
+        logger.warning(
+            f"{lost} buildings have a {column} that is blank or unusable; they keep a null identifier and "
+            "will be dropped by the per-building join, so they appear in no output and in no denominator."
+        )
+
+    # A collision created *here* — two different source values becoming one id —
+    # is not the same as duplicate ids already in the file, and only this check
+    # can see it.
+    present = canonical.notna()
+    distinct_before = raw[present].astype(str).nunique()
+    distinct_after = canonical[present].nunique()
+    if distinct_after < distinct_before:
+        logger.warning(
+            f"Normalising {column} merged {distinct_before - distinct_after} distinct source values into "
+            "shared identifiers (whitespace or a decimal tail told them apart). Those buildings' "
+            "measurements will be attributed to one row each; fix the identifiers at source."
+        )
+
+    out[column] = canonical
+    return out
+
+
 def save_csv_as_parquet(in_directory: Path, path_pattern: str, out_path: Path) -> pd.DataFrame:
     """Concatenate all CSVs matching path_pattern into a single parquet file."""
     csv_files = list(in_directory.glob(path_pattern))

@@ -16,6 +16,7 @@ from tqdm import tqdm
 from .config.loader import load_config
 from .dggs import RESOLUTION_RANGES, SYSTEM_NAMES, get_system
 from .utils.logging_config import setup_logger
+from .utils import provenance
 from .utils.manifest import write_run_manifest
 
 app = typer.Typer(help="verdance: 3-30-300 urban greening metrics")
@@ -94,6 +95,7 @@ def run(
     rule_distance: str = typer.Option("euclidean", "--rule_distance", help="Merge: park distance for the rule's '300': euclidean (straight line, WHO) or network"),
     rule_t3_metric: str = typer.Option("proximity", "--rule_t3_metric", help="Merge: the rule's '3' counts T3 trees within --rule_t3_buffer (proximity) or trees visible from some floor (visibility, needs Visibility at that buffer); both flags are reported"),
     fail_on_partial: bool = typer.Option(False, "--fail_on_partial", help="Merge: exit 2 if any criterion has unmeasured buildings, for callers that must not publish a partial run (the merged table and database/merge_outcome.json are written either way)"),
+    rebuild_cache: bool = typer.Option(False, "--rebuild_cache", is_flag=True, help="Rebuild database/ from the current inputs instead of reusing the cache; also the way past an inputs-changed refusal (every module then has to be re-run)"),
     parallel: bool = typer.Option(False, "--parallel", is_flag=True, help="Run geo codes in parallel"),
     n_workers: int = typer.Option(2, "--n_workers", help="Number of parallel workers"),
     log_level: str = typer.Option("INFO", "--log_level", help="Logging level"),
@@ -289,7 +291,7 @@ def run(
     sedona = get_spark()
     # only T300 walks the road network and parks; the rest skip ~900 MB of reads
     tables = load_tables(sedona, cfg, dggs=dggs, dggs_resolution=dggs_resolution,
-                         load_roads_parks=(process == "T300"))
+                         load_roads_parks=(process == "T300"), rebuild_cache=rebuild_cache)
     dirs = tables["output_dirs"]
 
     output_dir_map = {"T3": dirs["t3"], "T30": dirs["t30"], "T30_buildings": dirs["t30_buildings"], "T300": dirs["t300"], "Tree_count": dirs["tree_count"], "Visibility": dirs["visibility_vector"]}
@@ -358,6 +360,15 @@ def run(
             "geo_level": args_dict["geo_level"], "sub_geo_level": args_dict["sub_geo_level"], "buffer": buffer,
             # Decides whether an absent T3 building is a sparse zero or a bug.
             **({"query_method": query_method} if process == "T3" else {}),
+            # What this run measured against, and with which effective parameters,
+            # so a later retry into this directory can be told apart from a
+            # re-measurement under different settings (plan item 2).
+            "inputs_key": provenance.inputs_key(cfg),
+            "params": provenance.module_params(cfg, process, {
+                "buffer": buffer, "tree_area": tree_area, "tree_height": tree_height,
+                "query_method": query_method, "low_threshold": low_threshold,
+                "high_threshold": high_threshold, "gee_scale": gee_scale,
+            }),
         },
         merge_existing=(geo_code is not None),
     )

@@ -21,6 +21,8 @@ from pathlib import Path
 
 from loguru import logger
 
+from .provenance import describe_differences
+
 try:
     import fcntl
 except ImportError:  # pragma: no cover - not POSIX; locking degrades to none
@@ -60,6 +62,25 @@ def _code_str(code) -> str:
     if isinstance(code, float) and code.is_integer():
         return str(int(code))
     return str(code)
+
+
+def stale_regions(prev: dict, retried) -> list[str]:
+    """Regions a previous manifest recorded as succeeded that this run did not re-measure.
+
+    After a parameter change, these are exactly the regions whose files on disk
+    were measured with the superseded values — the list of what needs
+    re-running. A region being retried now is excluded: its result is about to
+    be replaced.
+    """
+    retried = {_code_str(c) for c in retried}
+    out = []
+    for code in prev.get("succeeded") or []:
+        if isinstance(code, bool) or not isinstance(code, (str, int, float)):
+            continue
+        text = _code_str(code)
+        if text not in retried:
+            out.append(text)
+    return sorted(out)
 
 
 def manifest_path(output_dir: Path, variant: str | None = None) -> Path:
@@ -211,16 +232,36 @@ def write_run_manifest(
 
         prev_hash, new_hash = prev.get("config_hash"), (config_hash(cfg) if cfg is not None else None)
         if prev_hash and new_hash and prev_hash != new_hash:
-            # Merged anyway: the codes still name the same geography, and only
-            # comparability is in doubt. Blocking every retry after a config
-            # tweak would be a usability regression for a guarantee this cannot
-            # yet deliver — enforcing it is plan item 2's fingerprint work.
-            logger.warning(
-                f"{path} was written under config_hash={prev_hash} but this retry is {new_hash}. "
-                "Merging regions measured under different configurations; the manifest records "
-                "superseded_config_hash so the mix is auditable."
-            )
+            # Recorded, not warned about. `config_hash` covers the whole config,
+            # so it changes when any unrelated setting does; the parameters that
+            # actually decide this module's numbers are compared below.
             merged_extra["superseded_config_hash"] = prev_hash
+
+        # The scoped checks: did this retry measure the same thing the regions
+        # already in the manifest were measured with?
+        new_extra = extra or {}
+        prev_inputs, new_inputs = prev.get("inputs_key"), new_extra.get("inputs_key")
+        if prev_inputs and new_inputs and prev_inputs != new_inputs:
+            logger.warning(
+                f"{path} records inputs_key={prev_inputs} but this retry ran against {new_inputs} — the "
+                "parquet input cache was rebuilt in between, so the regions already in this manifest "
+                f"were measured against different inputs. Re-run them: {stale_regions(prev, attempted)}"
+            )
+            merged_extra["superseded_inputs_key"] = prev_inputs
+
+        prev_params, new_params = prev.get("params"), new_extra.get("params")
+        if isinstance(prev_params, dict) and isinstance(new_params, dict):
+            changed = describe_differences(prev_params, new_params)
+            if changed:
+                stale = stale_regions(prev, attempted)
+                logger.warning(
+                    f"{path}: this retry changed {process}'s effective parameters —\n  "
+                    + "\n  ".join(changed)
+                    + f"\nThe {len(stale)} region(s) already recorded were measured with the previous "
+                    f"values and need re-running: {stale}"
+                )
+                merged_extra["superseded_params"] = prev_params
+                merged_extra["regions_needing_rerun"] = stale
 
         prev_attempted = _prev_codes(prev, "attempted")
         prev_ok = _prev_codes(prev, "succeeded")
@@ -390,6 +431,15 @@ class ModuleStatus:
     query_method: str | None = None
     #: Config fingerprint of the run, for comparability checks (plan item 2).
     config_hash: str | None = None
+    #: Hash of the parquet input cache's provenance record as it stood when this
+    #: module ran. Two modules sharing it measured the same footprints,
+    #: boundaries, CRS and cache format; differing, they did not. `None` for a
+    #: manifest written before provenance recording — unverifiable, not matching.
+    inputs_key: str | None = None
+    #: The effective parameters that decide this module's output (CLI overrides
+    #: included), as `provenance.module_params` scoped them. `None` for a
+    #: manifest written before they were recorded.
+    params: dict | None = None
 
     def status_for(self, geo_code) -> str:
         """`MEASURED`, `FAILED` or `INCOMPLETE` for one geo code.
@@ -524,11 +574,14 @@ def read_module_status(output_dir: Path, variant: str | None = None) -> ModuleSt
         value = manifest.get(key)
         return value if isinstance(value, str) else None
 
+    recorded_params = manifest.get("params")
     return ModuleStatus(
         succeeded, failed, attempted, recorded=True,
         geo_level=text("geo_level"),
         query_method=text("query_method"),
         config_hash=text("config_hash"),
+        inputs_key=text("inputs_key"),
+        params=recorded_params if isinstance(recorded_params, dict) else None,
     )
 
 
