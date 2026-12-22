@@ -6,7 +6,7 @@
 ## Intent and why
 
 `verdance viz` shows everything a run produced, and that is now too much: an LSOA
-offers 61 metrics, 34 of them bookkeeping counts, with buildings and areas coloured at
+offers 61 metrics, 35 of them bookkeeping counts, with buildings and areas coloured at
 the same time by two sets of controls. Nothing says what a number is, and "Trees within
 50 m" of an LSOA reads as something measured there when it is the average of its
 buildings. The satellite indices exist only as area averages. A complete run takes about
@@ -83,6 +83,8 @@ Colour  Canopy cover (%) ▾  ⓘ
   not make.
 - A step that fails, or that fails on every region, is reported as failed and the command
   exits non-zero. Merge still runs on what succeeded, as it does today.
+- A district too large for one Earth Engine request is measured in smaller groups of units.
+  Cambridge fails today for this reason, so a full run would too. The numbers are the same.
 - `verdance run` exits 1 when every region failed. Today it exits 0.
 - A failed raster download never leaves a raster from different settings in place, and
   does not discard the census averages already measured.
