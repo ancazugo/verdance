@@ -24,12 +24,23 @@ def _read_overture(overture_type: str, polygon_4326: Polygon | MultiPolygon) -> 
     frames = []
     # A study area crossing the antimeridian needs one read either side of the
     # line; its plain bounds would ask S3 for everything in between.
-    for bbox in antimeridian_bboxes(polygon_4326):
+    # Under overturemaps>=2.1.2, STAC returns None when a bbox overlaps no
+    # tiles (for example the ocean half of an antimeridian split), so skip
+    # empty halves and deduplicate features that straddle split bboxes by `id`.
+    bboxes = antimeridian_bboxes(polygon_4326)
+    for bbox in bboxes:
         reader = core.record_batch_reader(overture_type, bbox)
         if reader is None:
-            raise ValueError(f"Could not open the Overture Maps {overture_type} dataset — check network access to S3")
-        frames.append(_arrow_to_gdf(reader.read_all()))
+            logger.debug(f"Overture Maps {overture_type}: no STAC tiles intersect bbox {bbox}")
+            continue
+        part = _arrow_to_gdf(reader.read_all())
+        if not part.empty:
+            frames.append(part)
+    if not frames:
+        return gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
     gdf = frames[0] if len(frames) == 1 else gpd.GeoDataFrame(pd.concat(frames, ignore_index=True), crs="EPSG:4326")
+    if len(frames) > 1 and "id" in gdf.columns:
+        gdf = gdf.drop_duplicates(subset=["id"])
     if gdf.crs is None:
         gdf = gdf.set_crs("EPSG:4326")
     # the S3 read is bbox-based, so trim to the actual study-area polygon

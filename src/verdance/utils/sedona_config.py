@@ -97,6 +97,13 @@ def get_spark() -> SparkSession:
     # small machines and wasted most cores on large ones.
     master = os.getenv("VERDANCE_SPARK_MASTER") or os.getenv("SPARK_MASTER") or "local[*]"
     tmp = Path(tempfile.gettempdir())
+    tmp_str = str(tmp)
+    # Spark splits extraJavaOptions on whitespace unless quoted
+    if any(c.isspace() for c in tmp_str):
+        escaped = tmp_str.replace('"', '\\"')
+        java_tmpdir_opt = f'"-Djava.io.tmpdir={escaped}"'
+    else:
+        java_tmpdir_opt = f"-Djava.io.tmpdir={tmp_str}"
 
     builder = (
         SedonaContext.builder()
@@ -109,7 +116,7 @@ def get_spark() -> SparkSession:
         .config("spark.driver.memory", driver_mem)
         .config("spark.driver.maxResultSize", "15g")
         # keep Spark's files out of the working directory
-        .config("spark.driver.extraJavaOptions", f"-Djava.io.tmpdir={tmp}")
+        .config("spark.driver.extraJavaOptions", java_tmpdir_opt)
         .config("spark.sql.warehouse.dir", str(tmp / f"verdance-{_user()}" / "spark-warehouse"))
         .master(master)
     )

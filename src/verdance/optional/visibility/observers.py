@@ -46,7 +46,14 @@ def facade_points(
         empty_i = np.empty(0, dtype=np.int64)
         empty_f = np.empty(0, dtype=np.float64)
         return FacadePoints(empty_i, empty_f, empty_f, empty_f, empty_f, np.zeros(n_b, dtype=np.int64), np.zeros(n_b, dtype=np.int64))
-    parts = shapely.orient_polygons(parts, exterior_cw=False)  # CCW: the outside is on the right
+    if hasattr(shapely, "orient_polygons"):
+        parts = shapely.orient_polygons(parts, exterior_cw=False)  # CCW: the outside is on the right
+    else:
+        rings = shapely.get_exterior_ring(parts)
+        cw = ~shapely.is_ccw(rings)
+        if cw.any():
+            parts = parts.copy()
+            parts[cw] = shapely.reverse(parts[cw])
     coords, ring = shapely.get_coordinates(shapely.get_exterior_ring(parts), return_index=True)
 
     same = ring[:-1] == ring[1:]

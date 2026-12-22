@@ -20,6 +20,7 @@ from pyspark.sql.session import SparkSession
 from .config.schema import VerdanceConfig
 from .pipeline import _filter_parks, _filter_park_access
 from .utils.data_processing import filter_buffer_geometries, get_geometries, drop_geo_views, sql_str, write_csv_atomic
+from .utils.manifest import _code_str
 from .utils.run_status import (  # noqa: F401 — re-exported: T300 is what writes these
     ACCESS_OFF_NETWORK,
     BUILDING_OFF_NETWORK,
@@ -124,7 +125,11 @@ def get_road_graph_distances(
     geo_graph = ox.graph_from_gdfs(geo_road_nodes_gdf, geo_road_edges_gdf).to_undirected()
 
     def _snap(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
-        return snap_to_edges(gdf, geo_road_edges_gdf if geo_graph.number_of_nodes() else gdf.iloc[:0])
+        return snap_to_edges(
+            gdf,
+            geo_road_edges_gdf if geo_graph.number_of_nodes() else gdf.iloc[:0],
+            geo_road_nodes_gdf=geo_road_nodes_gdf if geo_graph.number_of_nodes() else None,
+        )
 
     return geo_graph, _snap(geo_park_access_gdf), _snap(geo_buildings_gdf)
 
@@ -133,6 +138,7 @@ SNAP_COLUMNS: dict[str, type] = {
     "snap_edge_u": object,
     "snap_edge_v": object,
     "snap_edge_key": object,
+    "snap_edge_mid": object,
     "snap_edge_length": float,
     "snap_pos": float,
     "snap_offset": float,
@@ -141,7 +147,11 @@ SNAP_COLUMNS: dict[str, type] = {
 }
 
 
-def snap_to_edges(gdf: gpd.GeoDataFrame, geo_road_edges_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+def snap_to_edges(
+    gdf: gpd.GeoDataFrame,
+    geo_road_edges_gdf: gpd.GeoDataFrame,
+    geo_road_nodes_gdf: gpd.GeoDataFrame | None = None,
+) -> gpd.GeoDataFrame:
     """Snap points to a position *along* their nearest road edge.
 
     Snapping to the nearest road *node* instead sends a walk between two
@@ -151,45 +161,104 @@ def snap_to_edges(gdf: gpd.GeoDataFrame, geo_road_edges_gdf: gpd.GeoDataFrame) -
     of the graph's vertices.
 
     Adds, per row: the edge snapped to (`snap_edge_u`, `snap_edge_v`,
-    `snap_edge_key`) and its `snap_edge_length`, the distance `snap_pos` along
-    that edge from `snap_edge_u`, and the straight-line `snap_offset` from the
-    point to the edge. `nearest_road_node` and `nearest_road_node_distance`
-    are kept as the cheaper endpoint and the cost of walking to it.
+    `snap_edge_key`, `snap_edge_mid`) and its `snap_edge_length`, the distance
+    `snap_pos` along that edge from `snap_edge_u`, and the straight-line
+    `snap_offset` from the point to the edge. `nearest_road_node` and
+    `nearest_road_node_distance` are kept as the cheaper endpoint and the cost
+    of walking to it.
 
     `snap_pos` is measured in `road_edge_length` units: where that differs
     from the geometry's own length the position is scaled, so a position and
-    a graph weight are never mixed on different scales.
+    a graph weight are never mixed on different scales. When `geo_road_nodes_gdf`
+    is supplied, edge vertex order is checked against `(u, v)` node positions so
+    file-based edges digitised opposite to `(u, v)` still measure `snap_pos`
+    from `snap_edge_u`. Rows with null or empty geometry are left unsnapped.
     """
     gdf = gdf.copy()
+    for col, dtype in SNAP_COLUMNS.items():
+        fill = None if dtype is object else float("nan")
+        gdf[col] = pd.Series([fill] * len(gdf), index=gdf.index, dtype=dtype)
     if gdf.empty or geo_road_edges_gdf.empty:
-        for col, dtype in SNAP_COLUMNS.items():
-            fill = None if dtype is object else float("nan")
-            gdf[col] = pd.Series([fill] * len(gdf), index=gdf.index, dtype=dtype)
         return gdf
 
     edges = geo_road_edges_gdf.reset_index()[["u", "v", "key", "road_edge_length", "geometry"]]
-    points = gpd.GeoDataFrame(geometry=gdf.geometry.centroid.to_numpy(), index=gdf.index, crs=gdf.crs)
-    near = gpd.sjoin_nearest(points, edges, how="left", distance_col="snap_offset")
-    near = near[~near.index.duplicated(keep="first")].reindex(gdf.index)
+    edges = edges[edges.geometry.notna() & ~edges.geometry.is_empty].reset_index(drop=True)
+    if edges.empty:
+        return gdf
 
-    idx = near["index_right"].to_numpy(dtype="int64")
+    # Check whether each edge's LineString starts at node `v` instead of node `u`
+    reversed_edge = np.zeros(len(edges), dtype=bool)
+    if geo_road_nodes_gdf is not None and not geo_road_nodes_gdf.empty:
+        node_xy = {
+            nid: (float(pt.x), float(pt.y))
+            for nid, pt in zip(geo_road_nodes_gdf.index, geo_road_nodes_gdf.geometry)
+            if pt is not None and not pt.is_empty
+        }
+        for i, (u, v, geom) in enumerate(zip(edges["u"], edges["v"], edges.geometry)):
+            pu, pv = node_xy.get(u), node_xy.get(v)
+            if pu is None or pv is None:
+                continue
+            start_pt = shapely.get_point(geom, 0)
+            if start_pt is None or start_pt.is_empty:
+                continue
+            sx, sy = float(start_pt.x), float(start_pt.y)
+            du = (sx - pu[0]) ** 2 + (sy - pu[1]) ** 2
+            dv = (sx - pv[0]) ** 2 + (sy - pv[1]) ** 2
+            if dv < du:
+                reversed_edge[i] = True
+
+    # Rounded midpoint distinguishes parallel opposite-direction streets between
+    # the same (u, v) nodes while remaining identical for a single street stored
+    # twice in reversed vertex order. Stored as a string so numpy never promotes
+    # 2-tuples into an unhashable 2D ndarray.
+    mids = shapely.line_interpolate_point(edges.geometry.to_numpy(), 0.5, normalized=True)
+    edge_mids = np.array(
+        [
+            f"{round(float(m.x), 1)},{round(float(m.y), 1)}" if (m is not None and not m.is_empty) else None
+            for m in mids
+        ],
+        dtype=object,
+    )
+
+    valid_geom = gdf.geometry.notna() & ~gdf.geometry.is_empty
+    if not valid_geom.any():
+        return gdf
+
+    valid_idx = gdf.index[valid_geom]
+    points = gpd.GeoDataFrame(
+        geometry=gdf.loc[valid_idx].geometry.centroid.to_numpy(), index=valid_idx, crs=gdf.crs
+    )
+    near = gpd.sjoin_nearest(points, edges, how="left", distance_col="snap_offset")
+    near = near[~near.index.duplicated(keep="first")].reindex(valid_idx)
+    matched = near["index_right"].notna()
+    if not matched.any():
+        return gdf
+
+    hit_idx = valid_idx[matched.to_numpy()]
+    idx = near.loc[hit_idx, "index_right"].to_numpy(dtype="int64")
     lines = edges.geometry.to_numpy()[idx]
     weights = edges["road_edge_length"].to_numpy(dtype=float)[idx]
     geom_length = shapely.length(lines)
-    along = shapely.line_locate_point(lines, points.geometry.to_numpy())
+    along = shapely.line_locate_point(lines, points.loc[hit_idx].geometry.to_numpy())
+    along = np.where(reversed_edge[idx], geom_length - along, along)
     scale = np.where(geom_length > 0, weights / np.where(geom_length > 0, geom_length, 1.0), 1.0)
+    pos = np.clip(along * scale, 0.0, weights)
+    offset = near.loc[hit_idx, "snap_offset"].to_numpy(dtype=float)
 
-    gdf["snap_edge_u"] = edges["u"].to_numpy()[idx]
-    gdf["snap_edge_v"] = edges["v"].to_numpy()[idx]
-    gdf["snap_edge_key"] = edges["key"].to_numpy()[idx]
-    gdf["snap_edge_length"] = weights
-    gdf["snap_pos"] = np.clip(along * scale, 0.0, weights)
-    gdf["snap_offset"] = near["snap_offset"].to_numpy(dtype=float)
+    u_arr = edges["u"].to_numpy()[idx]
+    v_arr = edges["v"].to_numpy()[idx]
+    to_u = offset + pos
+    to_v = offset + (weights - pos)
 
-    to_u = gdf["snap_offset"] + gdf["snap_pos"]
-    to_v = gdf["snap_offset"] + (gdf["snap_edge_length"] - gdf["snap_pos"])
-    gdf["nearest_road_node"] = np.where(to_u <= to_v, gdf["snap_edge_u"], gdf["snap_edge_v"])
-    gdf["nearest_road_node_distance"] = np.minimum(to_u, to_v)
+    gdf.loc[hit_idx, "snap_edge_u"] = u_arr
+    gdf.loc[hit_idx, "snap_edge_v"] = v_arr
+    gdf.loc[hit_idx, "snap_edge_key"] = edges["key"].to_numpy()[idx]
+    gdf.loc[hit_idx, "snap_edge_mid"] = pd.Series(list(edge_mids[idx]), index=hit_idx, dtype=object)
+    gdf.loc[hit_idx, "snap_edge_length"] = weights
+    gdf.loc[hit_idx, "snap_pos"] = pos
+    gdf.loc[hit_idx, "snap_offset"] = offset
+    gdf.loc[hit_idx, "nearest_road_node"] = np.where(to_u <= to_v, u_arr, v_arr)
+    gdf.loc[hit_idx, "nearest_road_node_distance"] = np.minimum(to_u, to_v)
     return gdf
 
 
@@ -205,13 +274,14 @@ def _street(row) -> tuple:
     """A key identifying the snapped edge regardless of which way round it is stored.
 
     Road data often holds a street as one row per direction. Keying on the
-    unordered node pair, the multi-edge key and the length lets two points on
-    the same street be recognised as such whichever row each snapped to,
-    while genuinely parallel edges between the same two nodes stay distinct.
+    unordered node pair, the multi-edge key, the length and the edge midpoint
+    lets two points on the same physical street be recognised as such whichever
+    row each snapped to, while parallel opposite-direction streets between the
+    same two nodes stay distinct.
     """
     u, v = row.snap_edge_u, row.snap_edge_v
     lo, hi = (u, v) if str(u) <= str(v) else (v, u)
-    return lo, hi, row.snap_edge_key, round(float(row.snap_edge_length), 6)
+    return lo, hi, row.snap_edge_key, round(float(row.snap_edge_length), 6), getattr(row, "snap_edge_mid", None)
 
 
 def _position_from_low_node(row, low) -> float:
@@ -280,15 +350,14 @@ def get_closest_park_manhattan(
             f"{unattachable_access} of {len(geo_park_access_gdf)} park access points are further than "
             f"{max_snap_distance:g} m from the network and were not attached to it"
         )
-    evidence_of = dict(zip(valid_access["park_id"], valid_access.get("access_evidence", pd.Series(dtype=object))))
+    has_evidence = "access_evidence" in valid_access.columns
     best_access: dict[object, tuple[float, object, float, object]] = {}
     for access in valid_access.itertuples():
+        ev = access.access_evidence if has_evidence else None
         for node, cost in _attachments(access):
             current = best_access.get(node)
             if current is None or cost < current[0]:
-                best_access[node] = (
-                    cost, access.park_id, float(access.snap_offset), evidence_of.get(access.park_id)
-                )
+                best_access[node] = (cost, access.park_id, float(access.snap_offset), ev)
 
     source = object()  # virtual node, cannot collide with road node ids
     graph = nx.Graph()
@@ -306,10 +375,11 @@ def get_closest_park_manhattan(
     # that street can walk straight to one instead of out via an endpoint
     access_by_street: dict[tuple, list[tuple[float, float, object, object]]] = defaultdict(list)
     for access in valid_access.itertuples():
+        ev = access.access_evidence if has_evidence else None
         street = _street(access)
         access_by_street[street].append((
             _position_from_low_node(access, street[0]), float(access.snap_offset),
-            access.park_id, evidence_of.get(access.park_id),
+            access.park_id, ev,
         ))
 
     columns = ["building_id", "closest_park_access_id", "distance_manhattan", *ROUTE_COLUMNS]
@@ -362,7 +432,7 @@ def get_closest_park_manhattan(
                     best_distance, best_park = candidate, park_id
                     best_access_offset, best_evidence = access_offset, evidence
 
-        if best_park is not None:
+        if np.isfinite(best_distance):
             status = ROUTED
             distance = round(best_distance, 1)
         else:
@@ -470,12 +540,12 @@ def process_geo_code(
     start_time = time.time()
     logger.info(f"T300: processing {geo_code}")
 
-    out_path = output_dir / f"T300_{geo_code}.csv"
-
-    if out_path.exists() and not overwrite:
-        return pd.read_csv(out_path)
+    out_path = output_dir / f"T300_{_code_str(geo_code)}.csv"
 
     try:
+        if out_path.exists() and not overwrite:
+            return pd.read_csv(out_path)
+
         geo_boundary_sdf = get_geometries(sedona, geo_level, geo_code, dissolve=True)
         geo_boundary_gdf = gpd.GeoDataFrame(geo_boundary_sdf.toPandas(), geometry="geometry", crs=cfg.crs)
 

@@ -4,6 +4,7 @@ Unknown keys, missing required sections and a geographic CRS are rejected here,
 so a typo fails in seconds rather than part-way through a long Spark run.
 """
 
+import math
 import re
 from dataclasses import fields
 from pathlib import Path
@@ -50,7 +51,17 @@ def _is_int(v) -> bool:
 
 
 def _is_num(v) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _col_or_default(columns_raw: dict, key: str, default: str) -> str:
+    """Return a non-empty string column/layer name from `columns`, falling back to `default` on null/absent."""
+    val = columns_raw.get(key)
+    if val is None:
+        return default
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"columns.{key} must be a non-empty string or null, got {val!r}")
+    return val
 
 
 def _require_dict(value, name: str) -> dict:
@@ -208,20 +219,20 @@ def load_config(path: str | Path) -> VerdanceConfig:
             building_height_col=columns_raw.get("building_height_col"),
             building_use_col=columns_raw.get("building_use_col"),
             building_use_value=columns_raw.get("building_use_value"),
-            road_node_id=columns_raw.get("road_node_id", "id"),
-            road_edge_start=columns_raw.get("road_edge_start", "start_node"),
-            road_edge_end=columns_raw.get("road_edge_end", "end_node"),
-            road_edge_length=columns_raw.get("road_edge_length", "length"),
+            road_node_id=_col_or_default(columns_raw, "road_node_id", "id"),
+            road_edge_start=_col_or_default(columns_raw, "road_edge_start", "start_node"),
+            road_edge_end=_col_or_default(columns_raw, "road_edge_end", "end_node"),
+            road_edge_length=_col_or_default(columns_raw, "road_edge_length", "length"),
             road_edge_layer=columns_raw.get("road_edge_layer", "road_link"),
             road_node_layer=columns_raw.get("road_node_layer", "road_node"),
-            park_id=columns_raw.get("park_id", "id"),
+            park_id=_col_or_default(columns_raw, "park_id", "id"),
             park_function_col=columns_raw.get("park_function_col"),
             park_function_value=columns_raw.get("park_function_value"),
             park_access_ref_col=columns_raw.get("park_access_ref_col"),
-            tree_height_col=columns_raw.get("tree_height_col", "height"),
-            tree_area_col=columns_raw.get("tree_area_col", "area"),
-            tree_id_col=columns_raw.get("tree_id_col", "treeID"),
-            tree_layer=columns_raw.get("tree_layer", "trees"),
+            tree_height_col=_col_or_default(columns_raw, "tree_height_col", "height"),
+            tree_area_col=_col_or_default(columns_raw, "tree_area_col", "area"),
+            tree_id_col=_col_or_default(columns_raw, "tree_id_col", "treeID"),
+            tree_layer=_col_or_default(columns_raw, "tree_layer", "trees"),
             geo_levels=columns_raw["geo_levels"],
             geo_level_labels=_level_mapping(columns_raw, "geo_level_labels"),
             geo_level_names=_level_mapping(columns_raw, "geo_level_names"),
@@ -411,7 +422,7 @@ def _parse_meta_chm(value) -> str | None:
 def _parse_park_min_area(value) -> float | None:
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+    if not _is_num(value) or value < 0:
         raise ValueError(f"park_min_area_ha must be a non-negative number (hectares), got {value!r}")
     return float(value)
 

@@ -76,7 +76,7 @@ data:
   # cannot tell you which: a mask read as a height model reports 0 % cover for
   # a fully wooded unit, so the product is declared and checked against the data.
   canopy_product: height
-  canopy_fraction_max: 100   # fraction only: 100 for percentages, 1 for a 0-1 share
+  # canopy_fraction_max: 100   # fraction only: 100 for percentages, 1 for a 0-1 share
   canopy_nodata: null        # e.g. 255; applied only to tiles that declare none
 
   # Glob for the CHM tiles under chm_tiles_dir (searched recursively; T30,

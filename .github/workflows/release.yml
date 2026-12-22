@@ -87,7 +87,11 @@ jobs:
             echo "CITATION.cff version=${CFF_VERSION} does not match tag v${VERSION}" >&2
             exit 1
           fi
-          CFF_DATE="$(sed -nE 's/^date-released:[[:space:]]*"?([0-9-]+)"?[[:space:]]*$/\1/p' CITATION.cff)"
+          CFF_DATE="$(sed -nE 's/^date-released:[[:space:]]*"?([0-9]{4}-[0-9]{2}-[0-9]{2})"?[[:space:]]*$/\1/p' CITATION.cff)"
+          if [ -z "$CFF_DATE" ]; then
+            echo "CITATION.cff is missing a valid YYYY-MM-DD date-released" >&2
+            exit 1
+          fi
           if [ "$CFF_DATE" \> "$(date -u +%F)" ]; then
             echo "CITATION.cff date-released=${CFF_DATE} is in the future" >&2
             exit 1

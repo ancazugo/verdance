@@ -55,9 +55,15 @@ PROVENANCE_FILENAME = "provenance.json"
 #: which is why the whole-config `config_hash` could only ever warn.
 PROCESS_PARAMS: dict[str, tuple[str, ...]] = {
     "T3": ("buffer", "tree_area", "tree_height", "query_method"),
-    "T30": ("low_threshold", "high_threshold", "gee_scale"),
-    "T30_buildings": ("buffer", "low_threshold", "high_threshold", "gee_scale"),
-    "T300": ("max_snap_distance",),
+    "T30": (
+        "low_threshold", "high_threshold", "gee_scale",
+        "canopy_source", "canopy_product", "canopy_fraction_max", "canopy_nodata",
+    ),
+    "T30_buildings": (
+        "buffer", "low_threshold", "high_threshold", "gee_scale",
+        "canopy_source", "canopy_product", "canopy_fraction_max", "canopy_nodata",
+    ),
+    "T300": ("max_snap_distance", "fetch_buffer", "park_min_area_ha", "park_function_col", "park_function_value"),
     "Tree_count": (),
     "Visibility": ("buffer", "tree_area", "tree_height"),
     "Spectral": (
@@ -160,6 +166,22 @@ def input_provenance(cfg) -> dict:
                     "road_edge_layer": col.road_edge_layer, "road_node_layer": col.road_node_layer,
                 },
             },
+            **(
+                {
+                    "weights": {
+                        "column": cfg.weights.column,
+                        "unit": cfg.weights.unit,
+                        "id_column": cfg.weights.id_column,
+                        **(
+                            {"file": _layer_fingerprint(cfg, cfg.weights.path)}
+                            if cfg.weights.path
+                            else {}
+                        ),
+                    }
+                }
+                if cfg.weights.column
+                else {}
+            ),
         },
     }
 
@@ -167,6 +189,20 @@ def input_provenance(cfg) -> dict:
 def inputs_key(cfg) -> str:
     """Short hash of `input_provenance`, for stamping a module manifest."""
     return _key(input_provenance(cfg))
+
+
+def _canopy_source_id(cfg) -> str | None:
+    """Identify which canopy source T30 / T30_buildings reads from `cfg`."""
+    d = cfg.data
+    if d.chm_tiles_dir:
+        return f"chm_tiles:{d.chm_tiles_dir}"
+    if d.meta_chm:
+        return f"meta_chm:{d.meta_chm}"
+    if d.canopy_height_ee_path:
+        return f"gee:{d.canopy_height_ee_path}"
+    if d.trees_dir:
+        return f"trees:{d.trees_dir}"
+    return None
 
 
 def module_params(cfg, process: str, run_params: dict) -> dict:
@@ -181,7 +217,20 @@ def module_params(cfg, process: str, run_params: dict) -> dict:
     names = PROCESS_PARAMS.get(process)
     if names is None:
         return {}
-    return {name: run_params[name] for name in names if name in run_params}
+    resolved = dict(run_params)
+    if cfg is not None:
+        if process in ("T30", "T30_buildings"):
+            resolved.setdefault("canopy_source", _canopy_source_id(cfg))
+            resolved.setdefault("canopy_product", cfg.data.canopy_product)
+            if cfg.data.canopy_product == "fraction":
+                resolved.setdefault("canopy_fraction_max", cfg.data.canopy_fraction_max)
+            resolved.setdefault("canopy_nodata", cfg.data.canopy_nodata)
+        elif process == "T300":
+            resolved.setdefault("fetch_buffer", cfg.osm.fetch_buffer)
+            resolved.setdefault("park_min_area_ha", cfg.park_min_area_ha)
+            resolved.setdefault("park_function_col", cfg.columns.park_function_col)
+            resolved.setdefault("park_function_value", cfg.columns.park_function_value)
+    return {name: resolved[name] for name in names if name in resolved}
 
 
 def write_provenance(db_dir: Path, record: dict) -> Path:

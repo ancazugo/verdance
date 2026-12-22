@@ -33,12 +33,15 @@ def _db_dir(cfg: VerdanceConfig) -> Path:
 
 def buildings_fingerprint(cfg: VerdanceConfig) -> str:
     """Identity of the footprints: size and modification time of database/buildings.parquet
-    and, when used, of the context-ring buildings."""
+    and, when present, of excluded_buildings.parquet and context_buildings.parquet."""
     paths = [_db_dir(cfg) / "buildings.parquet"]
+    excluded = _db_dir(cfg) / "excluded_buildings.parquet"
+    if excluded.exists():
+        paths.append(excluded)
     ctx = _db_dir(cfg) / "context_buildings.parquet"
     if ctx.exists() and cfg.context_buffer > 0:
         paths.append(ctx)
-    return "|".join(f"{p.stat().st_size}-{p.stat().st_mtime_ns}" for p in paths)
+    return "|".join(f"{p.name}:{p.stat().st_size}-{p.stat().st_mtime_ns}" for p in paths)
 
 
 def _key(payload) -> str:

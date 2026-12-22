@@ -74,12 +74,54 @@ def available_settings(columns) -> dict[str, dict[str, str]]:
     return found
 
 
-def flag_under(frame: pd.DataFrame, criterion: str, column: str) -> pd.Series:
-    """The criterion's verdict read from one column, as a nullable boolean."""
+def flag_under(
+    frame: pd.DataFrame,
+    criterion: str,
+    column: str,
+    *,
+    apply_canopy_bounds: bool = True,
+) -> pd.Series:
+    """The criterion's verdict read from one column, as a nullable boolean.
+
+    Respects Merge's published status/bound semantics where the columns exist:
+    - Criterion 300: a null distance with `t300_status == 'unreachable'` is `False`
+      rather than unknown (T300 searched >= 300 m and found no park).
+    - Criterion 30: when `canopy_cover_min`/`canopy_cover_max` belong to `column`
+      and straddle 30 %, the verdict is left unknown (`pd.NA`).
+    """
     threshold, comparison = _TESTS[criterion]
     values = pd.to_numeric(frame[column], errors="coerce")
     met = values >= threshold if comparison == "ge" else values <= threshold
-    return met.astype("boolean").mask(values.isna())
+    flag = met.astype("boolean").mask(values.isna())
+    if criterion == "300" and "t300_status" in frame.columns:
+        unreachable = values.isna() & (frame["t300_status"] == "unreachable")
+        flag = flag.mask(unreachable, False)
+    if (
+        criterion == "30"
+        and apply_canopy_bounds
+        and {"canopy_cover_min", "canopy_cover_max"} <= set(frame.columns)
+    ):
+        lo = pd.to_numeric(frame["canopy_cover_min"], errors="coerce")
+        hi = pd.to_numeric(frame["canopy_cover_max"], errors="coerce")
+        has_bounds = lo.notna() & hi.notna()
+        # Only apply the bounds to rows whose observed column matches the
+        # bounded interval (preventing unit bounds from masking a separate
+        # building-buffer column, or vice versa).
+        compatible = has_bounds & values.notna() & (lo <= values + 0.05) & (values <= hi + 0.05)
+        straddles = compatible & (lo < threshold) & (hi >= threshold)
+        bounded = (lo >= threshold).astype("boolean").mask(straddles)
+        flag = flag.where(~compatible, bounded)
+    return flag
+
+
+def _weighted_rate(flags: pd.Series, weights: pd.Series) -> tuple[float, float | None]:
+    known = flags.notna()
+    measured = weights.where(known, 0.0).fillna(0.0)
+    total = float(measured.sum())
+    if total <= 0:
+        return 0.0, None
+    passed = float(weights.where(known & (flags == True), 0.0).fillna(0.0).sum())  # noqa: E712
+    return total, float(100.0 * passed / total)
 
 
 def rate_under(frame: pd.DataFrame, choice: dict[str, str], weight_col: str | None = None) -> dict:
@@ -127,16 +169,28 @@ def sensitivity(
     """
     settings = settings if settings is not None else available_settings(frame.columns)
     labels = labels or {}
+    weights = (
+        pd.to_numeric(frame[weight_col], errors="coerce")
+        if (weight_col and weight_col in frame.columns)
+        else None
+    )
     per_criterion = {}
     for criterion, options in settings.items():
-        per_criterion[criterion] = [
-            {
-                "setting": label, "column": column,
-                "evaluated": int(flag_under(frame, criterion, column).notna().sum()),
-                "pass_rate": _rate(flag_under(frame, criterion, column)),
+        rows_c = []
+        for label, column in options.items():
+            flags = flag_under(frame, criterion, column)
+            entry: dict = {
+                "setting": label,
+                "column": column,
+                "evaluated": int(flags.notna().sum()),
+                "pass_rate": _rate(flags),
             }
-            for label, column in options.items()
-        ]
+            if weights is not None:
+                w_eval, w_rate = _weighted_rate(flags, weights)
+                entry["weighted_evaluated"] = w_eval
+                entry["weighted_pass_rate"] = w_rate
+            rows_c.append(entry)
+        per_criterion[criterion] = rows_c
 
     missing = [criterion for criterion in _TESTS if criterion not in settings]
     combinations: list[dict] = []
@@ -150,12 +204,17 @@ def sensitivity(
             combinations.append(row)
 
     rates = [row["pass_rate"] for row in combinations if row["pass_rate"] is not None]
-    span = {
+    span: dict = {
         "lowest": min(rates) if rates else None,
         "highest": max(rates) if rates else None,
         "points": (max(rates) - min(rates)) if rates else None,
         "combinations": len(combinations),
     }
+    if weights is not None:
+        w_rates = [row["weighted_pass_rate"] for row in combinations if row.get("weighted_pass_rate") is not None]
+        span["weighted_lowest"] = min(w_rates) if w_rates else None
+        span["weighted_highest"] = max(w_rates) if w_rates else None
+        span["weighted_points"] = (max(w_rates) - min(w_rates)) if w_rates else None
     return {
         "per_criterion": per_criterion,
         "combinations": combinations,

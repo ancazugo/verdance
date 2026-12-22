@@ -127,11 +127,14 @@ def process_geo_code_raster(
     params: VisibilityParams, output_dir: Path, overwrite: bool = True,
 ) -> pd.DataFrame | None:
     """Visible trees per building of one geo_code -> Visibility_<geo_code>_<buffer>m.csv."""
+    from ...utils.data_processing import write_csv_atomic
+    from ...utils.manifest import _code_str
+
     start = time.time()
-    out_path = Path(output_dir) / f"Visibility_{geo_code}_{int(params.buffer)}m.csv"
-    if out_path.exists() and not overwrite:
-        return pd.read_csv(out_path)
+    out_path = Path(output_dir) / f"Visibility_{_code_str(geo_code)}_{int(params.buffer)}m.csv"
     try:
+        if out_path.exists() and not overwrite:
+            return pd.read_csv(out_path)
         idx = inputs.owned(geo_level, geo_code)
         if len(idx) == 0:
             logger.warning(f"Visibility: no buildings in {geo_code}")
@@ -164,7 +167,7 @@ def process_geo_code_raster(
 
         sub = inputs.overlay[["building_id", sub_geo_level]].drop_duplicates("building_id")
         result = result.merge(sub, on="building_id", how="left")
-        result.to_csv(out_path, index=False)
+        write_csv_atomic(result, out_path)
         logger.info(
             f"Visibility: {geo_code} — {len(result)} buildings, {n_pairs} building-tree pairs, {len(tiles)} tiles "
             f"({mode} vegetation, {'terrain ' + cfg.terrain.source if cfg.terrain.source else 'flat ground'}) "

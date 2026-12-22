@@ -102,15 +102,53 @@ class DGGS(abc.ABC):
         one cell (mirrors the representative-point logic of the census overlay);
         a point on a shared cell edge intersects both cells and keeps one.
         """
-        sel = ", ".join(f"g.{c}" for c in code_cols)
+        from ..utils.data_processing import sql_ident
+
+        counts_row = sedona.sql(
+            f"SELECT COUNT(*) AS n_total, "
+            f"SUM(CASE WHEN building_id IS NULL THEN 1 ELSE 0 END) AS n_null "
+            f"FROM {buildings_view}"
+        ).first()
+        n_total = int(counts_row["n_total"] or 0)
+        n_null = int(counts_row["n_null"] or 0)
+        if n_null:
+            logger.warning(
+                f"{n_null} buildings have no building_id in this parquet cache, so they appear in no "
+                "output and in no denominator. Rerun with --rebuild_cache to give them one."
+            )
+        valid_buildings = n_total - n_null
+
+        sel = ", ".join(f"g.{sql_ident(c)}" for c in code_cols)
         overlay_df = sedona.sql(
             f"""
-            SELECT b.building_id, {sel}
-            FROM {buildings_view} b
+            WITH numbered AS (
+                SELECT monotonically_increasing_id() AS _row_id, building_id, geometry
+                FROM {buildings_view}
+                WHERE building_id IS NOT NULL
+            )
+            SELECT b._row_id, b.building_id, {sel}
+            FROM numbered b
             JOIN {grid_view} g ON ST_Intersects(g.geometry, ST_PointOnSurface(b.geometry))
             """
         ).toPandas()
-        return overlay_df.drop_duplicates(subset="building_id")
+
+        placed = int(overlay_df["_row_id"].nunique()) if not overlay_df.empty else 0
+        unplaced = max(0, valid_buildings - placed)
+        if unplaced:
+            logger.warning(
+                f"{unplaced} of {valid_buildings} buildings fall in no {'/'.join(code_cols)} cell and are "
+                "excluded from the overlay, so they appear in no output and in no denominator. Check that the "
+                "boundary file covers the buildings' extent and shares their CRS."
+            )
+        ambiguous = len(overlay_df) - placed
+        if ambiguous:
+            logger.warning(
+                f"{ambiguous} buildings lie on a boundary between two {'/'.join(code_cols)} cells and were "
+                "assigned to the first match. Their cell is arbitrary; if that share matters for your study, "
+                "disambiguate the boundaries or the footprints."
+            )
+
+        return overlay_df.drop(columns=["_row_id"]).drop_duplicates(subset="building_id")
 
 
 class SedonaSQLDGGS(DGGS):

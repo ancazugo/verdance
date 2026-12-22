@@ -30,6 +30,7 @@ from .utils.canopy import (
     split_by_height,
     with_coverage_bounds,
 )
+from .utils.manifest import _code_str
 from .utils.data_processing import (
     get_sub_geo_boundaries,
     find_overlapping_rasters,
@@ -110,8 +111,11 @@ def canopy_fraction_tiles(
                 continue
             # Outside the read guard: a nodata value that contradicts the file is
             # a fault in the config, not an unreadable tile, and skipping it here
-            # would leave the run with no tiles and a misleading reason.
-            chm_xr_lst.append(_apply_declared_nodata(temp_rast, nodata, file))
+            # would leave the run with no tiles and a misleading reason. Check only
+            # metadata here so the RAM guard below still runs before any tile is
+            # materialised in memory.
+            _check_declared_nodata(temp_rast, nodata, file)
+            chm_xr_lst.append(temp_rast)
 
         if not chm_xr_lst:
             raise FileNotFoundError("No readable CHM tiles overlap the boundary")
@@ -145,7 +149,10 @@ def canopy_fraction_tiles(
                 "of RAM; reprojection may double it. Consider a finer geo_level."
             )
         try:
-            merged_chm_xr = merge_arrays(chm_xr_lst, method="last" if overlap == "latest" else "max")
+            prepared = [_prepare_tile_for_merge(a, nodata) for a in chm_xr_lst]
+            merged_chm_xr = merge_arrays(
+                prepared, method="last" if overlap == "latest" else "max", nodata=np.nan
+            )
         except MemoryError as e:
             # the mosaic is a driver-side numpy/Python array (not Spark JVM heap)
             raise MemoryError(
@@ -166,17 +173,10 @@ def canopy_fraction_tiles(
     return binary
 
 
-def _apply_declared_nodata(rast: xr.DataArray, nodata: float | None, path: str) -> xr.DataArray:
-    """Mask `nodata` where the tile declares none itself; refuse a contradiction.
-
-    A product that ships 255 or -9999 as a plain number is read as data, which
-    makes a hole in the coverage either canopy or a negative tree. The config
-    can declare the value, but only where the file is silent: if the tile says
-    one thing and the config another, one of the two is wrong about this raster
-    and guessing which would decide the coverage of the whole study.
-    """
+def _check_declared_nodata(rast: xr.DataArray, nodata: float | None, path: str) -> None:
+    """Refuse a `canopy_nodata` setting that contradicts the tile's own nodata tag (metadata-only)."""
     if nodata is None:
-        return rast
+        return
     # With masked=True the file's own value moves to `encoded_nodata` and
     # `nodata` becomes NaN, so the encoded one is what the tile actually says.
     declared = rast.rio.encoded_nodata
@@ -188,7 +188,32 @@ def _apply_declared_nodata(rast: xr.DataArray, nodata: float | None, path: str) 
             "Remove data.canopy_nodata to trust the file, or fix the tiles — reading both as "
             "nothing would drop valid pixels, and reading either as data would invent canopy."
         )
-    return rast.where(rast != nodata)
+
+
+def _prepare_tile_for_merge(rast: xr.DataArray, nodata: float | None) -> xr.DataArray:
+    """Ensure every tile carries NaN nodata before `merge_arrays` so gaps stay NaN and overlaps don't wipe valid data."""
+    if nodata is not None:
+        base = rast.astype("float32") if np.issubdtype(rast.dtype, np.integer) else rast
+        return base.where(rast != nodata).rio.write_nodata(np.nan)
+    if rast.rio.nodata is None:
+        base = rast.astype("float32") if np.issubdtype(rast.dtype, np.integer) else rast
+        return base.rio.write_nodata(np.nan)
+    return rast
+
+
+def _apply_declared_nodata(rast: xr.DataArray, nodata: float | None, path: str) -> xr.DataArray:
+    """Mask `nodata` where the tile declares none itself; refuse a contradiction.
+
+    A product that ships 255 or -9999 as a plain number is read as data, which
+    makes a hole in the coverage either canopy or a negative tree. The config
+    can declare the value, but only where the file is silent: if the tile says
+    one thing and the config another, one of the two is wrong about this raster
+    and guessing which would decide the coverage of the whole study.
+    """
+    _check_declared_nodata(rast, nodata, path)
+    if nodata is None:
+        return rast
+    return _prepare_tile_for_merge(rast, nodata)
 
 
 def _as_canopy_fraction(
@@ -328,6 +353,18 @@ def get_canopy_cover_vector(
         either = pd.concat([pieces, _clip(heightless_gdf)], ignore_index=True)
         unknown_area = (_union_area(either) - canopy_area).clip(lower=0)
     surveyed = observed_area(subgeo_gdf, survey_extent)
+    # Any mapped canopy inside the unit that overhangs or sits outside the
+    # declared survey_extent is ground we *do* know has canopy — include it in
+    # observed_area_m2 so canopy_cover never exceeds 100 % and the overhanging
+    # crown is not double-counted as unobserved ground in canopy_cover_max.
+    if survey_extent is not None and not survey_extent.empty and not pieces.empty:
+        ext = survey_extent.to_crs(subgeo_gdf.crs) if survey_extent.crs and subgeo_gdf.crs else survey_extent
+        survey_geom = shapely.union_all(ext.geometry.values)
+        if survey_geom is not None and not survey_geom.is_empty:
+            diff_geoms = shapely.difference(pieces.geometry.values, survey_geom)
+            keep = (~shapely.is_missing(diff_geoms)) & (~shapely.is_empty(diff_geoms))
+            overhang = pieces.assign(geometry=diff_geoms).loc[keep]
+            surveyed = (surveyed + _union_area(overhang)).clip(upper=unit_areas)
     subgeo_gdf["canopy_area_m2"] = canopy_area.round(3)
     subgeo_gdf["canopy_modelled_m2"] = modelled_area.round(3)
     subgeo_gdf["canopy_unknown_m2"] = unknown_area.round(3)
@@ -343,13 +380,22 @@ def get_canopy_cover_vector(
 def heightless_share(
     subgeo_gdf: gpd.GeoDataFrame, trees_gdf: gpd.GeoDataFrame, heightless_gdf: gpd.GeoDataFrame,
 ) -> pd.Series:
-    """Per unit, the % of the mapped trees touching it that have no recorded height (0 where there are none)."""
+    """Per unit, the % of the mapped tree crowns touching it that have no recorded height (0 where there are none)."""
     units = subgeo_gdf[["geometry"]].reset_index(names="_idx")
 
-    def _count(trees: gpd.GeoDataFrame) -> pd.Series:
+    def _to_crowns(trees: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
         if trees.empty:
+            return trees
+        try:
+            return crown_geometries(trees)
+        except ValueError:
+            return trees[["geometry"]]
+
+    def _count(trees: gpd.GeoDataFrame) -> pd.Series:
+        crowns = _to_crowns(trees)
+        if crowns.empty:
             return pd.Series(0, index=subgeo_gdf.index)
-        hits = gpd.sjoin(units, trees[["geometry"]], how="inner", predicate="intersects")
+        hits = gpd.sjoin(units, crowns[["geometry"]], how="inner", predicate="intersects")
         return hits.groupby("_idx").size().reindex(subgeo_gdf.index).fillna(0)
 
     total = _count(trees_gdf)
@@ -383,12 +429,12 @@ def process_geo_code(
     start_time = time.time()
     logger.info(f"T30: processing {geo_code}")
 
-    out_path = output_dir / f"T30_{geo_code}.csv"
-
-    if out_path.exists() and not overwrite:
-        return pd.read_csv(out_path)
+    out_path = output_dir / f"T30_{_code_str(geo_code)}.csv"
 
     try:
+        if out_path.exists() and not overwrite:
+            return pd.read_csv(out_path)
+
         geo_boundary_sdf = get_sub_geo_boundaries(sedona, geo_level, geo_code, sub_geo_level)
         geo_boundary_gdf = gpd.GeoDataFrame(geo_boundary_sdf.toPandas(), geometry="geometry", crs=cfg.crs)
 

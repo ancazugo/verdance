@@ -28,6 +28,7 @@ CLOUD_SCORE_COLLECTION = "GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED"
 
 #: Sentinel-2 L2A scene classification band, and the classes screened out of it.
 SCL_BAND = "SCL"
+SCL_DEFECTIVE_CLASSES = (1,)  # saturated or defective pixels
 SCL_CLOUD_CLASSES = (8, 9, 10)  # cloud medium probability, cloud high probability, thin cirrus
 SCL_SHADOW_CLASSES = (3,)  # cloud shadow
 
@@ -105,7 +106,10 @@ def date_windows(
     """The date ranges to query: the configured season per year, or the plain range.
 
     The seasonal window wins where one is configured, because it is the more
-    specific statement of the same thing.
+    specific statement of the same thing. Note that `season_end` is inclusive
+    (extended by one day for Earth Engine's half-open `filterDate`), whereas
+    a plain `(start_date, end_date)` range is passed directly to Earth Engine
+    with `end_date` exclusive.
     """
     if season_start and season_end:
         return season_windows(season_start, season_end, list(years))
@@ -186,9 +190,29 @@ def screen_clouds(
         if mask_shadows and has_scl:
             collection = collection.map(_scl_masker(SCL_SHADOW_CLASSES))
     else:
-        classes = SCL_CLOUD_CLASSES + (SCL_SHADOW_CLASSES if mask_shadows else ())
+        classes = SCL_DEFECTIVE_CLASSES + SCL_CLOUD_CLASSES + (SCL_SHADOW_CLASSES if mask_shadows else ())
         collection = collection.map(_scl_masker(classes))
     return collection
+
+
+def _cloud_cover_property(collection: "ee.ImageCollection", imagery_ee_path: str) -> str | None:
+    """Scene-level cloud percentage property for `imagery_ee_path`, or None if absent."""
+    upper = imagery_ee_path.upper()
+    if "S2" in upper:
+        return "CLOUDY_PIXEL_PERCENTAGE"
+    if "LANDSAT" in upper:
+        return "CLOUD_COVER"
+    try:
+        first = collection.first()
+        if hasattr(first, "propertyNames"):
+            props = set(first.propertyNames().getInfo() or [])
+            for candidate in ("CLOUDY_PIXEL_PERCENTAGE", "CLOUD_COVER"):
+                if candidate in props:
+                    return candidate
+            return None
+    except Exception:
+        pass
+    return "CLOUDY_PIXEL_PERCENTAGE"
 
 
 def build_collection(
@@ -206,19 +230,24 @@ def build_collection(
     import ee
 
     union_geom = geo_level_filt_fc.union().geometry()
-    collection = (
-        ee.ImageCollection(imagery_ee_path)
-        .filter(_window_filter(windows))
-        .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", cloud_coverage))
-        .filterBounds(union_geom)
-    )
+    base_collection = ee.ImageCollection(imagery_ee_path)
+    collection = base_collection.filter(_window_filter(windows))
+    cloud_prop = _cloud_cover_property(base_collection, imagery_ee_path)
+    if cloud_prop is not None:
+        collection = collection.filter(ee.Filter.lt(cloud_prop, cloud_coverage))
+    collection = collection.filterBounds(union_geom)
+    # Check SCL band availability on the unfiltered dataset collection rather
+    # than the filtered region collection: when 0 scenes pass filters for one
+    # region on S2_SR_HARMONIZED, `collection.first()` is null and must not
+    # trigger a false "collection does not carry SCL" error.
+    has_scl = has_band(base_collection, SCL_BAND) if cloud_mask != "none" else False
     return screen_clouds(
         collection,
         cloud_mask=cloud_mask,
         cloud_score_band=cloud_score_band,
         cloud_score_threshold=cloud_score_threshold,
         mask_shadows=mask_shadows,
-        has_scl=has_band(collection, SCL_BAND) if cloud_mask != "none" else False,
+        has_scl=has_scl,
     )
 
 
@@ -231,21 +260,43 @@ def composite_indices(
 
     Each index is composited independently per pixel with `composite`: "max"
     (default; the greenest-pixel style composite used by earlier verdance
-    results) or "median". The extra `clear_observations` band counts how many
-    screened observations each pixel's value came from, which is the difference
-    between a value and a lucky glimpse — and is 0 where the pixel was never
-    seen clear, which is how "unknown" is told from "low".
+    results) or "median". Bands are scaled to reflectance via `scaleAndOffset()`
+    before calling `spectralIndices()` (required by eemont for indices with
+    additive or scale constants such as EVI/SAVI, and for Landsat C2 SR). The
+    extra `clear_observations` band counts how many screened observations each
+    pixel's value came from, which is the difference between a value and a lucky
+    glimpse — and is 0 where the pixel was never seen clear (including when 0
+    scenes matched the region), which is how "unknown" is told from "low".
     """
     if composite not in ("max", "median"):
         raise ValueError(f"composite must be 'max' or 'median', got {composite!r}")
     if not spectral_indexes:
         raise ValueError("Spectral: no spectral index requested")
-    import eemont  # noqa: F401 — registers .spectralIndices() on ee.ImageCollection
+    import ee
+    import eemont  # noqa: F401 — registers .scaleAndOffset() and .spectralIndices()
+
+    # Scale to reflectance [0, 1] *after* cloud screening (scaleAndOffset drops
+    # non-reflectance bands such as cs_cdf and SCL).
+    if hasattr(collection, "scaleAndOffset"):
+        collection = collection.scaleAndOffset()
 
     indices = collection.spectralIndices(spectral_indexes).select(spectral_indexes)
     image = indices.max() if composite == "max" else indices.median()
     counts = indices.select([spectral_indexes[0]]).count().rename(OBSERVATIONS_COLUMN).unmask(0)
-    return image.addBands(counts)
+    non_empty = image.addBands(counts)
+    # Empty collections return a 0-band image from `.count()`, which fails
+    # `.rename(OBSERVATIONS_COLUMN)` on the EE server. Guard with a server-side
+    # `ee.Algorithms.If` so 0-scene regions yield masked indices + 0 observations.
+    if hasattr(collection, "size") and hasattr(ee, "Algorithms"):
+        empty_indices = (
+            ee.Image.constant([0] * len(spectral_indexes))
+            .rename(spectral_indexes)
+            .toFloat()
+            .updateMask(ee.Image(0))
+        )
+        empty_counts = ee.Image.constant(0).rename(OBSERVATIONS_COLUMN).toInt32()
+        return ee.Image(ee.Algorithms.If(collection.size().gt(0), non_empty, empty_indices.addBands(empty_counts)))
+    return non_empty
 
 
 def get_imagery(
@@ -364,18 +415,22 @@ def process_geo_code(
     DataFrame, the cached CSV when overwrite is False, or None on error. Fills
     `dates_out` with the scenes actually observed, for the run manifest.
     """
+    from ..utils.manifest import _code_str
+
     start_time = time.time()
-    logger.info(f"Spectral: processing {geo_code}")
+    code_key = _code_str(geo_code)
+    logger.info(f"Spectral: processing {code_key}")
 
-    out_path = output_dir / f"Spectral_{geo_code}.csv"
-    if out_path.exists() and not overwrite:
-        return pd.read_csv(out_path)
-
+    out_path = output_dir / f"Spectral_{code_key}.csv"
     try:
+        if out_path.exists() and not overwrite:
+            return pd.read_csv(out_path)
+
         import ee
 
+        ee_code = geo_code.item() if hasattr(geo_code, "item") else geo_code
         boundaries_fc = ee.FeatureCollection(gee_boundaries_asset)
-        filt_fc = boundaries_fc.filter(ee.Filter.eq(geo_level, geo_code))
+        filt_fc = boundaries_fc.filter(ee.Filter.eq(geo_level, ee_code))
         sub_values = filt_fc.aggregate_array(sub_geo_level).distinct()
         collection = build_collection(
             filt_fc, imagery_ee_path, windows, cloud_coverage,
@@ -386,14 +441,20 @@ def process_geo_code(
         if dates_out is not None:
             observed = observation_dates(collection)
             if observed:
-                dates_out[geo_code] = observed
+                dates_out[code_key] = observed
 
         def dissolve_by_code(sub_code):
             geom = filt_fc.filter(ee.Filter.eq(sub_geo_level, sub_code)).union().geometry()
             return ee.Feature(geom).set(sub_geo_level, sub_code)
 
         sub_boundaries_fc = ee.FeatureCollection(sub_values.map(dissolve_by_code))
-        results = calculate_median_index(imagery_ic, sub_boundaries_fc).getInfo()["features"]
+        reduced = calculate_median_index(imagery_ic, sub_boundaries_fc)
+        if hasattr(reduced, "select"):
+            reduced = reduced.select(
+                [sub_geo_level, *spectral_indexes, OBSERVATIONS_COLUMN],
+                retainGeometry=False,
+            )
+        results = reduced.getInfo()["features"]
         geo_spectral_df = pd.DataFrame([f["properties"] for f in results])
         missing_idx = [idx for idx in spectral_indexes if idx not in geo_spectral_df.columns]
         if missing_idx:

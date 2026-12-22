@@ -503,7 +503,10 @@ def segment_raster(
         full = Window(0, 0, src.width, src.height)
         window = full
         if bounds is not None:
-            window = from_bounds(*bounds, transform=src.transform).round_offsets().round_lengths()
+            raw_w = from_bounds(*bounds, transform=src.transform)
+            c0, r0 = math.floor(raw_w.col_off), math.floor(raw_w.row_off)
+            c1, r1 = math.ceil(raw_w.col_off + raw_w.width), math.ceil(raw_w.row_off + raw_w.height)
+            window = Window(c0, r0, c1 - c0, r1 - r0)
             try:
                 window = window.intersection(full)
             except rasterio.errors.WindowError:
@@ -537,7 +540,16 @@ def segment_raster(
         df = pd.concat(parts, ignore_index=True)
         gdf = gpd.GeoDataFrame(df.drop(columns="geometry"), geometry=shapely.from_wkb(df["geometry"].values), crs=crs)
     else:
-        gdf = gpd.GeoDataFrame(columns=["height", "area", "top_x", "top_y"], geometry=[], crs=crs)
+        gdf = gpd.GeoDataFrame(
+            {
+                "height": pd.Series(dtype="float64"),
+                "area": pd.Series(dtype="float64"),
+                "top_x": pd.Series(dtype="float64"),
+                "top_y": pd.Series(dtype="float64"),
+            },
+            geometry=gpd.GeoSeries([], crs=crs),
+            crs=crs,
+        )
     gdf.insert(0, "treeID", np.arange(1, len(gdf) + 1))
 
     if dst_crs is not None and not crs.equals(CRS.from_user_input(dst_crs)):
@@ -572,6 +584,7 @@ def process_geo_code(
     polygons (or centroids) in cfg.crs — the column names T3 expects by
     default. Returns the output path, or None on error.
     """
+    from ..utils.manifest import _code_str
     from .chm_sources import chm_mosaic, boundary_bounds_in
 
     if not cfg.data.trees_dir:
@@ -579,14 +592,16 @@ def process_geo_code(
     out_dir = Path(cfg.data.trees_dir)
     if out_dir.suffix:
         raise ValueError(f"data.trees_dir must be a directory for the Trees process, got file path {out_dir}")
-    out_path = out_dir / f"trees_{geo_code}.parquet"
+    code_key = _code_str(geo_code)
+    out_path = out_dir / f"trees_{code_key}.parquet"
     if out_path.exists() and not overwrite:
         return out_path
 
     ts = cfg.tree_segmentation
     try:
         p = get_params(ts.preset, **ts.params)
-        boundary = boundaries_gdf.loc[boundaries_gdf[geo_level] == geo_code].to_crs(cfg.crs).dissolve()
+        col_codes = boundaries_gdf[geo_level].map(lambda v: _code_str(v) if pd.notna(v) else None)
+        boundary = boundaries_gdf.loc[col_codes == code_key].to_crs(cfg.crs).dissolve()
         if boundary.empty:
             raise ValueError(f"{geo_code} not found in {geo_level}")
         cache = cache_dir_for(cfg)
@@ -594,7 +609,7 @@ def process_geo_code(
         context = boundary.buffer(halo).to_frame("geometry")
 
         layers = chm_mosaic(
-            context, chm_source(cfg), cache, f"{geo_level}_{geo_code}",
+            context, chm_source(cfg), cache, f"{geo_level}_{code_key}",
             chm_tiles_dir=cfg.data.chm_tiles_dir, chm_pattern=cfg.data.chm_pattern, overlap=cfg.data.chm_overlap,
             meta_version=cfg.data.meta_chm or "v1",
         )
@@ -605,8 +620,9 @@ def process_geo_code(
             n_workers=n_workers, geometry=ts.geometry, dst_crs=cfg.crs, region=region,
         )
         # a tree belongs to the geo_code containing its treetop
-        inside = shapely.intersects_xy(boundary.geometry.iloc[0], trees["top_x"].values, trees["top_y"].values)
-        trees = trees.loc[inside].reset_index(drop=True)
+        if not trees.empty:
+            inside = shapely.intersects_xy(boundary.geometry.iloc[0], trees["top_x"].values, trees["top_y"].values)
+            trees = trees.loc[inside].reset_index(drop=True)
         trees["treeID"] = np.arange(1, len(trees) + 1)
 
         out_dir.mkdir(parents=True, exist_ok=True)

@@ -160,7 +160,7 @@ def test_each_process_asks_only_for_what_it_reads(tmp_path):
     cfg = load_config(_offline_config(tmp_path))
 
     assert missing_inputs(cfg, "T30") == []
-    assert missing_inputs(cfg, "Spectral") == []
+    assert any("gee_boundaries_asset" in m for m in missing_inputs(cfg, "Spectral"))
     assert [m for m in missing_inputs(cfg, "T3") if "buildings" in m]
     assert [m for m in missing_inputs(cfg, "T300") if "parks_access" in m]
     assert any("trees_dir" in m for m in missing_inputs(cfg, "Tree_count"))

@@ -100,14 +100,25 @@ def read_dem(layers: list, crs: str, transform: Affine, shape: tuple) -> np.ndar
 
 def read_chm(layers: list, crs: str, transform: Affine, shape: tuple, res: float) -> np.ndarray:
     """Canopy heights from CHM layers (shared grid; per-pixel max across layers) warped onto the grid; no data -> 0."""
+    from pyproj import CRS as PyprojCRS, Transformer
+
     veg = np.zeros(shape, np.float32)
     for path in layers:
         with rasterio.open(path) as src:
             src_res = abs(src.transform.a)
-            if src.crs is not None and src.crs.is_projected:
-                from ..tree_segmentation import ground_scale
-                cx, cy = src.xy(src.height // 2, src.width // 2)
-                src_res *= ground_scale(src.crs, cx, cy)
+            if src.crs is not None:
+                pcrs = PyprojCRS.from_user_input(src.crs)
+                if pcrs.is_projected:
+                    unit_factor = (pcrs.axis_info[0].unit_conversion_factor or 1.0) if pcrs.axis_info else 1.0
+                    src_res *= unit_factor
+                    method = (pcrs.coordinate_operation.method_name if pcrs.coordinate_operation else "").lower()
+                    if "mercator" in method and "transverse" not in method:
+                        cx, cy = src.xy(src.height // 2, src.width // 2)
+                        lat = Transformer.from_crs(pcrs, "EPSG:4326", always_xy=True).transform(cx, cy)[1]
+                        src_res *= math.cos(math.radians(lat))
+                elif pcrs.is_geographic:
+                    _, cy = src.xy(src.height // 2, src.width // 2)
+                    src_res *= 111_320.0 * max(0.1, math.cos(math.radians(cy)))
             resampling = Resampling.nearest if res <= 1.5 * src_res else Resampling.max
             with rasterio.vrt.WarpedVRT(
                 src, crs=crs, transform=transform, width=shape[1], height=shape[0],
@@ -154,14 +165,15 @@ def build_dsm(
         veg = _burn_max(np.asarray(veg_geoms), np.asarray(veg_h, dtype=float), shape, transform) \
             if veg_geoms is not None and len(veg_geoms) else np.zeros(shape, np.float32)
     veg_abs = g + veg
-    bldg = np.where(is_bldg, tops, g).astype(np.float32)
-    dsm = np.where(is_bldg, np.maximum(tops, veg_abs), veg_abs).astype(np.float32)
+    bldg = np.where(is_bldg, np.maximum(tops, g), g).astype(np.float32)
+    dsm = np.where(is_bldg, np.maximum(bldg, veg_abs), veg_abs).astype(np.float32)
 
     layers = crown_layers(np.asarray(target_crowns))
     crown_id = np.zeros((max(1, len(layers)), *shape), np.int32)
     for k, members in enumerate(layers):
         rasterio.features.rasterize(
-            ((target_crowns[i], i + 1) for i in members), out=crown_id[k], transform=transform, dtype="int32",
+            ((target_crowns[i], i + 1) for i in members),
+            out=crown_id[k], transform=transform, dtype="int32", all_touched=True,
         )
     return DSM(dsm, bldg, crown_id, x0, y0, res, ground)
 

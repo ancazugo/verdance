@@ -68,16 +68,24 @@ class GeohashSystem(PythonDGGS):
     def cells_covering(
         self, geom_wgs84: BaseGeometry, resolution: int
     ) -> Iterable[tuple[str, Polygon]]:
+        from ..utils.geo import antimeridian_bboxes
+
         if geom_wgs84 is None or geom_wgs84.is_empty:
             return
         w, h = cell_size(resolution)
-        minx, miny, maxx, maxy = geom_wgs84.bounds
-        i0 = max(int((minx + 180.0) // w), 0)
-        i1 = min(int((maxx + 180.0) // w), (1 << math.ceil(5 * resolution / 2)) - 1)
-        j0 = max(int((miny + 90.0) // h), 0)
-        j1 = min(int((maxy + 90.0) // h), (1 << (5 * resolution // 2)) - 1)
-        for i in range(i0, i1 + 1):
-            x0 = -180.0 + i * w
-            for j in range(j0, j1 + 1):
-                y0 = -90.0 + j * h
-                yield geohash_encode(y0 + h / 2, x0 + w / 2, resolution), box(x0, y0, x0 + w, y0 + h)
+        max_i = (1 << math.ceil(5 * resolution / 2)) - 1
+        max_j = (1 << (5 * resolution // 2)) - 1
+        seen: set[tuple[int, int]] = set()
+        for minx, miny, maxx, maxy in antimeridian_bboxes(geom_wgs84):
+            i0 = max(int((minx + 180.0) // w), 0)
+            i1 = min(int((maxx + 180.0) // w), max_i)
+            j0 = max(int((miny + 90.0) // h), 0)
+            j1 = min(int((maxy + 90.0) // h), max_j)
+            for i in range(i0, i1 + 1):
+                x0 = -180.0 + i * w
+                for j in range(j0, j1 + 1):
+                    if (i, j) in seen:
+                        continue
+                    seen.add((i, j))
+                    y0 = -90.0 + j * h
+                    yield geohash_encode(y0 + h / 2, x0 + w / 2, resolution), box(x0, y0, x0 + w, y0 + h)

@@ -8,6 +8,7 @@ the config hash and timings, giving `--no-overwrite` resumes an auditable record
 of what actually completed.
 """
 
+from decimal import Decimal
 import errno
 import json
 import math
@@ -19,6 +20,7 @@ from datetime import datetime, timezone
 from hashlib import sha1
 from pathlib import Path
 
+import numpy as np
 from loguru import logger
 
 from .provenance import describe_differences
@@ -56,10 +58,19 @@ def _code_str(code) -> str:
     `dropna()` does not downcast — so a code arrives here as `1001.0` and a
     plain `str()` would write `"1001.0"`. Merge reads codes as strings
     (`"1001"`), so every lookup would miss and report a false unknown for a
-    region that ran perfectly. numpy's float64 subclasses float, so this
-    catches it too.
+    region that ran perfectly. Handles numpy floats (`float32`/`float64`),
+    `Decimal`, and `np.integer` uniformly.
     """
-    if isinstance(code, float) and code.is_integer():
+    if isinstance(code, (float, np.floating)):
+        f = float(code)
+        if math.isfinite(f) and f.is_integer():
+            return str(int(f))
+        return str(f)
+    if isinstance(code, Decimal):
+        if code.is_finite() and code == code.to_integral_value():
+            return str(int(code))
+        return format(code.normalize(), "f") if code.is_finite() else str(code)
+    if isinstance(code, np.integer):
         return str(int(code))
     return str(code)
 
@@ -75,7 +86,7 @@ def stale_regions(prev: dict, retried) -> list[str]:
     retried = {_code_str(c) for c in retried}
     out = []
     for code in prev.get("succeeded") or []:
-        if isinstance(code, bool) or not isinstance(code, (str, int, float)):
+        if isinstance(code, (bool, np.bool_)) or not isinstance(code, (str, int, float, np.integer, np.floating, Decimal)):
             continue
         text = _code_str(code)
         if text not in retried:
@@ -211,7 +222,7 @@ def write_run_manifest(
         return [_code_str(c) for c in value]
 
     def _merge_with_previous() -> None:
-        nonlocal attempted, succeeded, failed
+        nonlocal attempted, succeeded, failed, preserved_config_hash
         prev = read_run_manifest(output_dir, _variant_for(process, extra))
         if not isinstance(prev, dict) or prev.get("process") != process:
             return
@@ -230,39 +241,6 @@ def write_run_manifest(
                 "earlier run's record."
             )
 
-        prev_hash, new_hash = prev.get("config_hash"), (config_hash(cfg) if cfg is not None else None)
-        if prev_hash and new_hash and prev_hash != new_hash:
-            # Recorded, not warned about. `config_hash` covers the whole config,
-            # so it changes when any unrelated setting does; the parameters that
-            # actually decide this module's numbers are compared below.
-            merged_extra["superseded_config_hash"] = prev_hash
-
-        # The scoped checks: did this retry measure the same thing the regions
-        # already in the manifest were measured with?
-        new_extra = extra or {}
-        prev_inputs, new_inputs = prev.get("inputs_key"), new_extra.get("inputs_key")
-        if prev_inputs and new_inputs and prev_inputs != new_inputs:
-            logger.warning(
-                f"{path} records inputs_key={prev_inputs} but this retry ran against {new_inputs} — the "
-                "parquet input cache was rebuilt in between, so the regions already in this manifest "
-                f"were measured against different inputs. Re-run them: {stale_regions(prev, attempted)}"
-            )
-            merged_extra["superseded_inputs_key"] = prev_inputs
-
-        prev_params, new_params = prev.get("params"), new_extra.get("params")
-        if isinstance(prev_params, dict) and isinstance(new_params, dict):
-            changed = describe_differences(prev_params, new_params)
-            if changed:
-                stale = stale_regions(prev, attempted)
-                logger.warning(
-                    f"{path}: this retry changed {process}'s effective parameters —\n  "
-                    + "\n  ".join(changed)
-                    + f"\nThe {len(stale)} region(s) already recorded were measured with the previous "
-                    f"values and need re-running: {stale}"
-                )
-                merged_extra["superseded_params"] = prev_params
-                merged_extra["regions_needing_rerun"] = stale
-
         prev_attempted = _prev_codes(prev, "attempted")
         prev_ok = _prev_codes(prev, "succeeded")
         prev_fail = _prev_codes(prev, "failed")
@@ -272,13 +250,108 @@ def write_run_manifest(
             )
             return
 
+        new_extra = extra or {}
         new_ok = set(succeeded)
         new_fail = set(failed)
+        remaining_prev_ok = [c for c in prev_ok if c not in new_ok and c not in new_fail]
+        prev_stale_raw = prev.get("regions_needing_rerun")
+        prev_stale = [_code_str(c) for c in prev_stale_raw] if isinstance(prev_stale_raw, list) else []
+
+        # Preserve per-region observed_dates across Spectral retries instead of overwriting them.
+        prev_dates = prev.get("observed_dates")
+        new_dates = new_extra.get("observed_dates")
+        if isinstance(prev_dates, dict) or isinstance(new_dates, dict):
+            merged_dates = dict(prev_dates) if isinstance(prev_dates, dict) else {}
+            if isinstance(new_dates, dict):
+                merged_dates.update(new_dates)
+            merged_extra["observed_dates"] = merged_dates
+
+        # If this retry produced no successful outputs while prior regions remain
+        # on disk, nothing on disk reflects the retry's params/inputs/query_method.
+        # Keep the previous manifest's provenance fields intact so a later retry
+        # still sees what the surviving outputs were actually measured with.
+        if not new_ok and remaining_prev_ok:
+            if prev.get("config_hash") is not None:
+                preserved_config_hash = prev.get("config_hash")
+            for k in (
+                "params", "inputs_key", "query_method",
+                "superseded_params", "superseded_inputs_key", "superseded_config_hash",
+            ):
+                if k in prev:
+                    merged_extra[k] = prev[k]
+            still_stale = [c for c in prev_stale if c in set(remaining_prev_ok)]
+            if still_stale:
+                merged_extra["regions_needing_rerun"] = still_stale
+            attempted = list(dict.fromkeys(prev_attempted + attempted))
+            succeeded = list(dict.fromkeys([c for c in prev_ok if c not in new_fail] + succeeded))
+            failed = list(dict.fromkeys([c for c in prev_fail if c not in new_ok] + failed))
+            return
+
+        prev_hash, new_hash = prev.get("config_hash"), (config_hash(cfg) if cfg is not None else None)
+        if prev_hash and new_hash and prev_hash != new_hash:
+            # Recorded, not warned about. `config_hash` covers the whole config,
+            # so it changes when any unrelated setting does; the parameters that
+            # actually decide this module's numbers are compared below.
+            merged_extra["superseded_config_hash"] = prev_hash
+
+        # The scoped checks: did this retry measure the same thing the regions
+        # already in the manifest were measured with?
+        stale_now: list[str] = []
+        prev_inputs, new_inputs = prev.get("inputs_key"), new_extra.get("inputs_key")
+        if prev_inputs and new_inputs and prev_inputs != new_inputs:
+            stale_now = stale_regions(prev, succeeded)
+            logger.warning(
+                f"{path} records inputs_key={prev_inputs} but this retry ran against {new_inputs} — the "
+                "parquet input cache was rebuilt in between, so the regions already in this manifest "
+                f"were measured against different inputs. Re-run them: {stale_now}"
+            )
+            merged_extra["superseded_inputs_key"] = prev_inputs
+
+        prev_params, new_params = prev.get("params"), new_extra.get("params")
+        if isinstance(prev_params, dict) and isinstance(new_params, dict):
+            changed = describe_differences(prev_params, new_params)
+            if changed:
+                stale_now = stale_regions(prev, succeeded)
+                logger.warning(
+                    f"{path}: this retry changed {process}'s effective parameters —\n  "
+                    + "\n  ".join(changed)
+                    + f"\nThe {len(stale_now)} region(s) already recorded were measured with the previous "
+                    f"values and need re-running: {stale_now}"
+                )
+                merged_extra["superseded_params"] = prev_params
+
+        if stale_now:
+            merged_extra["regions_needing_rerun"] = stale_now
+        elif prev_stale:
+            # Carry forward any still-stale regions from an earlier parameter/cache
+            # change until every one of them has been re-run (or failed).
+            still_stale = [c for c in prev_stale if c not in new_ok and c not in new_fail]
+            if still_stale:
+                merged_extra["regions_needing_rerun"] = still_stale
+                for k in ("superseded_params", "superseded_inputs_key", "superseded_config_hash"):
+                    if k in prev and k not in merged_extra:
+                        merged_extra[k] = prev[k]
+
+        # Never let a single-region `rdd` retry retroactively stamp `"rdd"` over
+        # surviving regions that ran with `"sql"` (which would falsely license
+        # Merge to zero-fill absent buildings in those `sql` regions).
+        prev_qm, new_qm = prev.get("query_method"), new_extra.get("query_method")
+        if remaining_prev_ok and prev_qm and new_qm and prev_qm != new_qm:
+            logger.warning(
+                f"{path}: regions in this manifest were run with different query_methods "
+                f"({prev_qm!r} vs {new_qm!r}); recording query_method='mixed' so absent rows "
+                "are not zero-filled across regions that ran under another join."
+            )
+            merged_extra["query_method"] = "mixed"
+        elif remaining_prev_ok and prev_qm == "mixed" and merged_extra.get("regions_needing_rerun"):
+            merged_extra["query_method"] = "mixed"
+
         attempted = list(dict.fromkeys(prev_attempted + attempted))
         succeeded = list(dict.fromkeys([c for c in prev_ok if c not in new_fail] + succeeded))
         failed = list(dict.fromkeys([c for c in prev_fail if c not in new_ok] + failed))
 
     output_dir.mkdir(parents=True, exist_ok=True)
+    preserved_config_hash = None
 
     # The lock spans the read *and* the write: reading the previous manifest
     # outside it would let a concurrent job's rename land in between, and this
@@ -290,7 +363,9 @@ def write_run_manifest(
         manifest = {
             "process": process,
             "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "config_hash": config_hash(cfg) if cfg is not None else None,
+            "config_hash": preserved_config_hash if preserved_config_hash is not None else (
+                config_hash(cfg) if cfg is not None else None
+            ),
             "n_attempted": len(attempted),
             "n_succeeded": len(succeeded),
             "n_failed": len(failed),
@@ -300,10 +375,13 @@ def write_run_manifest(
         }
         if duration_s is not None:
             manifest["duration_s"] = round(duration_s, 2)
+        core_keys = set(manifest)
         for source in (extra or {}, merged_extra):
-            # Never let extra metadata clobber core manifest fields
+            # Never let extra/merged metadata clobber core manifest fields,
+            # while allowing merged_extra to override extra (e.g. preserving
+            # previous params on a failed retry or marking query_method='mixed').
             for k, v in source.items():
-                if k not in manifest:
+                if k not in core_keys:
                     manifest[k] = v
 
         tmp = output_dir / f".{path.stem}.{os.getpid()}.{threading.get_ident()}.tmp"

@@ -23,9 +23,14 @@ def match_points(det_xy: np.ndarray, ref_xy: np.ndarray, radius) -> tuple[np.nda
     empty = (np.empty(0, int), np.empty(0, int), np.empty(0))
     if len(det_xy) == 0 or len(ref_xy) == 0:
         return empty
-    pairs = cKDTree(ref_xy).sparse_distance_matrix(cKDTree(det_xy), float(radius.max()), output_type="coo_matrix")
+    finite_r = np.isfinite(radius) & (radius >= 0)
+    if not finite_r.any():
+        return empty
+    pairs = cKDTree(ref_xy).sparse_distance_matrix(
+        cKDTree(det_xy), float(np.nanmax(radius[finite_r])), output_type="coo_matrix"
+    )
     r, d, dist = pairs.row, pairs.col, pairs.data
-    keep = dist <= radius[r]
+    keep = finite_r[r] & (dist <= radius[r])
     r, d, dist = r[keep], d[keep], dist[keep]
     order = np.argsort(dist, kind="stable")
     used_r = np.zeros(len(ref_xy), bool)

@@ -20,7 +20,7 @@ from loguru import logger
 
 from .catalog import BUILDING_KEY, CRITERIA_MET, RULE_FLAGS, T3_METRICS, Catalog, Source, UnitLayer, describe
 
-STORE_VERSION = 10  # 10: zero-filled only where the run licenses it; 9: unit_table() hashes non-identifier layer names
+STORE_VERSION = 12  # 12: scoped/normalised zero-fill, park function filter, tree layer/CRS/units; 11: unit key & observed_area canopy
 # building columns holding a census unit's name, e.g. "name:ADM3_code"
 NAME_PREFIX = "name:"
 N_CLASSES = 7
@@ -77,8 +77,31 @@ def unit_table(layer_name: str) -> str:
 
 
 def fingerprint(catalog: Catalog, include_trees: bool) -> str:
-    """Hash of the inputs a store was built from, so a stale viz.duckdb is detected."""
-    h = hashlib.sha256(f"{STORE_VERSION}|{include_trees}|{catalog.crs}".encode())
+    """Hash of the inputs and display/filter settings a store was built from, so a stale viz.duckdb is detected."""
+    config_state = {
+        "version": STORE_VERSION,
+        "include_trees": include_trees,
+        "crs": catalog.crs,
+        "study_area_name": catalog.study_area_name,
+        "t3_metric": catalog.t3_metric,
+        "rule_gradients": catalog.rule_gradients,
+        "unit_layers": [(u.name, u.label, u.name_col) for u in catalog.unit_layers],
+        "parks": (
+            (catalog.parks.min_area_ha, catalog.parks.function_col, catalog.parks.function_value)
+            if catalog.parks else None
+        ),
+        "trees": (
+            (catalog.trees.height_col, catalog.trees.area_col, catalog.trees.layer,
+             catalog.trees.trees_crs, catalog.trees.tree_units)
+            if (include_trees and catalog.trees) else None
+        ),
+        "zero_fill": [
+            (s.path, s.zero_fill_level, s.zero_fill)
+            for s in catalog.building_sources + [src for u in catalog.unit_layers for src in u.sources]
+            if s.zero_fill
+        ],
+    }
+    h = hashlib.sha256(json.dumps(config_state, sort_keys=True, default=str).encode())
     for p in catalog.fingerprint_paths():
         if not include_trees and catalog.trees and p in catalog.trees.paths:
             continue
@@ -143,16 +166,45 @@ def _metric_views(con: duckdb.DuckDBPyConnection, sources: list[Source], prefix:
     return views
 
 
+def _duckdb_code_expr(col: str, dtype: str) -> str:
+    """Match a DuckDB geo-code column against `_code_str`-normalised manifest codes."""
+    ident = _ident(col)
+    t = dtype.upper()
+    if any(k in t for k in ("DOUBLE", "FLOAT", "DECIMAL")):
+        return (
+            f"CASE WHEN {ident} % 1 = 0 AND TRY_CAST({ident} AS DECIMAL(38, 0)) IS NOT NULL "
+            f"THEN CAST(CAST({ident} AS DECIMAL(38, 0)) AS VARCHAR) "
+            f"ELSE CAST({ident} AS VARCHAR) END"
+        )
+    return f"CAST({ident} AS VARCHAR)"
+
+
 def _zero_fill(con: duckdb.DuckDBPyConnection, table: str, sources: list[Source], ids_sql: str, levels: list[str]) -> None:
     """Set missing metrics to 0 for features inside the geo codes a module ran over.
 
     ids_sql selects `id` and the census level columns for every feature.
+    When a source records which geography level its codes belong to
+    (`src.zero_fill_level`), only that level is matched so codes shared across
+    levels (e.g. District '01' vs Ward '01') cannot collide.
     """
+    col_types = {
+        name: str(dtype)
+        for name, dtype, *_ in con.execute(f"DESCRIBE SELECT * FROM ({ids_sql}) LIMIT 0").fetchall()
+    }
     for src in sources:
         if not src.zero_fill or not levels:
             continue
+        if src.zero_fill_level:
+            if src.zero_fill_level not in levels:
+                continue
+            target_levels = [src.zero_fill_level]
+        else:
+            target_levels = levels
         codes = ", ".join(_sql_str(c) for c in src.zero_fill)
-        inside = " OR ".join(f"CAST({_ident(lv)} AS VARCHAR) IN ({codes})" for lv in levels)
+        inside = " OR ".join(
+            f"{_duckdb_code_expr(lv, col_types.get(lv, 'VARCHAR'))} IN ({codes})"
+            for lv in target_levels
+        )
         for m in src.columns.values():
             con.execute(f"""
                 UPDATE {table} SET {_ident(m)} = 0
@@ -224,21 +276,30 @@ def _build_buildings(con: duckdb.DuckDBPyConnection, catalog: Catalog) -> list[s
 
 
 def _build_parks(con: duckdb.DuckDBPyConnection, catalog: Catalog) -> dict:
-    """Park polygons in Web Mercator, flagged `used` when T300 counts them (park_min_area_ha)."""
+    """Park polygons in Web Mercator, flagged `used` when T300 counts them (park_min_area_ha & park_function)."""
     parks = catalog.parks
     rel = f"read_parquet({_sql_str(parks.path)})"
     crs = _source_crs(con, rel, "geometry", catalog.crs)
-    cols = {c.lower(): c for c in con.sql(f"SELECT * FROM {rel} LIMIT 0").columns}
+    raw_cols = list(con.sql(f"SELECT * FROM {rel} LIMIT 0").columns)
+    cols = {c.lower(): c for c in raw_cols}
     name = f"CAST({_ident(cols['name'])} AS VARCHAR)" if "name" in cols else "CAST(NULL AS VARCHAR)"
     pid = f"CAST({_ident(cols['park_id'])} AS VARCHAR)" if "park_id" in cols else "CAST(row_number() OVER () AS VARCHAR)"
     # areas in the study-area CRS (metres), as T300's filter measures them
     area = f"ST_Area(ST_Transform(geometry, {_sql_str(crs)}, {_sql_str(catalog.crs)}, always_xy := true)) / 10000"
     min_ha = parks.min_area_ha or 0
+    func_pred = "TRUE"
+    if parks.function_col and parks.function_value is not None and parks.function_value != []:
+        fcol = parks.function_col if parks.function_col in raw_cols else cols.get(parks.function_col.lower())
+        if fcol is not None:
+            vals = parks.function_value if isinstance(parks.function_value, list) else [parks.function_value]
+            quoted = ", ".join(_sql_str(str(v)) for v in vals)
+            func_pred = f"CAST({_ident(fcol)} AS VARCHAR) IN ({quoted})"
     con.execute(f"""
         CREATE TABLE parks AS
-        SELECT id, name, round(area_ha, 2) AS area_ha, area_ha >= {min_ha} AS used, geom, {_BBOX}
+        SELECT id, name, round(area_ha, 2) AS area_ha, (area_ha >= {min_ha} AND func_ok) AS used, geom, {_BBOX}
         FROM (
-            SELECT {pid} AS id, {name} AS name, {area} AS area_ha, {_to_mercator('geometry', crs)} AS geom
+            SELECT {pid} AS id, {name} AS name, {area} AS area_ha, ({func_pred}) AS func_ok,
+                   {_to_mercator('geometry', crs)} AS geom
             FROM {rel} WHERE geometry IS NOT NULL AND ST_Dimension(geometry) = 2
         )
     """)
@@ -307,39 +368,71 @@ def _geom_column(con: duckdb.DuckDBPyConnection, relation: str, default: str) ->
     return default
 
 
-def _tree_crs(con: duckdb.DuckDBPyConnection, path: Path, fallback: str, geom_col: str | None = None) -> str:
+def _tree_crs(
+    con: duckdb.DuckDBPyConnection,
+    path: Path,
+    fallback: str,
+    geom_col: str | None = None,
+    layer: str | None = None,
+    trees_crs: str | None = None,
+) -> str:
     is_parquet = path.suffix.lower() in (".parquet", ".geoparquet")
-    rel = f"read_parquet({_sql_str(path)})" if is_parquet else f"ST_Read({_sql_str(path)})"
+    if is_parquet:
+        rel = f"read_parquet({_sql_str(path)})"
+    elif layer:
+        rel = f"ST_Read({_sql_str(path)}, layer := {_sql_str(layer)})"
+    else:
+        rel = f"ST_Read({_sql_str(path)})"
     geom_col = geom_col or _geom_column(con, rel, "geometry" if is_parquet else "geom")
     crs = _source_crs(con, rel, geom_col, "")
     if not crs and not is_parquet:
         import pyogrio
 
-        crs = pyogrio.read_info(path).get("crs") or ""
-    return crs or fallback
+        info = pyogrio.read_info(path, layer=layer) if layer else pyogrio.read_info(path)
+        crs = info.get("crs") or ""
+    return crs or trees_crs or fallback
 
 
 def _build_trees(con: duckdb.DuckDBPyConnection, catalog: Catalog) -> dict:
     """Tree points in Web Mercator with a crown radius (m) and height when known."""
+    from ..utils.data_processing import TREE_UNITS, tree_file_layers
+
     trees = catalog.trees
+    unit_factor = TREE_UNITS.get(trees.tree_units, 1.0)
     con.execute(
         "CREATE TABLE trees (geom GEOMETRY, minx DOUBLE, miny DOUBLE, maxx DOUBLE, maxy DOUBLE, radius_m DOUBLE, height DOUBLE)"
     )
     for path in trees.paths:
         is_parquet = path.suffix.lower() in (".parquet", ".geoparquet")
-        rel = f"read_parquet({_sql_str(path)})" if is_parquet else f"ST_Read({_sql_str(path)})"
+        chosen_layer = None
+        if not is_parquet and trees.layer:
+            layers = tree_file_layers(path)
+            if len(layers) > 1 and trees.layer in layers:
+                chosen_layer = trees.layer
+        if is_parquet:
+            rel = f"read_parquet({_sql_str(path)})"
+        elif chosen_layer:
+            rel = f"ST_Read({_sql_str(path)}, layer := {_sql_str(chosen_layer)})"
+        else:
+            rel = f"ST_Read({_sql_str(path)})"
         geom_col = _geom_column(con, rel, "geometry" if is_parquet else "geom")
         cols = {c.lower(): c for c in con.sql(f"SELECT * FROM {rel} LIMIT 0").columns}
-        src_crs = _tree_crs(con, path, catalog.crs, geom_col=geom_col)
+        src_crs = _tree_crs(
+            con, path, catalog.crs, geom_col=geom_col, layer=chosen_layer, trees_crs=trees.trees_crs
+        )
         # areas are measured in the study-area CRS (metres) even when the file is geographic
         local = f"ST_Transform({_ident(geom_col)}, {_sql_str(src_crs)}, {_sql_str(catalog.crs)}, always_xy := true)"
         area_col = cols.get(trees.area_col.lower())
-        area = (
-            f"CAST({_ident(area_col)} AS DOUBLE)" if area_col
-            else "CASE WHEN ST_Dimension(g) = 2 THEN ST_Area(g) END"
-        )
+        if area_col:
+            area = f"(TRY_CAST({_ident(area_col)} AS DOUBLE) * {unit_factor ** 2})"
+        else:
+            area = "CASE WHEN ST_Dimension(g) = 2 THEN ST_Area(g) END"
         height_col = cols.get(trees.height_col.lower())
-        height = f"CAST({_ident(height_col)} AS DOUBLE)" if height_col else "CAST(NULL AS DOUBLE)"
+        height = (
+            f"(TRY_CAST({_ident(height_col)} AS DOUBLE) * {unit_factor})"
+            if height_col
+            else "CAST(NULL AS DOUBLE)"
+        )
         con.execute(f"""
             INSERT INTO trees
             SELECT geom, ST_X(geom) AS minx, ST_Y(geom) AS miny, ST_X(geom) AS maxx, ST_Y(geom) AS maxy, radius_m, height
@@ -389,7 +482,7 @@ def metric_stats(con: duckdb.DuckDBPyConnection, table: str, metric: str) -> dic
     else:
         width, n_bins = (hi - lo) / N_BINS, N_BINS
     rows = con.execute(f"""
-        SELECT least(greatest(CAST(floor((CAST({col} AS DOUBLE) - {lo}) / {width}) AS INTEGER), 0), {n_bins - 1}) AS bin, count(*)
+        SELECT CAST(least(greatest(floor((CAST({col} AS DOUBLE) - {lo}) / {width}), 0), {n_bins - 1}) AS INTEGER) AS bin, count(*)
         FROM {table} WHERE {finite} GROUP BY 1
     """).fetchall()
     hist = [0] * n_bins
@@ -468,9 +561,10 @@ def study_summary(con: duckdb.DuckDBPyConnection, catalog: Catalog, layers: dict
 
 def _rule_t3_metric(catalog: Catalog) -> str | None:
     from ..merge import read_rule_metadata
+    from .catalog import _rule_parquet
 
-    rule = catalog.base_dir / "database" / "T3_30_300_buildings.parquet"
-    meta = read_rule_metadata(rule) if rule.exists() else None
+    rule = _rule_parquet(catalog.base_dir / "database")
+    meta = read_rule_metadata(rule) if rule is not None else None
     return (meta or {}).get("t3_metric")
 
 
@@ -488,14 +582,28 @@ def _study_canopy(con: duckdb.DuckDBPyConnection, catalog: Catalog) -> dict | No
     grids = [u for u in catalog.unit_layers if u.name not in catalog.census_levels]
     for layer in [*reversed(census), *grids]:
         for src in layer.sources:
-            if src.module != "T30" or "total_pixels" not in _source_columns(con, src):
+            if src.module != "T30":
+                continue
+            src_cols = _source_columns(con, src)
+            weight_col = (
+                "observed_area_m2" if "observed_area_m2" in src_cols
+                else "total_pixels" if "total_pixels" in src_cols
+                else None
+            )
+            if weight_col is None:
                 continue
             key = _ident(src.key)
+            wcol = _ident(weight_col)
+            # Include any parent census level present in `src_cols` in the dedupe key
+            # so sub-units sharing a child code across parents (e.g. Ward 01 in D1 & D2)
+            # are not collapsed into one row.
+            group_cols = [c for c in catalog.census_levels if c in src_cols and c != src.key] + [src.key]
+            group_sql = ", ".join(_ident(c) for c in group_cols)
             row = con.execute(f"""
-                SELECT 100 * sum(cc / 100 * tp) / sum(tp), count(*)
-                FROM (SELECT {key}, any_value(canopy_cover) AS cc, any_value(total_pixels) AS tp
-                      FROM {_reader(src)} WHERE {key} IS NOT NULL GROUP BY {key})
-                WHERE cc IS NOT NULL AND isfinite(CAST(cc AS DOUBLE)) AND tp > 0 AND isfinite(CAST(tp AS DOUBLE))
+                SELECT 100 * sum(cc / 100 * w) / sum(w), count(*)
+                FROM (SELECT {group_sql}, any_value(canopy_cover) AS cc, any_value({wcol}) AS w
+                      FROM {_reader(src)} WHERE {key} IS NOT NULL GROUP BY {group_sql})
+                WHERE cc IS NOT NULL AND isfinite(CAST(cc AS DOUBLE)) AND w > 0 AND isfinite(CAST(w AS DOUBLE))
             """).fetchone()
             if row[0] is not None and math.isfinite(row[0]):
                 return {"value": float(row[0]), "units": row[1], "layer": layer.label}

@@ -12,10 +12,12 @@ than leaving the reader to notice.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import asdict, dataclass
 from datetime import date
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 from loguru import logger
 
@@ -27,7 +29,7 @@ from .components import (
     class_population,
     combined_reference,
 )
-from .sampling import SampleDesign, frame_fingerprint, verify_sample
+from .sampling import SampleDesign, frame_fingerprint, split_holdout, stratum_key, verify_sample
 from .sensitivity import sensitivity
 
 
@@ -91,6 +93,7 @@ def assess_run(
     z: float = Z95,
     detection: dict | None = None,
     local_target: dict | None = None,
+    examined_ids=None,
 ) -> dict:
     """The whole assessment: components, corrected rates, settings span, verdicts.
 
@@ -111,8 +114,12 @@ def assess_run(
     }
     if design is not None:
         report["protocol"] = asdict(design)
-        if id_column in frame.columns and id_column in sample.columns:
-            report["sample_verification"] = verify_sample(frame, design, sample[id_column], id_column)
+        ids_to_verify = (
+            examined_ids if examined_ids is not None
+            else (sample[id_column] if id_column in sample.columns else None)
+        )
+        if id_column in frame.columns and ids_to_verify is not None:
+            report["sample_verification"] = verify_sample(frame, design, ids_to_verify, id_column)
             if not report["sample_verification"]["matches"]:
                 logger.warning(
                     "The units examined are not the units the protocol drew — see sample_verification; "
@@ -121,7 +128,21 @@ def assess_run(
         if design.holdout and city_column:
             report["held_out_cities"] = sorted(set(map(str, design.holdout)))
 
+    def _design_strata(frame_part: pd.DataFrame, sample_part: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, int] | None]:
+        if design is None:
+            return sample_part, None
+        if not all(col in frame_part.columns for col in design.strata):
+            return sample_part, None
+        f_strata = stratum_key(frame_part, design.strata)
+        s_pop = {str(k): int(v) for k, v in f_strata.value_counts().items()}
+        if "stratum" in sample_part.columns:
+            return sample_part, s_pop
+        if all(col in sample_part.columns for col in design.strata):
+            return sample_part.assign(stratum=stratum_key(sample_part, design.strata)), s_pop
+        return sample_part, None
+
     def _one(frame_part: pd.DataFrame, sample_part: pd.DataFrame) -> dict:
+        sample_with_strata, s_pop = _design_strata(frame_part, sample_part)
         results = {}
         for flag, spec in CRITERIA.items():
             if flag not in frame_part.columns:
@@ -129,24 +150,49 @@ def assess_run(
                                  "reason": f"the run published no {flag} column"}
                 continue
             results[flag] = assess_criterion(
-                sample_part, spec,
+                sample_with_strata, spec,
                 predicted_value_col=value_columns.get(flag),
                 population=class_population(frame_part[flag]),
                 z=z,
+                stratum_population=s_pop,
             )
         if COMBINED.flag in frame_part.columns:
-            results[COMBINED.flag] = assess_criterion(
-                sample_part, COMBINED,
-                predicted_value_col=None,
-                population=class_population(frame_part[COMBINED.flag]),
-                z=z,
-                reference=combined_reference(sample_part),
-            )
+            missing_ref = [
+                spec.reference_column for spec in CRITERIA.values()
+                if spec.reference_column not in sample_with_strata.columns
+            ]
+            if missing_ref:
+                results[COMBINED.flag] = {
+                    "criterion": COMBINED.flag,
+                    "available": False,
+                    "reason": f"the reference file is missing {', '.join(missing_ref)}",
+                }
+            else:
+                results[COMBINED.flag] = assess_criterion(
+                    sample_with_strata, COMBINED,
+                    predicted_value_col=None,
+                    population=class_population(frame_part[COMBINED.flag]),
+                    z=z,
+                    reference=combined_reference(sample_with_strata),
+                    stratum_population=s_pop,
+                )
         for flag, result in results.items():
             result["evidence"] = evidence_verdict(result, rule)
         return results
 
-    report["criteria"] = _one(frame, sample)
+    # When the design reserves held-out cities, weight the held-out sample back
+    # to the held-out cities' population rather than diluting it across tuning
+    # cities that were deliberately excluded from sampling.
+    if design is not None and design.holdout and design.city_column and design.city_column in frame.columns:
+        _, eval_frame = split_holdout(frame, design)
+        if design.city_column in sample.columns:
+            eval_sample = sample[sample[design.city_column].astype("string").isin([str(c) for c in design.holdout])]
+        else:
+            eval_sample = sample
+    else:
+        eval_frame, eval_sample = frame, sample
+
+    report["criteria"] = _one(eval_frame, eval_sample)
     if city_column and city_column in frame.columns and city_column in sample.columns:
         cities = {}
         for city in sorted(frame[city_column].dropna().astype("string").unique()):
@@ -301,10 +347,30 @@ def render_markdown(report: dict) -> str:
                   f"- **{target.get('name', 'local target')}** "
                   f"({target.get('adopted_by') or 'adopting body unrecorded'}): "
                   f"{target.get('column')} {'≥' if target.get('comparison', 'ge') == 'ge' else '≤'} "
-                  f"{target.get('threshold')} {target.get('units', '')}".rstrip() + ".",
+                  f"{target.get('threshold')} {target.get('units') or ''}".rstrip() + ".",
                   "- Reported beside tree canopy, never inside the rule's 30: a target met by irrigated grass "
                   "or by drought-adapted shrub is a different claim from a canopy share, and folding the two "
                   "together would make two cities' \"30\" incomparable.", ""]
+
+    if report.get("cities"):
+        lines += ["## Per-city summary", "",
+                  "| City | Published units | Examined | Settings span | Comparable criteria |",
+                  "| --- | --- | --- | --- | --- |"]
+        for city, info in report["cities"].items():
+            city_span = (info.get("sensitivity") or {}).get("span") or {}
+            span_txt = (
+                f"{city_span['lowest']:.1f}–{city_span['highest']:.1f} % ({city_span['points']:.1f} pts)"
+                if city_span.get("points") is not None else "—"
+            )
+            city_comp = sorted(
+                flag for flag, res in (info.get("criteria") or {}).items()
+                if res.get("evidence", {}).get("sufficient")
+            )
+            lines.append(
+                f"| {city} | {info.get('units', 0)} | {info.get('examined', 0)} | "
+                f"{span_txt} | {', '.join(city_comp) if city_comp else 'none'} |"
+            )
+        lines.append("")
 
     unsupported = {flag: result["evidence"]["reasons"]
                    for flag, result in report["criteria"].items()
@@ -325,11 +391,27 @@ def render_markdown(report: dict) -> str:
     return "\n".join(lines)
 
 
+def _json_safe(obj):
+    """Replace NaN/Inf floats with None and unwrap numpy scalars for strict RFC 8259 JSON."""
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    if isinstance(obj, (bool, np.bool_)):
+        return bool(obj)
+    if isinstance(obj, (int, np.integer)):
+        return int(obj)
+    if isinstance(obj, (float, np.floating)):
+        v = float(obj)
+        return None if (math.isnan(v) or math.isinf(v)) else v
+    return obj
+
+
 def write_report(directory: Path, report: dict, stem: str = "assessment") -> dict[str, Path]:
     """Write the assessment as JSON and as markdown. Returns both paths."""
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     paths = {"json": directory / f"{stem}.json", "markdown": directory / f"{stem}.md"}
-    paths["json"].write_text(json.dumps(report, indent=2, default=str))
+    paths["json"].write_text(json.dumps(_json_safe(report), indent=2, allow_nan=False, default=str))
     paths["markdown"].write_text(render_markdown(report))
     return paths

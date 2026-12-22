@@ -71,6 +71,9 @@ class Source:
     # geo codes the module ran over; rows missing within them mean 0, not unknown
     # (T3's rdd path omits tree-less buildings, Tree_count omits tree-less units)
     zero_fill: list[str] = field(default_factory=list)
+    # geography column `zero_fill` codes belong to (from the run manifest);
+    # None only for legacy manifest-less Tree_count runs
+    zero_fill_level: str | None = None
     # metrics computed from the file's columns: metric name -> SQL expression
     expressions: dict[str, str] = field(default_factory=dict)
 
@@ -99,13 +102,18 @@ class TreeSource:
     paths: list[Path]
     height_col: str
     area_col: str
+    layer: str | None = None
+    trees_crs: str | None = None
+    tree_units: str = "m"
 
 
 @dataclass
 class ParkSource:
-    """Park polygons backing the map, and the minimum area T300 counted."""
+    """Park polygons backing the map, and the filter criteria T300 applied."""
     path: Path
     min_area_ha: float | None  # parks below this are ignored by T300 (park_min_area_ha)
+    function_col: str | None = None
+    function_value: object = None
 
 
 @dataclass
@@ -134,6 +142,11 @@ class Catalog:
             paths += [u.boundaries] + ([u.overlay] if u.overlay else [])
         if self.trees:
             paths += self.trees.paths
+        # Include module manifests so re-runs changing query_method or failed/succeeded
+        # regions invalidate cached viz.duckdb stores.
+        for mod_dir in sorted(self.base_dir.iterdir()) if self.base_dir.is_dir() else []:
+            if mod_dir.is_dir():
+                paths += sorted(mod_dir.glob("_manifest*.json"))
         return sorted(set(paths))
 
 
@@ -309,6 +322,13 @@ def _zero_fill_codes(directory: Path, process: str, buffer: int | None = None) -
     )
 
 
+def _zero_fill_licence(directory: Path, process: str, buffer: int | None = None) -> tuple[list[str], str | None]:
+    """`(codes, geo_level)` where absent rows mean 0; `geo_level` scopes the match to one column."""
+    status = read_module_status(directory, f"{buffer}m" if buffer is not None else None)
+    codes = _zero_fill_codes(directory, process, buffer)
+    return codes, (status.geo_level if status.recorded else None)
+
+
 def _csv_header(path: str) -> list[str]:
     files = _expand(path)
     if not files:
@@ -344,7 +364,7 @@ def _building_sources(cfg: VerdanceConfig, base: Path, db: Path) -> list[Source]
         col = f"tree_count_{b}m"
         src = _source(db, base / "T3", f"T3_{b}m.parquet", f"*_{b}m.csv", BUILDING_KEY, {col: col}, "T3")
         if src:
-            src.zero_fill = _zero_fill_codes(base / "T3", "T3", b)
+            src.zero_fill, src.zero_fill_level = _zero_fill_licence(base / "T3", "T3", b)
         sources.append(src)
 
     t300 = _source(db, base / "T300", "T300.parquet", "*.csv", BUILDING_KEY, {}, "T300")
@@ -384,8 +404,8 @@ def _building_sources(cfg: VerdanceConfig, base: Path, db: Path) -> list[Source]
     if heights is not None:
         sources.append(Source(str(heights), "parquet", BUILDING_KEY, {"building_height": "building_height"}, "Heights"))
 
-    rule = db / "T3_30_300_buildings.parquet"
-    if rule.exists():
+    rule = _rule_parquet(db)
+    if rule is not None:
         cols = _parquet_columns(rule)
         columns = {c: c for c in RULE_FLAGS if c in cols}
         # the unit canopy the rule's "30" used (T30_buildings canopy already has its own metric)
@@ -410,21 +430,57 @@ def _grid_suffixes(db: Path) -> list[str]:
     return out
 
 
-def _unit_sources(base: Path, db: Path) -> list[Source]:
-    """Native unit-level outputs; each keys on its first column (the sub-geo level it ran at).
+def _rule_parquet(db: Path) -> Path | None:
+    """Published per-building rule parquet: census merge if present, else the first DGGS merge."""
+    census_rule = db / "T3_30_300_buildings.parquet"
+    if census_rule.exists():
+        return census_rule
+    for g in _grid_suffixes(db):
+        grid_rule = db / f"T3_30_300_buildings_{g}.parquet"
+        if grid_rule.exists():
+            return grid_rule
+    for grid_rule in sorted(db.glob("T3_30_300_buildings_*.parquet")):
+        return grid_rule
+    return None
+
+
+def _unit_sources(base: Path, db: Path, census_levels: list[str] | None = None) -> list[Source]:
+    """Native unit-level outputs keyed on the finest geography column they carry.
 
     Census-unit runs use the plain names; DGGS runs of T30, Tree_count and
     Merge use grid-suffixed ones (T30_h3_9/, T3_30_300_spectral_h3_9.parquet).
+    T30, Tree_count and Spectral record the parent `geo_level` beside
+    `sub_geo_level` via `with_parent_code()` (and Spectral's GEE properties
+    arrive alphabetically), so the unit key cannot be assumed to sit at column 0:
+    for a grid suffix we pick the grid column when present, otherwise the finest
+    configured census level present in the file, and exclude every parent level
+    from the metric columns.
     """
+    level_order = list(census_levels or [])
+    grid_cols = _grid_suffixes(db)
+    all_geo_cols = set(level_order) | set(grid_cols)
+
+    def _pick_key(cols: list[str], grid_col: str | None) -> str:
+        if grid_col and grid_col in cols:
+            return grid_col
+        # Finest configured census level present in the output (level_order is coarsest -> finest)
+        present = [lv for lv in level_order if lv in cols]
+        if present:
+            return present[-1]
+        return cols[0]
+
     sources = []
-    for suffix in ["", *(f"_{g}" for g in _grid_suffixes(db))]:
+    for grid_col in [None, *grid_cols]:
+        suffix = "" if grid_col is None else f"_{grid_col}"
         merged = db / f"T3_30_300_spectral{suffix}.parquet"
         if merged.exists():
             cols = _parquet_columns(merged)
             if cols:
-                sources.append(Source(str(merged), "parquet", cols[0], {c: c for c in cols[1:] if c not in _SKIP_COLUMNS}, "Merge"))
+                key = grid_col if (grid_col and grid_col in cols) else cols[0]
+                exclude = _SKIP_COLUMNS | {key} | all_geo_cols
+                sources.append(Source(str(merged), "parquet", key, {c: c for c in cols if c not in exclude}, "Merge"))
         for module in ("T30", "Tree_count", "Spectral"):
-            if suffix and module == "Spectral":
+            if grid_col and module == "Spectral":
                 continue  # Spectral has no DGGS mode
             name = f"{module}{suffix}"
             src = _source(db, base / name, f"{name}.parquet", "*.csv", "", {}, module)
@@ -433,10 +489,12 @@ def _unit_sources(base: Path, db: Path) -> list[Source]:
             cols = _columns(src.path, src.fmt)
             if not cols:
                 continue
-            src.key = cols[0]
-            src.columns = {c: c for c in cols[1:] if c not in _SKIP_COLUMNS}
+            key = _pick_key(cols, grid_col)
+            exclude = _SKIP_COLUMNS | {key} | all_geo_cols
+            src.key = key
+            src.columns = {c: c for c in cols if c not in exclude}
             if module == "Tree_count":
-                src.zero_fill = _zero_fill_codes(base / name, "Tree_count")
+                src.zero_fill, src.zero_fill_level = _zero_fill_licence(base / name, "Tree_count")
             sources.append(src)
     return [s for s in sources if s.columns]
 
@@ -487,8 +545,8 @@ def _t3_metric(db: Path) -> str | None:
     """Which metric the run counted the rule's "3" by, from Merge's own record."""
     from ..merge import read_rule_metadata
 
-    rule = db / "T3_30_300_buildings.parquet"
-    meta = read_rule_metadata(rule) if rule.exists() else None
+    rule = _rule_parquet(db)
+    meta = read_rule_metadata(rule) if rule is not None else None
     return (meta or {}).get("t3_metric")
 
 
@@ -496,8 +554,8 @@ def _rule_gradients(db: Path) -> dict[str, str]:
     """Which metric each rule flag tests: Merge's verdance_rule metadata, else the columns beside the flags."""
     from ..merge import read_rule_metadata
 
-    rule = db / "T3_30_300_buildings.parquet"
-    if not rule.exists():
+    rule = _rule_parquet(db)
+    if rule is None:
         return {}
     cols = _parquet_columns(rule)
     out = {}
@@ -524,7 +582,14 @@ def _rule_gradients(db: Path) -> dict[str, str]:
 
 def _park_source(cfg: VerdanceConfig, db: Path) -> ParkSource | None:
     path = db / "parks_sites.parquet"
-    return ParkSource(path, cfg.park_min_area_ha) if path.exists() else None
+    if not path.exists():
+        return None
+    return ParkSource(
+        path,
+        cfg.park_min_area_ha,
+        function_col=cfg.columns.park_function_col,
+        function_value=cfg.columns.park_function_value,
+    )
 
 
 def _tree_source(cfg: VerdanceConfig) -> TreeSource | None:
@@ -532,10 +597,17 @@ def _tree_source(cfg: VerdanceConfig) -> TreeSource | None:
         return None
     p = Path(cfg.data.trees_dir)
     # same files T3 reads: a single file, or the .gpkg/.parquet tiles of a directory (e.g. from -p Trees)
-    paths = [p] if p.is_file() else sorted([*p.glob("*.gpkg"), *p.glob("*.parquet")])
+    paths = [p] if p.is_file() else sorted([*p.glob("*.gpkg"), *p.glob("*.parquet"), *p.glob("*.geoparquet")])
     if not paths:
         return None
-    return TreeSource(paths, cfg.columns.tree_height_col, cfg.columns.tree_area_col)
+    return TreeSource(
+        paths,
+        cfg.columns.tree_height_col,
+        cfg.columns.tree_area_col,
+        layer=cfg.columns.tree_layer,
+        trees_crs=cfg.data.trees_crs,
+        tree_units=cfg.data.tree_units,
+    )
 
 
 def build_catalog(cfg: VerdanceConfig) -> Catalog:
@@ -547,7 +619,7 @@ def build_catalog(cfg: VerdanceConfig) -> Catalog:
         raise FileNotFoundError(
             f"{buildings} not found — run at least one verdance module (e.g. `verdance run -p T3`) first"
         )
-    unit_sources = _unit_sources(base, db)
+    unit_sources = _unit_sources(base, db, list(cfg.columns.geo_levels))
     return Catalog(
         study_area_name=cfg.study_area_name,
         crs=cfg.crs,

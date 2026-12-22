@@ -65,7 +65,18 @@ def count_trees_rdd(
     query_result = JoinQueryRaw.SpatialJoinQueryFlat(object_rdd, query_rdd, using_index, True)
     query_result_sdf = Adapter.toDf(query_result, [query_column], ["treeID"], sedona)
     if unique_objects:
-        query_result_sdf = query_result_sdf.orderBy("treeID", query_column).dropDuplicates(["treeID"])
+        # Use a Window row_number rather than orderBy().dropDuplicates(): Catalyst's
+        # EliminateSorts rule can drop a standalone sort before dropDuplicates,
+        # making tie-breaking for edge trees non-deterministic.
+        from pyspark.sql import Window, functions as F
+
+        w = Window.partitionBy("treeID").orderBy(F.col(query_column).asc_nulls_last())
+        query_result_sdf = (
+            query_result_sdf
+            .withColumn("_rn", F.row_number().over(w))
+            .filter(F.col("_rn") == 1)
+            .drop("_rn")
+        )
 
     geo_tree_count_df = (
         query_result_sdf

@@ -20,8 +20,11 @@ def download_imagery(
     logger.debug(f"Downloading imagery to Google Drive: {output_path}")
 
     export_region = region if region is not None else imagery_ic.geometry()
+    # Cast to uniform float32 so GeoTIFF export accepts mixed float index bands
+    # alongside the int32 clear_observations band.
+    export_image = imagery_ic.toFloat() if hasattr(imagery_ic, "toFloat") else imagery_ic
     task = ee.batch.Export.image.toDrive(
-        image=imagery_ic,
+        image=export_image,
         description=f"Spectral_imagery_{int(time.time())}",
         folder="EarthEngine_Exports",
         fileNamePrefix=output_path,

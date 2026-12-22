@@ -50,6 +50,14 @@ def _ray_zreq(dsm, bldg, crown_id, x0, y0, res, ox, oy, tx, ty, tz, tid, skip0, 
     u0, v0 = (ox - x0) / res, (y0 - oy) / res
     du, dv = dx / res, -dy / res
     i, j = int(math.floor(u0)), int(math.floor(v0))
+    # When a ray starts directly on a grid line heading in the negative
+    # direction (e.g. West/North wall with facade_offset=0 and end_skip=0),
+    # floor(u0) picks the cell the ray is *leaving* rather than entering,
+    # self-blocking West/North walls while East/South walls start outside.
+    if du < 0.0 and u0 == float(i):
+        i -= 1
+    if dv < 0.0 and v0 == float(j):
+        j -= 1
     i_end, j_end = int(math.floor(u0 + du)), int(math.floor(v0 + dv))
     step_i = 1 if du > 0 else -1
     step_j = 1 if dv > 0 else -1
@@ -144,7 +152,11 @@ def _pair_kernel(
         cap = z_cap[b]
         best = cap
         for kt in range(tt_start[t], tt_start[t] + tt_count[t]):
+            if math.isnan(tx[kt]) or math.isnan(ty[kt]) or math.isnan(tz[kt]):
+                continue
             for ko in range(ob_start[b], ob_start[b] + ob_count[b]):
+                if math.isnan(ox[ko]) or math.isnan(oy[ko]):
+                    continue
                 if onx[ko] * (tx[kt] - ox[ko]) + ony[ko] * (ty[kt] - oy[ko]) <= 0.0:
                     continue
                 z = _ray_zreq(dsm, bldg, crown_id, x0, y0, res, ox[ko], oy[ko], tx[kt], ty[kt], tz[kt] + gt[kt],
@@ -181,6 +193,8 @@ def ray_zreq_reference(dsm, bldg, crown_id, x0, y0, res, ox, oy, tx, ty, tz, tid
             if inter.is_empty:
                 continue
             ts = [math.hypot(x - ox, y - oy) / length for x, y in shapely.get_coordinates(inter)]
+            if len(ts) == 1 and ts[0] == 0.0:
+                continue  # single-point boundary touch at the ray's start (cell the ray is leaving)
             ta, tb = max(min(ts), t_lo), min(max(ts), t_hi)
             if ta > tb:
                 continue

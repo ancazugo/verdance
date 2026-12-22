@@ -218,17 +218,19 @@ function classify(info, stats, s) {
   if (s.method === "rule" && info.threshold !== null) {
     const t = info.threshold;
     // three classes either side of the rule threshold, which is always a break
-    const below = [1 / 3, 2 / 3].map(f => lo + (t - lo) * f).filter(b => b < t);
-    const above = [1 / 3, 2 / 3].map(f => t + (hi - t) * f).filter(b => b > t);
     // "meets" means >= t for counts/percent and <= t for distances, so the break sits on the passing side
     const tBreak = info.better === "low" ? (integer ? t + 1 : t + 1e-9) : t;
-    const breaks = [...new Set([...below.map(b => (integer ? Math.ceil(b) : b)), tBreak, ...above.map(b => (integer ? Math.ceil(b) : b))])].sort((a, b) => a - b);
+    const below = [1 / 3, 2 / 3].map(f => lo + (t - lo) * f).map(b => (integer ? Math.ceil(b) : b)).filter(b => b < tBreak);
+    const above = [1 / 3, 2 / 3].map(f => t + (hi - t) * f).map(b => (integer ? Math.ceil(b) : b)).filter(b => b > tBreak);
+    const breaks = [...new Set([...below, tBreak, ...above])].sort((a, b) => a - b);
     const nBelow = breaks.filter(b => b <= tBreak).length;
+    const nAbove = breaks.length + 1 - nBelow;
     const ramp = divergingRamp(s);
     const fail = ramp.slice(0, 3), pass = ramp.slice(3);
+    const pick = (arr, k) => (k <= 0 ? [] : k <= arr.length ? arr.slice(0, k) : sample(arr, k));
     let colors;
-    if (info.better === "low") colors = [...pass.slice().reverse().slice(0, nBelow), ...fail.slice().reverse().slice(0, breaks.length + 1 - nBelow)];
-    else colors = [...fail.slice(3 - nBelow), ...pass.slice(0, breaks.length + 1 - nBelow)];
+    if (info.better === "low") colors = [...pick(pass.slice().reverse(), nBelow), ...pick(fail.slice().reverse(), nAbove)];
+    else colors = [...(nBelow <= fail.length ? fail.slice(fail.length - nBelow) : sample(fail, nBelow)), ...pick(pass, nAbove)];
     return { breaks, colors, threshold: t };
   }
 
@@ -280,7 +282,11 @@ function colorExpression(info, stats, s) {
   else expr = cls.breaks.length ? ["step", num, cls.colors[0], ...cls.breaks.flatMap((b, i) => [b, cls.colors[i + 1]])] : cls.colors[0];
   if (s.range) {
     const [a, b] = s.range;
-    expr = ["case", ["all", [">=", num, a], ["<=", num, b]], expr, FILTERED];
+    const upperOp = s.rangeExclusiveUpper ? "<" : "<=";
+    const preds = [];
+    if (a !== null && Number.isFinite(a)) preds.push([">=", num, a]);
+    if (b !== null && Number.isFinite(b)) preds.push([upperOp, num, b]);
+    if (preds.length) expr = ["case", preds.length === 1 ? preds[0] : ["all", ...preds], expr, FILTERED];
   }
   return ["case", ["==", v, null], s.range ? FILTERED : NODATA, expr];
 }
@@ -417,7 +423,7 @@ function dataLayers() {
   const sel = state.selected;
   for (const [id, src] of [["gp-selected-building", "buildings"], ["gp-selected-unit", "units"]]) {
     if (src === "units" && !state.units.layer) continue;
-    const match = sel && (sel.layer === "buildings") === (src === "buildings") ? sel.id : "";
+    const match = sel && (src === "buildings" ? sel.layer === "buildings" : sel.layer === state.units.layer) ? sel.id : "";
     layers.push({
       id, type: "line", source: src, "source-layer": "features",
       filter: ["==", ["to-string", ["coalesce", ["id"], ["get", "id"]]], String(match)],
@@ -662,7 +668,14 @@ function histogramBlock(t, info) {
   const n = B.bins.length;
   const bw = W / n;
   const max = Math.max(...B.bins.map(b => b.count), 1);
-  const inRange = b => !s.range || ((b.x0 + b.x1) / 2 >= s.range[0] && (b.x0 + b.x1) / 2 <= s.range[1]);
+  const inRange = b => {
+    if (!s.range) return true;
+    const mid = (b.x0 + b.x1) / 2;
+    const [a, c] = s.range;
+    if (a !== null && mid < a) return false;
+    if (c !== null && (s.rangeExclusiveUpper ? mid >= c : mid > c)) return false;
+    return true;
+  };
   B.bins.forEach((b, i) => {
     const h = b.count ? Math.max(1, (Math.sqrt(b.count) / Math.sqrt(max)) * (base - top)) : 0;
     const on = inRange(b);
@@ -689,8 +702,16 @@ function histogramBlock(t, info) {
     if (start === null) return;
     const [i, j] = [Math.min(start, binAt(ev)), Math.max(start, binAt(ev))];
     start = null;
-    // the end bins also hold the outliers beyond the 0.5-99.5 % domain
-    s.range = i === 0 && j === n - 1 ? null : [i === 0 ? -Infinity : B.bins[i].x0, j === n - 1 ? Infinity : B.bins[j].x1];
+    // the end bins also hold the outliers beyond the 0.5-99.5 % domain; null marks an
+    // unbounded end so MapLibre never receives non-JSON ±Infinity, and integer bins use
+    // half-open upper bounds [x0, x1) so clicking [0, 1) selects 0 without 1.
+    if (i === 0 && j === n - 1) {
+      s.range = null;
+      s.rangeExclusiveUpper = false;
+    } else {
+      s.range = [i === 0 ? null : B.bins[i].x0, j === n - 1 ? null : B.bins[j].x1];
+      s.rangeExclusiveUpper = Boolean(s.stats.integer && B.exact && j < n - 1);
+    }
     restyle(t);
   });
   wrap.append(svg);
