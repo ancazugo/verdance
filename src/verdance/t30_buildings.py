@@ -4,16 +4,22 @@ The per-building counterpart of `verdance.t30`: the same canopy sources,
 reported for the neighbourhood of every footprint rather than per census unit.
 """
 
+import functools
+import time
 from pathlib import Path
 
-import time
+import geopandas as gpd
 import numpy as np
 import pandas as pd
-import geopandas as gpd
+import rasterio
 import rioxarray as rxr
+import shapely
+from affine import Affine
 from loguru import logger
 from pyproj import CRS
 from pyspark.sql.session import SparkSession
+from rasterio.features import geometry_mask
+from rasterio.windows import Window
 
 from .config.schema import VerdanceConfig
 from .t30 import _check_declared_nodata, _is_binary
@@ -40,6 +46,84 @@ from .utils.data_processing import (
 RESULT_COLUMNS = ["building_id", "tree_pixels", *AREA_COLUMNS, *BOUND_COLUMNS, "total_pixels", "canopy_cover"]
 
 
+# Rasters are read in blocks of about this many pixels a side: buildings are
+# grouped by the block they start in, so each block is read once.
+_BLOCK_PIXELS = 1024
+
+
+def _count_pixels(ds, geoms: np.ndarray, spec: dict) -> tuple[np.ndarray, np.ndarray]:
+    """(canopy, valid) pixel totals of every geometry over one open raster.
+
+    A pixel belongs to a geometry when it touches it (see
+    `utils.canopy.PIXEL_EDGE_CONVENTION`).
+    """
+    tree, valid = np.zeros(len(geoms)), np.zeros(len(geoms))
+    # Pixel-space bounds from the corners, whichever way the raster's axes run
+    x0, y0, x1, y1 = shapely.bounds(geoms).T
+    inverse = ~ds.transform
+    cols, rows = zip(*(inverse * corner for corner in ((x0, y0), (x0, y1), (x1, y0), (x1, y1))))
+    c0 = np.clip(np.floor(np.min(cols, axis=0)) - 1, 0, ds.width).astype(int)
+    c1 = np.clip(np.ceil(np.max(cols, axis=0)) + 1, 0, ds.width).astype(int)
+    r0 = np.clip(np.floor(np.min(rows, axis=0)) - 1, 0, ds.height).astype(int)
+    r1 = np.clip(np.ceil(np.max(rows, axis=0)) + 1, 0, ds.height).astype(int)
+
+    inside = np.flatnonzero((c1 > c0) & (r1 > r0))
+    blocks = pd.DataFrame({"r": r0[inside] // _BLOCK_PIXELS, "c": c0[inside] // _BLOCK_PIXELS, "i": inside})
+    for _, members in blocks.groupby(["r", "c"])["i"]:
+        idx = members.to_numpy()
+        top, left = int(r0[idx].min()), int(c0[idx].min())
+        window = Window(left, top, int(c1[idx].max()) - left, int(r1[idx].max()) - top)
+        pixels = ds.read(1, window=window)
+        ok = np.isfinite(pixels)
+        if spec["nodata"] is not None:
+            nodata = spec["nodata"]
+            ok &= pixels != (pixels.dtype.type(nodata) if pixels.dtype.kind == "f" else nodata)
+        canopy = np.where(ok, _canopy_fraction(pixels, spec), 0.0)
+        for i in idx:
+            part = np.s_[r0[i] - top:r1[i] - top, c0[i] - left:c1[i] - left]
+            transform = ds.transform * Affine.translation(c0[i], r0[i])
+            touched = geometry_mask(
+                [geoms[i]], (r1[i] - r0[i], c1[i] - c0[i]), transform, all_touched=True, invert=True,
+            )
+            valid[i] = np.count_nonzero(ok[part] & touched)
+            tree[i] = canopy[part][touched].sum()
+    return tree, valid
+
+
+def _canopy_fraction(pixels: np.ndarray, spec: dict) -> np.ndarray:
+    """Pixels as a canopy share in 0..1, by what the raster holds."""
+    product = spec["product"]
+    if product == "binary":  # already a canopy mask, or a share per coarse pixel
+        return pixels.astype("float64")
+    if product == "height":
+        return ((pixels >= spec["low"]) & (pixels <= spec["high"])).astype("float64")
+    if product == "mask":
+        return (pixels == 1).astype("float64")
+    fmax = spec["fraction_max"]
+    return np.where((pixels >= 0) & (pixels <= fmax), pixels / fmax, 0.0)
+
+
+def _zonal_counts(rows, specs: list[dict]):
+    """Spark `mapPartitions` body: canopy and valid pixels per building, summed over the tiles."""
+    ids, wkbs = [], []
+    for building_id, wkb in rows:
+        ids.append(building_id)
+        wkbs.append(None if wkb is None else bytes(wkb))
+    if not ids:
+        return
+    geoms = shapely.from_wkb(np.array(wkbs, dtype=object))
+    keep = np.flatnonzero(~(shapely.is_missing(geoms) | shapely.is_empty(geoms)))
+    geoms = geoms[keep]
+    tree, valid = np.zeros(len(geoms)), np.zeros(len(geoms))
+    for spec in specs:
+        with rasterio.open(spec["path"]) as ds:
+            t, v = _count_pixels(ds, geoms, spec)
+        tree += t
+        valid += v
+    for i, *values in zip(keep, tree, valid, shapely.area(geoms)):
+        yield (ids[i], *map(float, values))
+
+
 def get_canopy_cover_buildings_raster(
     sedona: SparkSession,
     chm_paths: list,
@@ -52,12 +136,14 @@ def get_canopy_cover_buildings_raster(
     fraction_max: float = 100.0,
     nodata: float | None = None,
 ) -> pd.DataFrame:
-    """Per-building canopy cover (%) via distributed Sedona RS_ZonalStats.
+    """Per-building canopy cover (%) from canopy rasters, distributed over Spark.
 
     Requires the `buildings_buffers_<geo_code>` temp view to be registered
-    (done by filter_buffer_geometries()). All tiles are binarised and loaded
-    into one Sedona DataFrame so Spark distributes the (building x tile) join
-    in a single job. SUM across tiles assumes non-overlapping tiles (callers
+    (done by filter_buffer_geometries()). Spark hands neighbouring buildings
+    to the same task, which reads the raster windows under them and counts
+    pixels with rasterio. Sedona's RS_ZonalStats did this before, and lost part
+    of any buffer crossing one of its 512-pixel tiles whenever the raster's
+    pixel width and height differed, even by a rounding error. The sum across tiles assumes non-overlapping tiles (callers
     composite overlapping ones with chm_sources.resolve_overlap): buffers
     spanning a tile boundary aggregate correctly.
 
@@ -79,14 +165,11 @@ def get_canopy_cover_buildings_raster(
     # Pre-filter: skip tiles that can't be decoded (corrupt compression or
     # invalid format), sampling rows at 25/50/75% of tile height to catch
     # mid-file corruption cheaply, and fail loudly on CRS mismatches — a tile
-    # in another CRS would silently miss every building in RS_Intersects.
+    # in another CRS would silently miss every building.
     expected_crs = CRS.from_epsg(epsg)
-    from collections import defaultdict
-    import functools
     import math
 
-    paths_by_nd: dict[float | None, list[str]] = defaultdict(list)
-    valid_paths = []
+    specs: list[dict] = []
     pixel_areas: set[float] = set()
     for path in chm_paths:
         try:
@@ -128,103 +211,37 @@ def get_canopy_cover_buildings_raster(
                         _ = r.isel(y=slice(int(n_rows * frac), int(n_rows * frac) + 1)).values
                 xres, yres = r.rio.resolution()
                 pixel_areas.add(round(abs(xres * yres), 6))
-            valid_paths.append(str(path))
-            paths_by_nd[eff_nd].append(str(path))
+            specs.append({
+                "path": str(path), "nodata": eff_nd, "product": "binary" if already_binary else product,
+                "low": low_threshold, "high": high_threshold, "fraction_max": fraction_max,
+            })
         except ValueError:
             raise
         except Exception as e:
             logger.warning(f"Skipping unreadable tile {Path(path).name}: {e}")
 
-    if not valid_paths:
+    if not specs:
         raise FileNotFoundError(f"No valid CHM tiles found for {geo_code}")
 
-    logger.debug(f"Loading {len(valid_paths)}/{len(chm_paths)} valid CHM tiles into Sedona")
+    logger.debug(f"Loading {len(specs)}/{len(chm_paths)} valid CHM tiles")
 
-    # Tile-explode large rasters into 512×512 chunks, then convert pixels into
-    # canopy fraction in [0, 1] (`tile`) and valid-pixel counts according to
-    # `product` (height / mask / fraction).
-    # In Sedona / GeoTools:
-    # - Finite file-declared nodata tags (e.g. -9999, 255) are preserved by
-    #   RS_BandNoDataValue and skipped by RS_ZonalStats(raw_tile, ..., 'count'),
-    #   but Jiffle's `isnull(rast[0])` does NOT treat finite file nodata as null.
-    #   Grouping tiles by their effective finite nodata ensures RS_MapAlgebra
-    #   always maps declared nodata to 0.0 even when low_threshold <= nodata <= high_threshold.
-    # - Float32 tiles tagged with nodata=NaN (such as `resolve_overlap`, Meta v2,
-    #   and GEE binary masks) report RS_BandNoDataValue IS NULL, and
-    #   RS_ZonalStats(..., 'count') counts NaN as valid; Jiffle's `isnull(rast[0])`
-    #   catches those NaN pixels (and must wrap all comparisons via ternary since
-    #   Jiffle does not short-circuit &&/|| over null).
-    if already_binary:
-        inner_tree = "rast[0]"
-    elif product == "height":
-        inner_tree = f"(rast[0] >= {float(low_threshold)} && rast[0] <= {float(high_threshold)}) ? 1.0 : 0.0"
-    elif product == "mask":
-        inner_tree = "(rast[0] == 1.0) ? 1.0 : 0.0"
-    elif product == "fraction":
-        fmax = float(fraction_max)
-        inner_tree = f"(rast[0] >= 0.0 && rast[0] <= {fmax}) ? (rast[0] / {fmax}) : 0.0"
-    else:
+    if not already_binary and product not in ("height", "mask", "fraction"):
         raise ValueError(f"Unknown canopy_product {product!r}, expected 'height', 'mask', or 'fraction'")
 
-    group_dfs = []
-    for nd_val, group_paths in paths_by_nd.items():
-        if nd_val is not None:
-            tree_script = f"out = isnull(rast[0]) ? 0.0 : (rast[0] == {nd_val} ? 0.0 : ({inner_tree}));"
-            valid_script = f"out = isnull(rast[0]) ? 0.0 : (rast[0] == {nd_val} ? 0.0 : 1.0);"
-        else:
-            tree_script = f"out = isnull(rast[0]) ? 0.0 : ({inner_tree});"
-            valid_script = "out = isnull(rast[0]) ? 0.0 : 1.0;"
-
-        tile_expr = (
-            f"CASE WHEN RS_BandNoDataValue(tile, 1) IS NOT NULL THEN tile "
-            f"ELSE RS_MapAlgebra(tile, 'D', '{tree_script}') END"
-            if already_binary
-            else f"RS_MapAlgebra(tile, 'D', '{tree_script}')"
-        )
-        valid_tile_expr = f"RS_MapAlgebra(tile, 'D', '{valid_script}')"
-        group_raw = (
-            sedona.read.format("binaryFile")
-            .load(group_paths)
-            .selectExpr("RS_FromGeoTiff(content) AS raster")
-        )
-        group_exploded = group_raw.selectExpr("RS_TileExplode(raster, 512, 512) AS (x_idx, y_idx, tile)")
-        group_dfs.append(
-            group_exploded.selectExpr(
-                f"{tile_expr} AS tile",
-                "tile AS raw_tile",
-                f"{valid_tile_expr} AS valid_tile",
-                "(RS_BandNoDataValue(tile, 1) IS NOT NULL) AS has_file_nd",
-            )
-        )
-    binary_sdf = functools.reduce(lambda a, b: a.unionAll(b), group_dfs)
-    binary_sdf.createOrReplaceTempView(f"binary_tiles_{sfx}")
-
-    buildings_sdf = sedona.sql(
-        f"SELECT building_id, ST_SetSRID(geometry, {epsg}) AS geometry FROM buildings_buffers_{sfx}"
+    # Neighbours share a task, so a task reads one stretch of the raster
+    buffers = sedona.sql(
+        f"SELECT building_id, ST_AsBinary(geometry) AS wkb, "
+        f"FLOOR(ST_YMin(geometry) / 1000) AS _row, ST_XMin(geometry) AS _col FROM buildings_buffers_{sfx}"
     )
-    buildings_sdf.createOrReplaceTempView(f"buildings_partitioned_{sfx}")
-
-    # 'sum' on `tile` = tree pixels (canopy fraction for fraction/coarsened GEE
-    # masks); valid pixels use RS_ZonalStats(..., 'count') when the tile carries
-    # a finite file-declared nodata tag, and `valid_tile` sum otherwise (which
-    # excludes IEEE NaN and config-declared `canopy_nodata`). allTouched is true.
-    result_sdf = sedona.sql(f"""
-        SELECT
-            b.building_id,
-            SUM(RS_ZonalStats(bt.tile, b.geometry, 1, 'sum', true)) AS tree_pixels,
-            SUM(
-                CASE WHEN bt.has_file_nd
-                     THEN RS_ZonalStats(bt.raw_tile,   b.geometry, 1, 'count', true)
-                     ELSE RS_ZonalStats(bt.valid_tile, b.geometry, 1, 'sum',   true)
-                END
-            ) AS total_pixels
-        FROM buildings_partitioned_{sfx} b, binary_tiles_{sfx} bt
-        WHERE RS_Intersects(bt.tile, b.geometry)
-        GROUP BY b.building_id
-    """)
-
-    result_df = result_sdf.toPandas()
-    logger.debug(f"RS_ZonalStats returned {len(result_df)} buildings before filtering")
+    n_tasks = min(sedona.sparkContext.defaultParallelism, buffers.count() // 500 + 1)
+    counted = (
+        buffers.repartitionByRange(n_tasks, "_row", "_col")
+        .select("building_id", "wkb")
+        .rdd.mapPartitions(functools.partial(_zonal_counts, specs=specs))
+        .collect()
+    )
+    result_df = pd.DataFrame(counted, columns=["building_id", "tree_pixels", "total_pixels", "eligible_area_m2"])
+    logger.debug(f"Counted canopy pixels around {len(result_df)} buildings before filtering")
 
     if result_df.empty:
         return pd.DataFrame(columns=RESULT_COLUMNS)
@@ -233,10 +250,6 @@ def get_canopy_cover_buildings_raster(
     result_df = result_df[result_df["total_pixels"] > 0].copy()
     result_df["tree_pixels"] = result_df["tree_pixels"].fillna(0)
     result_df["canopy_cover"] = (100.0 * result_df["tree_pixels"] / result_df["total_pixels"]).round(3)
-    buffer_areas = sedona.sql(
-        f"SELECT building_id, ST_Area(geometry) AS eligible_area_m2 FROM buildings_buffers_{sfx}"
-    ).toPandas()
-    result_df = result_df.merge(buffer_areas, on="building_id", how="left")
     if len(pixel_areas) > 1:
         logger.warning(
             f"CHM tiles for {geo_code} have different pixel sizes ({sorted(pixel_areas)} m²); "
