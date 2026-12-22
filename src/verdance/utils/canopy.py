@@ -104,10 +104,33 @@ def crown_geometries(trees_gdf: gpd.GeoDataFrame, area_col: str = "tree_area") -
 
 
 #: Columns every canopy measurement carries, whatever it was measured from.
-AREA_COLUMNS = ("canopy_area_m2", "canopy_modelled_m2", "observed_area_m2", "eligible_area_m2")
+AREA_COLUMNS = (
+    "canopy_area_m2", "canopy_modelled_m2", "canopy_unknown_m2", "observed_area_m2", "eligible_area_m2",
+)
 
 #: The bounds on the whole-area share, where part of the area was never observed.
 BOUND_COLUMNS = ("canopy_cover_min", "canopy_cover_max")
+
+
+def split_by_height(
+    trees_gdf: gpd.GeoDataFrame, low: float | None, high: float | None, column: str = "tree_height",
+) -> tuple[gpd.GeoDataFrame, gpd.GeoDataFrame]:
+    """`(in_band, unknown)`: the trees inside the height band, and those of no recorded height.
+
+    A tree outside the band is known not to count and is in neither. One with no
+    height is in question: counting it readmits the shrubs the band exists to
+    exclude, and dropping it silently understates canopy wherever heights are
+    sparse. An inventory with no height column at all is taken as it stands.
+    """
+    if column not in trees_gdf.columns:
+        return trees_gdf, trees_gdf.iloc[:0]
+    height = pd.to_numeric(trees_gdf[column], errors="coerce")
+    in_band = height.notna()
+    if low is not None:
+        in_band &= height >= low
+    if high is not None:
+        in_band &= height <= high
+    return trees_gdf[in_band], trees_gdf[height.isna()]
 
 
 def with_coverage_bounds(
@@ -115,6 +138,7 @@ def with_coverage_bounds(
     canopy: str = "canopy_area_m2",
     observed: str = "observed_area_m2",
     eligible: str = "eligible_area_m2",
+    unknown: str = "canopy_unknown_m2",
 ) -> pd.DataFrame:
     """Add the whole-area bounds the observed extent allows.
 
@@ -129,6 +153,11 @@ def with_coverage_bounds(
     whole area was observed they are both the observed cover, so a fully
     surveyed study reads exactly as it did before — including a treeless unit,
     which still reports 0 % with both bounds at 0 rather than becoming unknown.
+
+    `unknown` is canopy that was observed but may not qualify: crowns with no
+    recorded height, left out of the cover because nothing says they clear the
+    height band. It widens the upper end only. An output without the column
+    predates it and is bounded as before.
     """
     df = df.copy()
     canopy_area = pd.to_numeric(df[canopy], errors="coerce")
@@ -139,9 +168,12 @@ def with_coverage_bounds(
     # a reprojected one; neither means negative unobserved ground.
     unobserved = (eligible_area - observed_area).clip(lower=0)
     denominator = eligible_area.where(eligible_area > 0)
+    in_question = unobserved
+    if unknown in df.columns:
+        in_question = unobserved + pd.to_numeric(df[unknown], errors="coerce").fillna(0)
 
     df["canopy_cover_min"] = (100 * canopy_area / denominator).round(3)
-    df["canopy_cover_max"] = (100 * (canopy_area + unobserved) / denominator).clip(upper=100).round(3)
+    df["canopy_cover_max"] = (100 * (canopy_area + in_question) / denominator).clip(upper=100).round(3)
     return df
 
 

@@ -514,8 +514,7 @@ def normalise_building_ids(df, column: str = "building_id"):
     lost = int(canonical.isna().sum()) - int(pd.isna(raw).sum())
     if lost > 0:
         logger.warning(
-            f"{lost} buildings have a {column} that is blank or unusable; they keep a null identifier and "
-            "will be dropped by the per-building join, so they appear in no output and in no denominator."
+            f"{lost} buildings have a {column} that is blank or unusable; they are treated as having none."
         )
 
     # A collision created *here* — two different source values becoming one id —
@@ -532,6 +531,44 @@ def normalise_building_ids(df, column: str = "building_id"):
         )
 
     out[column] = canonical
+    return out
+
+
+#: Prefix of the identifiers `assign_missing_building_ids` makes up.
+DERIVED_ID_PREFIX = "noid_"
+
+
+def assign_missing_building_ids(gdf: gpd.GeoDataFrame, column: str = "building_id") -> gpd.GeoDataFrame:
+    """Give every footprint without an identifier one derived from its geometry.
+
+    A building with no id is still a home. Left null it could not be joined to
+    any measurement (SQL `NULL = NULL` is false), and because the overlay keeps
+    one row per id, *all* such buildings collapsed into one null row that Merge
+    then dropped: they left the output and every denominator together.
+
+    The id is a hash of the footprint, so rebuilding the cache from the same
+    file gives the same building the same id whatever order the rows are in.
+    Footprints sharing one geometry are told apart by a counter, since a
+    repeated id would abort the merge. Applied after `normalise_building_ids`.
+    """
+    if column not in gdf.columns:
+        return gdf
+    missing = gdf[column].isna()
+    if not missing.any():
+        return gdf
+    out = gdf.copy()
+    digests = pd.Series(
+        [hashlib.sha1(g or b"").hexdigest()[:16] for g in out.geometry[missing].normalize().to_wkb()],
+        index=out.index[missing],
+    )
+    repeat = digests.groupby(digests).cumcount()
+    ids = DERIVED_ID_PREFIX + digests + repeat.map(lambda n: f"_{n}" if n else "")
+    out[column] = out[column].astype("object")
+    out.loc[missing, column] = ids
+    logger.warning(
+        f"{int(missing.sum())} of {len(out)} buildings have no {column}. They are measured like any other, "
+        f"under an id derived from their footprint ({DERIVED_ID_PREFIX}...); a weights file cannot match them."
+    )
     return out
 
 

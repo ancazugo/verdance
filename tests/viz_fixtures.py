@@ -7,6 +7,7 @@ import pandas as pd
 import shapely
 
 from verdance.config.schema import ColumnMapping, DataPaths, VerdanceConfig, OutputPaths
+from verdance.utils.manifest import write_run_manifest
 
 CRS = "EPSG:27700"
 X0, Y0 = 530000, 180000
@@ -65,6 +66,11 @@ def make_outputs(base: Path, merged: bool = False) -> None:
     for buf, ids, counts in ((10, [1, 2], [1, 4]), (50, [0, 1, 2], [2, 3, 9])):
         pd.DataFrame({"building_id": ids, f"tree_count_{buf}m": counts}).to_csv(
             base / "T3" / f"T3_D0_{buf}m.csv", index=False
+        )
+        # what makes B0's absence a zero: the run says it used the join that omits such buildings
+        write_run_manifest(
+            base / "T3", "T3", attempted=["D0"], succeeded=["D0"], failed=[],
+            extra={"geo_level": "DIST", "buffer": buf, "query_method": "rdd"},
         )
     pd.DataFrame({
         "building_id": [0, 1, 2], "closest_park_access_id": [7, 7, 8], "distance_manhattan": [120.0, 410.0, None],

@@ -20,7 +20,7 @@ from loguru import logger
 
 from .catalog import BUILDING_KEY, CRITERIA_MET, RULE_FLAGS, T3_METRICS, Catalog, Source, UnitLayer, describe
 
-STORE_VERSION = 9  # 9: unit_table() hashes non-identifier layer names
+STORE_VERSION = 10  # 10: zero-filled only where the run licenses it; 9: unit_table() hashes non-identifier layer names
 # building columns holding a census unit's name, e.g. "name:ADM3_code"
 NAME_PREFIX = "name:"
 N_CLASSES = 7
