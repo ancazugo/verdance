@@ -7,6 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
+Every published figure now says what it rests on, and `verdance assess` reports how far
+the rule's open settings move the answer. **Results will differ from 0.4.0**, so do not
+compare a 0.5.0 run with a 0.4.0 one. No verdance result has yet been validated against
+field observations.
+
+### Upgrading from 0.4.0
+
+Start a new `output.base_dir`, or re-run every module with `--rebuild_cache`. Merging
+0.4.0 module outputs works, but they lack the areas, statuses and parent codes that the
+fixes below depend on.
+
+Results that change:
+
+- **Buildings a module failed on stay in the table**, with a null value and a status. In
+  0.4.0 a district T300 failed on vanished from the output and from every denominator.
+- **Unknown is no longer zero or fail.** An absent tree count is filled with 0 only where
+  the run shows it was a zero, and `pct_*` is null where nothing was evaluated.
+- **Walks to parks**: T300 refuses a straight-line approach over 100 m to or from the
+  network (`max_snap_distance`; `0` restores the old behaviour). Remote homes may lose
+  their walking distance.
+- **Canopy** is reported over the ground observed, with bounds. `meets_30` is unknown
+  where unobserved ground or crowns of no recorded height could change it. Point trees
+  are clipped and unioned as crowns, so cover can no longer exceed 100 %.
+- **Units sharing a code** under different parents (two districts with a `Ward 01`) no
+  longer receive each other's canopy and trees.
+- **`total_trees`** is null where only part of a unit was counted; see `total_trees_min`.
+- **Spectral indices** are screened for cloud and shadow per pixel
+  (`spectral.cloud_mask: none` reproduces 0.4.0).
+- **Visibility**: buildings excluded by a use filter now block views.
+
+Configs that are now refused:
+
+- a multi-layer tree file with no `columns.tree_layer`
+  (`data.trees_layer_required: false` restores the old choice of the first layer);
+- a tree file with no CRS and no `data.trees_crs`;
+- an output directory whose cache was built from different inputs, until `--rebuild_cache`.
+
+### Added
+
+- `verdance assess` and `verdance sample`: settings sensitivity with no field work, and
+  accuracy, error-corrected pass rates and a comparability verdict given observations.
+- `<criterion>_status` and `<criterion>_evidence` per building, and the counts behind
+  every percentage per unit.
+- `weights`: the rule counted in dwellings or residents beside buildings.
+- `local_target`: a locally adopted vegetation target, published beside the rule.
+- Local data: each process asks only for the inputs it reads, and canopy rasters may be
+  heights, masks or fractions (`data.canopy_product`).
+- Park entrances record how they were found, and `route_status` says why a walk is missing.
+- Seasonal windows and observation counts for Spectral.
+
+### Work log
+
 - 2026-12-22 — Fixed all remaining medium (`M1`–`M10`) and low (`L1`–`L7`) findings from the pre-0.5.0 package review on `fix/pre-0.5.0-medium-low`: clamped `viz/store.py` histogram bin index before `CAST(... AS INTEGER)` and hashed config/manifest/park/tree/layer settings into `fingerprint()`, with DGGS fallback `_rule_parquet()` in `viz/catalog.py` (`M1`–`M2`); fixed `viz/static/app.js` `classify()` near-threshold `better="low"` colour slices, integer brush exclusive upper bound (removing `±Infinity`), and layer-scoped unit selection highlight (`M3`, `L5`); skipped zero-population classes in `producers_accuracy`, handled 100%-censused single-unit strata (`N_h=n_h=1`) in `stratified_proportion`, included sampled `UNKNOWN` units in overall/producer's accuracy, marked `meets_3_30_300` unavailable without reference columns, emitted strict RFC 8259 JSON (`allow_nan=False`), fixed `local_target` `None` units and added per-city Markdown summaries, and added protocol fingerprint checks, pre-join foreign-ID verification, and DGGS fallback in `cli.py:assess` (`M4`); removed all 6 Typer `is_flag=True` deprecations (`L1`), allowed `--max_snap_distance` on `T300` without false ignored-flag warnings, deep-copied `cfg` and refused raster `Visibility` in `api.run`, validated finite/range CLI & API numbers, and rejected `.nan`/`.inf` and handled YAML `null` defaults in `config/loader.py` (`M5`); guarded missing-layer cache rebuilds with `check_input_cache`, added single-layer road auto-detection and `parks_access: osm` prerequisite checks, fixed OSM default residential reporting in `observer_definition` and `_warn_on_incomplete_obstacles`, hardened `canonical_building_id`/`_code_str` for numpy/Decimal/non-finite inputs (`M6`); backtick-quoted SQL identifiers and whitespace `TMPDIR` (`L3`), replaced `count_trees_rdd` `orderBy().dropDuplicates()` with deterministic `Window` `row_number()` (`L4`), and added null/unplaced/ambiguous warnings to DGGS `build_buildings_overlay` (`L6`); updated `merge._sub_level_parent` to join through coarser recorded ancestor columns, guarded `buildings` duplicates in `process_data`, filtered negative/non-finite weights in `summarise_rule`, and preserved `FAILED` in `mark_partial_canopy` (`M7`); added polygon area fallback in `t3.py`, grouped `t30_buildings.py` raster tiles by effective finite nodata and skipped corrupt tiles before `resolve_overlap`, repaired invalid polygons and non-point centroids in `utils/canopy.py`, switched `heightless_share` to crown intersections, stored per-row `access_evidence` and finite-distance routing checks in `t300.py` (`M8`), and wrapped `--no-overwrite` CSV reads inside `try/except` across all per-geo modules (`L2`); masked SCL class `1`, added collection-aware cloud properties and `retainGeometry=False` in `spectral.py`, closed cache handles and split antimeridian VRTs in `canopy_meta.py`, guarded null GeoJSON `properties` in `chm_sources.py`, scoped `canopy_provenance` Meta dates to `meta_chm`, supported non-metre/geographic CHMs, clamped uphill roofs `>= ground`, enabled `all_touched=True` for `crown_id` in `dsm.py`, updated `vector_engine._inputs` cache key, and made `raster_engine.py` CSV writes atomic (`M9`); fixed docs (`modules.md`, `assessment.md`, `quickstart.md`, `troubleshooting.md`), silenced `examples/generic.yaml` warnings, and guarded empty `CFF_DATE` in `release.yml` (`M10`, `L7`). Added 24 regression tests in `tests/test_medium_low_fixes.py`.
 - 2026-12-22 — Fixed all 29 high-severity findings (`H1`–`H29`) from the pre-0.5.0 package review on `fix/pre-0.5.0-high-severity`: normalising numeric `geo_code` filenames/GEE scalars/JSON keys (`H1`); joining `spectral` for `local_target` and guarding canopy bounds/failed status (`H2`); separating building vs fractional weighted unknowns in `run_outcome` (`H3`); grid-suffixing DGGS `merge_outcome` (`H4`); enforcing `check_input_cache` in `_run_heights`/`_run_visibility_raster`, recording `inputs_key`/`params` in raster Visibility and Spectral manifests, and flagging manifest-less CSV directories as unverifiable/inconsistent (`H5`); adding `weights` to `input_provenance` and config-derived parameters to `T30`/`T30_buildings`/`T300` `PROCESS_PARAMS` (`H6`); supporting building-free DGGS caches (`H7`); normalising non-`"geometry"` GeoParquet columns (`H8`); preserving `park_id` when equal to `park_access_ref_col` and fixing swapped `_rename_columns` (`H9`); fixing falsy `park_function_value: 0`, recomputing `park_area_m2` from geometry, and stringifying `park_access_ref` matching (`H10`); upgrading `validation.py` to support GeoParquet, full multi-tile/park-ID checks, and antimeridian projection checks (`H11`); fixing `find_overlapping_files` (`tree_layer`, `trees_crs`, GeoParquet `"crs": null`, 0-row treeless parquets) and `rename_tree_columns` collisions (`H12`); aligning `Trees`/`Spectral` requirements in `config/requirements.py` (`H13`); counting overhanging crowns in `observed_area_m2` (`survey_extent ∪ crowns`) in `t30.py`/`t30_buildings.py` so cover never exceeds 100 % or double-counts unobserved ground (`H14`); orienting reversed edges, disambiguating parallel opposite-direction streets by edge midpoint, and tolerating empty geometries in `t300.py` (`H15`); fixing Geohash/A5 antimeridian & narrow-strip coverage (`H16`) and `utils/geo.py` dissolved/crossing antimeridian bounds (`H17`); scoping `viz` `_zero_fill` by manifest `geo_level` with float normalisation, applying `park_function` filters, and honouring `tree_layer`/`trees_crs`/`tree_units` + `TRY_CAST` (`H18`–`H20`, `STORE_VERSION = 12`); fixing `assess` capped-stratum redistribution, Neyman spread, `NaN` crown spread matching, `verdance_rule` error columns, holdout/design-stratum weighting, `unreachable`/bounds/weights in `sensitivity.py`, and multi-setting sibling joins (`H21`–`H24`); writing explicit `transform` & `filterBounds` in `canopy_gee.py` (`H25`); adding recursive quartering in `open_buildings.py` and empty-half/dedup handling in `overture.py` (`H26`); fixing `heights` float32 nodata, `excluded_buildings` fingerprinting, `NativeHeights` cache keys, and empty-geometry tile skips (`H27`); refusing silent flat-ground fallback in `terrain.py` (`H28`); and using `floor`/`ceil` covering windows in `tree_segmentation.py`/`chm_sources.py` (`H29`). Added 15 regression tests in `tests/test_high_severity.py` (`958 passed`, `ruff` and `mkdocs build --strict` clean).
 - 2026-12-22 — Fixed all 17 critical blockers (`C1`–`C17`) identified in the pre-0.5.0 package review on `fix/pre-0.5.0-critical-blockers`: (1) `merge.compute_compliance` now selects present `ROUTE_COLUMNS` so `route_status` (`building_off_network`, `access_off_network`, `no_route`) reaches `attach_criterion_status` and `T3_30_300_buildings.parquet`; (2) `merge_t30_and_spectral` preserves all 6 canopy area/bound rollup columns, excludes all boundary geo levels from averaged spectral indices, and uses `FULL OUTER JOIN` so Spectral survives T30 district failures; (3) `merge_all` retains units present in `compliance_agg`/`t30_buildings`/`visibility`, keeping completely unmeasured districts in `T3_30_300_spectral.parquet` and marking `merge_outcome.json` partial; (4) `viz/catalog.py` keys unit sources on the grid column or finest configured census level (handling `with_parent_code()` and alphabetical GEE Spectral outputs), excludes parent geo columns from metrics, bumps `STORE_VERSION = 11`, and weights `_study_canopy` by `observed_area_m2`; (5) `cli.py` reads `census_boundaries.parquet` with `pd.read_parquet` in `-p Spectral`, and `sample`/`assess` load config first and log to `<base_dir>/logs/{sample,assess}.log`; (6) `t30_buildings.py` and `optional/chm_sources.py` honour `canopy_product` (`height`/`mask`/`fraction`), `canopy_fraction_max`, and `canopy_nodata`, and guard Jiffle/Sedona `NaN` vs file-declared nodata consistently; (7) `t30.py` checks `canopy_nodata` metadata before the RAM guard and normalises tiles to `float32`/NaN nodata before `merge_arrays(..., nodata=np.nan)`; (8) `utils/canopy.py` and `merge._canopy_area_rollup` use `observed_area + unobserved` (`= max(eligible, observed)`) clamped to `[0, 100]` so over-observed `allTouched` buffers cannot false-pass or invert bounds; (9) `assess/components.py` excludes unobserved `NaN` rows from `examined` and `unknown_predicted_examined`; (10) `pipeline.py` removes stale DGGS/context/removed-layer parquets on `--rebuild_cache`, keys `verdance_context` on `crs`/`osm_building_types`/`open_buildings_confidence`, and replaces `_coerce_null_columns` with `_gdf_to_spark` for typed SQL NULLs across Pandas 2.x/3.0; (11) `utils/manifest.py` preserves provenance on failed retries, carries `regions_needing_rerun` across successive retries, marks mixed `query_method` runs `"mixed"`, and merges Spectral `observed_dates`; (12) `dggs/rhealpix.py` replaces planar box covering with ellipsoidal neighbor BFS across `±41.81°` face seams; (13) `optional/spectral.py` and `spectral_download.py` check `SCL` on the unfiltered collection, call `scaleAndOffset()` after `screen_clouds()`, guard empty collections via `ee.Algorithms.If`, and export uniform `.toFloat()`; (14) `optional/visibility/{observers,targets,los,vector_engine}.py` add a Shapely 2.0 fallback, fix `facade_offset=0`/`end_skip=0` self-blocking in raster and vector engines, and buffer non-polygon tree geometries with NaN guards; (15) `optional/tree_segmentation.py` types empty frames as `float64` and guards `shapely.intersects_xy`. Added 19 regression tests in `tests/test_critical_blockers.py` (`943 passed`, `ruff` and `mkdocs build --strict` clean).
@@ -163,6 +217,7 @@ import package, console command and PyPI name are all `verdance`.
 - A Docker image bundling Python 3.12, OpenJDK 17, the Sedona jars and DuckDB's
   spatial extension.
 
-[Unreleased]: https://github.com/sdgresearch/verdance/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/sdgresearch/verdance/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/sdgresearch/verdance/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/sdgresearch/verdance/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/sdgresearch/verdance/releases/tag/v0.3.0
