@@ -1008,6 +1008,14 @@ output:
     assert len(out) == 0
     assert np.issubdtype(out["top_x"].dtype, np.floating)
 
+    # T3 and the rest then read the searched region as treeless, and no other region
+    from verdance.utils.data_processing import load_trees_gdf
+
+    assert load_trees_gdf(trees_dir, bounds, cfg).empty
+    elsewhere = gpd.GeoDataFrame({"d": ["D2"]}, geometry=[box(100, 100, 120, 120)], crs=CRS)
+    with pytest.raises(FileNotFoundError):
+        load_trees_gdf(trees_dir, elsewhere, cfg)
+
 
 # ---------------------------------------------------------------------------
 # C17: _gdf_to_spark registers genuine SQL NULLs (not IEEE NaN, no NullType crash)

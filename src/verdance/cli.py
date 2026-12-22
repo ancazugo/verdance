@@ -995,9 +995,17 @@ def _enrich_assessment_settings(frame, db_dir: Path):
     parquet beside it. Joining those missing measurement columns lets
     `verdance assess` measure the true span across every setting the run
     produced.
+
+    T3's `rdd` join writes no row for a building with no tree in range, so those
+    absences are filled with 0 exactly where Merge fills them. Left null they
+    would read as unknown, and the setting's pass rate would be taken over the
+    buildings that have trees.
     """
     import re
     import pandas as pd
+
+    from .merge import zero_fill_licences
+    from .utils.manifest import _code_str, read_module_status
 
     out = frame.copy()
     out["building_id"] = out["building_id"].astype("string")
@@ -1028,7 +1036,24 @@ def _enrich_assessment_settings(frame, db_dir: Path):
     for p in sorted(db_dir.glob("T3_*m.parquet")):
         m = re.fullmatch(r"T3_(\d+)m\.parquet", p.name)
         if m:
-            _left_join(p, want=(f"tree_count_{m.group(1)}m",))
+            column = f"tree_count_{m.group(1)}m"
+            if column in out.columns:
+                continue
+            _left_join(p, want=(column,))
+            if column not in out.columns or not out[column].isna().any():
+                continue
+            buffer = int(m.group(1))
+            licence = zero_fill_licences(db_dir.parent, [buffer], set(out.columns)).get(buffer)
+            if licence is not None:
+                codes = out[licence.level].map(lambda v: _code_str(v) if pd.notna(v) else None)
+                counts = pd.to_numeric(out[column], errors="coerce")
+                out[column] = counts.mask(counts.isna() & codes.isin(licence.codes), 0)
+            elif read_module_status(db_dir.parent / "T3", f"{buffer}m").query_method not in (None, "sql"):
+                logger.warning(
+                    f"T3 at {buffer} m left out the buildings with no tree in range and does not record which "
+                    "regions that covers, so this setting is left out of the assessment"
+                )
+                out = out.drop(columns=column)
     for p in sorted(db_dir.glob("T30_buildings_*m.parquet")):
         m = re.fullmatch(r"T30_buildings_(\d+)m\.parquet", p.name)
         if m:

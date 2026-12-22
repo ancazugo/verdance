@@ -584,6 +584,7 @@ def process_geo_code(
     polygons (or centroids) in cfg.crs — the column names T3 expects by
     default. Returns the output path, or None on error.
     """
+    from ..utils.data_processing import stamp_searched_area
     from ..utils.manifest import _code_str
     from .chm_sources import chm_mosaic, boundary_bounds_in
 
@@ -629,6 +630,9 @@ def process_geo_code(
         from ..pipeline import _write_parquet_atomic
 
         _write_parquet_atomic(trees, out_path)
+        if trees.empty:
+            # A file with no rows has no extent, so say which ground was searched
+            stamp_searched_area(out_path, boundary.geometry.iloc[0], cfg.crs)
         logger.info(f"Trees: {geo_code} — {len(trees)} trees -> {out_path}")
         return out_path
     except Exception:
