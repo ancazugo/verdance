@@ -51,8 +51,8 @@ def _inputs(cfg: VerdanceConfig, overlay_path: Path | None) -> VisibilityInputs:
         return _INPUTS[key]
 
 
-def sightlines(fp, targets, pair_b, pair_t) -> pd.DataFrame:
-    """One row per (pair, front-facing facade point, target point): pair, target tree, endpoints."""
+def sightlines(fp, targets, pair_b, pair_t, b_idx=None) -> pd.DataFrame:
+    """One row per (pair, front-facing facade point, target point): pair, observer building, target tree, endpoints."""
     rows = []
     for p, (b, t) in enumerate(zip(pair_b, pair_t)):
         ko = np.arange(fp.start[b], fp.start[b] + fp.count[b])
@@ -60,12 +60,13 @@ def sightlines(fp, targets, pair_b, pair_t) -> pd.DataFrame:
         o, g = np.repeat(ko, len(kt)), np.tile(kt, len(ko))
         front = fp.nx[o] * (targets.x[g] - fp.x[o]) + fp.ny[o] * (targets.y[g] - fp.y[o]) > 0
         o, g = o[front], g[front]
+        b_id = int(b_idx[b]) if b_idx is not None else -1
         rows.append(pd.DataFrame({
-            "pair_id": p, "t_id": t, "ox": fp.x[o], "oy": fp.y[o],
+            "pair_id": p, "b_id": b_id, "t_id": t, "ox": fp.x[o], "oy": fp.y[o],
             "tx": targets.x[g], "ty": targets.y[g], "tz": targets.z[g],
         }))
     df = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame(
-        columns=["pair_id", "t_id", "ox", "oy", "tx", "ty", "tz"])
+        columns=["pair_id", "b_id", "t_id", "ox", "oy", "tx", "ty", "tz"])
     df.insert(0, "ray_id", np.arange(len(df)))
     df["len"] = np.hypot(df["tx"] - df["ox"], df["ty"] - df["oy"])
     return df
@@ -79,13 +80,14 @@ def pair_zreq_sql(sfx: str, skip: float) -> str:
     )
     return f"""
     WITH clipped_rays AS (
-        SELECT r.ray_id, r.ox, r.oy, r.tx, r.ty, r.tz, r.len, r.t_id,
+        SELECT r.ray_id, r.ox, r.oy, r.tx, r.ty, r.tz, r.len, r.b_id, r.t_id,
                {ray_expr} AS geometry
         FROM vis_rays_{sfx} r
         WHERE r.len > {2 * skip}
     ),
     hits AS (
         SELECT r.ray_id, r.ox, r.oy, r.tx, r.ty, r.tz, r.len, o.h,
+               (o.kind = 'b' AND o.idx = r.b_id) AS is_own_bldg,
                CASE WHEN o.kind = 't' THEN ST_Difference(ST_Intersection(r.geometry, o.geometry), c.geometry)
                     ELSE ST_Intersection(r.geometry, o.geometry) END AS inter
         FROM clipped_rays r
@@ -94,12 +96,12 @@ def pair_zreq_sql(sfx: str, skip: float) -> str:
         WHERE NOT (o.kind = 't' AND o.idx = r.t_id)
     ),
     parts AS (
-        SELECT ray_id, ox, oy, tx, ty, tz, len, h, EXPLODE(ST_Dump(inter)) AS part
+        SELECT ray_id, ox, oy, tx, ty, tz, len, h, is_own_bldg, EXPLODE(ST_Dump(inter)) AS part
         FROM hits
         WHERE NOT ST_IsEmpty(inter)
     ),
     crossings AS (
-        SELECT ray_id, tz, h,
+        SELECT ray_id, tz, h, is_own_bldg,
                GREATEST(ST_Distance(ST_Point(ox, oy), part) / len, {skip} / len) AS f_lo,
                LEAST(1.0D - ST_Distance(ST_Point(tx, ty), part) / len, 1.0D - {skip} / len) AS f_hi
         FROM parts
@@ -113,7 +115,8 @@ def pair_zreq_sql(sfx: str, skip: float) -> str:
                    CASE WHEN f_hi >= 1.0D THEN CASE WHEN h > tz THEN CAST('Infinity' AS DOUBLE) ELSE (h - f_lo * tz) / NULLIF(1.0D - f_lo, 0.0D) END
                         ELSE (h - f_hi * tz) / (1.0D - f_hi) END
                )) AS zreq
-        FROM crossings WHERE f_lo <= f_hi
+        FROM crossings
+        WHERE f_lo <= f_hi AND NOT (is_own_bldg AND f_hi <= 1e-9)
         GROUP BY ray_id
     )
     SELECT r.pair_id, MIN(COALESCE(z.zreq, CAST({_NO_OBSTACLE} AS DOUBLE))) AS zreq
@@ -163,7 +166,7 @@ def process_geo_code(
         fp = facade_points(geoms, params.facade_spacing, params.facade_offset,
                            blockers=shapely.STRtree(inputs.geoms[near]))
         pair_b, pair_t = eligible_pairs(geoms, targets.ref_x, targets.ref_y, params.buffer)
-        rays = sightlines(fp, targets, pair_b, pair_t)
+        rays = sightlines(fp, targets, pair_b, pair_t, b_idx=idx)
 
         z_req = np.full(len(pair_b), np.inf)
         if len(rays) > 0:
@@ -184,7 +187,8 @@ def process_geo_code(
                 .selectExpr("CAST(t_id AS BIGINT) AS t_id", "ST_GeomFromWKB(wkb) AS geometry") \
                 .createOrReplaceTempView(f"vis_crowns_{sfx}")
             sedona.createDataFrame(rays).selectExpr(
-                "CAST(ray_id AS BIGINT) AS ray_id", "CAST(pair_id AS BIGINT) AS pair_id", "CAST(t_id AS BIGINT) AS t_id",
+                "CAST(ray_id AS BIGINT) AS ray_id", "CAST(pair_id AS BIGINT) AS pair_id",
+                "CAST(b_id AS BIGINT) AS b_id", "CAST(t_id AS BIGINT) AS t_id",
                 "ox", "oy", "tx", "ty", "tz", "len", "ST_MakeLine(ST_Point(ox, oy), ST_Point(tx, ty)) AS geometry",
             ).createOrReplaceTempView(f"vis_rays_{sfx}")
 

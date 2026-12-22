@@ -83,12 +83,17 @@ def test_a_fully_observed_treeless_unit_still_reports_zero():
 
 
 def test_an_area_observed_beyond_its_own_edge_has_no_negative_unobserved_ground():
-    """A touched-pixel count can exceed the buffer it was counted over."""
+    """A touched-pixel count can exceed the buffer it was counted over.
+
+    `canopy_area_m2` was measured over `observed_area_m2` (340 m²), not
+    `eligible_area_m2` (312 m²), so both bounds collapse to the observed share
+    120 / 340 = 35.294 % rather than inflating cover to 120 / 312 = 38.462 %.
+    """
     df = pd.DataFrame({
         "canopy_area_m2": [120.0], "observed_area_m2": [340.0], "eligible_area_m2": [312.0],
     })
     got = with_coverage_bounds(df).iloc[0]
-    assert got["canopy_cover_min"] == got["canopy_cover_max"] == pytest.approx(38.462, abs=0.01)
+    assert got["canopy_cover_min"] == got["canopy_cover_max"] == pytest.approx(35.294, abs=0.01)
 
 
 # --- what each path publishes --------------------------------------------------

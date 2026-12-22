@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import geopandas as gpd
 import numpy as np
+import pandas as pd
 import shapely
 
 # Radius (m) given to point trees with no usable area
@@ -31,15 +32,21 @@ class Targets:
 
 
 def crown_polygons(trees: gpd.GeoDataFrame) -> np.ndarray:
-    """Crown polygons; points become discs of radius sqrt(tree_area / pi)."""
+    """Crown polygons; points (and any non-polygon geometry) become discs of radius sqrt(tree_area / pi)."""
     geoms = trees.geometry.values
-    is_point = shapely.get_type_id(geoms) == 0
-    if not is_point.any():
+    type_ids = shapely.get_type_id(geoms)
+    non_poly = (~shapely.is_empty(geoms)) & (type_ids != 3) & (type_ids != 6)
+    if not non_poly.any():
         return np.asarray(geoms)
-    area = trees["tree_area"].to_numpy(dtype=float) if "tree_area" in trees.columns else np.full(len(trees), np.nan)
+    area = (
+        pd.to_numeric(trees["tree_area"], errors="coerce").to_numpy(dtype=float)
+        if "tree_area" in trees.columns
+        else np.full(len(trees), np.nan)
+    )
     radius = np.where(np.isfinite(area) & (area > 0), np.sqrt(area / np.pi), _DEFAULT_RADIUS)
     out = np.asarray(geoms).copy()
-    out[is_point] = shapely.buffer(geoms[is_point], radius[is_point], quad_segs=4)
+    centers = np.where(type_ids[non_poly] == 0, geoms[non_poly], shapely.point_on_surface(geoms[non_poly]))
+    out[non_poly] = shapely.buffer(centers, radius[non_poly], quad_segs=4)
     return out
 
 

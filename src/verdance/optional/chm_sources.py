@@ -341,7 +341,9 @@ def ensure_tiled(path: Path, block: int = 512, threads: int = 8) -> None:
 # Mosaic
 # --------------------------------------------------------------------------- #
 
-def build_vrt(paths: list[str], vrt_path: Path, extent: tuple | None = None) -> Path:
+def build_vrt(
+    paths: list[str], vrt_path: Path, extent: tuple | None = None, fallback_nodata: float | None = None
+) -> Path:
     """Write a Float32 mosaic VRT of single-band, north-up rasters sharing CRS and pixel size.
 
     Later paths are drawn over earlier ones; source nodata stays transparent
@@ -384,7 +386,8 @@ def build_vrt(paths: list[str], vrt_path: Path, extent: tuple | None = None) -> 
 
     sources = []
     for p, _, t, w, h, nodata in infos:
-        nd = f"<NODATA>{nodata}</NODATA>" if nodata is not None else ""
+        nd_val = nodata if nodata is not None else fallback_nodata
+        nd = f"<NODATA>{nd_val}</NODATA>" if nd_val is not None else ""
         sources.append(
             f"""    <ComplexSource>
       <SourceFilename relativeToVRT="0">{escape(str(Path(p).resolve()))}</SourceFilename>
@@ -451,19 +454,31 @@ def chm_mosaic(
     return mosaic_layers(paths, Path(cache_dir) / "vrt", f"{source}_{name}", overlap)
 
 
-def mosaic_layers(paths: list[str], vrt_dir: Path, name: str, overlap: str = "latest") -> list[Path]:
+def mosaic_layers(
+    paths: list[str], vrt_dir: Path, name: str, overlap: str = "latest", nodata: float | None = None
+) -> list[Path]:
     """VRT(s) over paths: one where later paths win ("latest"), or one per set of
     non-overlapping paths on a shared grid, to combine by per-pixel maximum ("max")."""
     if overlap not in ("latest", "max"):
         raise ValueError(f"overlap must be 'latest' or 'max', got {overlap!r}")
     if overlap == "latest":
-        return [build_vrt(paths, Path(vrt_dir) / f"{name}.vrt")]
+        return [build_vrt(paths, Path(vrt_dir) / f"{name}.vrt", fallback_nodata=nodata)]
     layers = _non_overlapping_layers(paths)
     extent = _union_extent(paths)
-    return [build_vrt(layer, Path(vrt_dir) / f"{name}_L{i}.vrt", extent=extent) for i, layer in enumerate(layers)]
+    return [
+        build_vrt(layer, Path(vrt_dir) / f"{name}_L{i}.vrt", extent=extent, fallback_nodata=nodata)
+        for i, layer in enumerate(layers)
+    ]
 
 
-def resolve_overlap(paths: list, overlap: str, out_dir: Path, bounds: tuple | None = None, chunk: int = 4096) -> list[str]:
+def resolve_overlap(
+    paths: list,
+    overlap: str,
+    out_dir: Path,
+    bounds: tuple | None = None,
+    chunk: int = 4096,
+    nodata: float | None = None,
+) -> list[str]:
     """Rasters covering `paths` that do not overlap each other, for consumers that sum per tile.
 
     Returns the paths unchanged when no two overlap. Otherwise composites them
@@ -481,7 +496,7 @@ def resolve_overlap(paths: list, overlap: str, out_dir: Path, bounds: tuple | No
     out_dir.mkdir(parents=True, exist_ok=True)
     for old in out_dir.glob("chunk_*.tif"):
         old.unlink()
-    layers = [str(p) for p in mosaic_layers(paths, out_dir / "vrt", "composite", overlap)]
+    layers = [str(p) for p in mosaic_layers(paths, out_dir / "vrt", "composite", overlap, nodata=nodata)]
     with rasterio.open(layers[0]) as src:
         full = rasterio.windows.Window(0, 0, src.width, src.height)
         window = full

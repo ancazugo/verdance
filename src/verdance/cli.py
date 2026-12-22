@@ -258,7 +258,7 @@ def run(
         return
 
     if process == "Spectral":
-        import geopandas as gpd
+        import pandas as pd
 
         from .optional.spectral import date_windows, process_geo_code as process_spectral, setup_gee
         from .pipeline import _read_vector, setup_output_dirs
@@ -272,7 +272,7 @@ def run(
         if geo_code is not None:
             codes = [geo_code]
         elif census_parquet.exists():
-            codes = list(gpd.read_parquet(census_parquet, columns=[spectral_geo_level])[spectral_geo_level].dropna().unique())
+            codes = list(pd.read_parquet(census_parquet, columns=[spectral_geo_level])[spectral_geo_level].dropna().unique())
         else:
             codes = list(_read_vector(cfg.data.census_boundaries)[spectral_geo_level].dropna().unique())
         spec = cfg.spectral
@@ -743,8 +743,10 @@ def sample(
     one. Fill in the reference columns of `sample.csv` from the field work, then
     hand it back to `verdance assess`.
     """
-    setup_logger(log_level)
-    cfg = load_config(config)
+    cfg = _load_config_or_exit(config)
+    log_dir = Path(cfg.output.base_dir) / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    setup_logger(log_dir / "sample.log", log_level)
     import pandas as pd
 
     from .assess.sampling import SampleDesign, draw_sample, frame_fingerprint, split_holdout, write_protocol
@@ -810,8 +812,10 @@ def assess(
     corrected for them, and a per-criterion verdict on whether the figure can
     carry a comparison between cities.
     """
-    setup_logger(log_level)
-    cfg = load_config(config)
+    cfg = _load_config_or_exit(config)
+    log_dir = Path(cfg.output.base_dir) / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    setup_logger(log_dir / "assess.log", log_level)
     import pandas as pd
 
     from .assess.report import EvidenceRule, assess_run, write_report

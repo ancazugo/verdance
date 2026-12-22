@@ -165,15 +165,22 @@ def with_coverage_bounds(
     eligible_area = pd.to_numeric(df[eligible], errors="coerce")
 
     # A touched-pixel count can exceed the area it was counted over, and so can
-    # a reprojected one; neither means negative unobserved ground.
+    # a reprojected one; neither means negative unobserved ground. When observed
+    # area exceeds eligible area, canopy_area was measured over observed_area —
+    # dividing by eligible_area would inflate cover past 30 % (false pass) and
+    # push canopy_cover_min above 100 % (min > max). Using observed_area +
+    # unobserved (= max(eligible_area, observed_area)) equals eligible_area
+    # whenever coverage is partial and equals observed_area when fully/over
+    # observed, guaranteeing 0 <= canopy_cover_min <= canopy_cover_max <= 100.
     unobserved = (eligible_area - observed_area).clip(lower=0)
-    denominator = eligible_area.where(eligible_area > 0)
+    total_area = observed_area + unobserved
+    denominator = total_area.where(total_area > 0)
     in_question = unobserved
     if unknown in df.columns:
         in_question = unobserved + pd.to_numeric(df[unknown], errors="coerce").fillna(0)
 
-    df["canopy_cover_min"] = (100 * canopy_area / denominator).round(3)
-    df["canopy_cover_max"] = (100 * (canopy_area + in_question) / denominator).clip(upper=100).round(3)
+    df["canopy_cover_min"] = (100 * canopy_area / denominator).clip(lower=0, upper=100).round(3)
+    df["canopy_cover_max"] = (100 * (canopy_area + in_question) / denominator).clip(lower=0, upper=100).round(3)
     return df
 
 

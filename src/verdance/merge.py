@@ -40,6 +40,7 @@ from .utils.manifest import (
 )
 from .utils.run_status import (
     NO_ACCESS_IN_RANGE,
+    ROUTE_COLUMNS,
     SPARSE_QUERY_METHOD,
     region_evidence,
     region_output_path,
@@ -368,15 +369,17 @@ def _canopy_area_rollup(prefix: str = "", unknown: bool = False) -> str:
     canopy, observed, eligible = (
         f"SUM({prefix}canopy_area_m2)", f"SUM({prefix}observed_area_m2)", f"SUM({prefix}eligible_area_m2)"
     )
+    unobserved = f"SUM(GREATEST(0, {prefix}eligible_area_m2 - {prefix}observed_area_m2))"
+    denom = f"({observed} + {unobserved})"
     heightless = f"COALESCE(SUM({prefix}canopy_unknown_m2), 0)" if unknown else "0"
     return f"""
         , ROUND({canopy}, 3) AS canopy_area_m2
         , ROUND(SUM({prefix}canopy_modelled_m2), 3) AS canopy_modelled_m2
         , ROUND({observed}, 3) AS observed_area_m2
         , ROUND({eligible}, 3) AS eligible_area_m2
-        , ROUND(100 * {canopy} / NULLIF({eligible}, 0), 3) AS canopy_cover_min
-        , ROUND(LEAST(100, 100 * ({canopy} + {heightless} + GREATEST(0, {eligible} - {observed}))
-                / NULLIF({eligible}, 0)), 3) AS canopy_cover_max
+        , ROUND(LEAST(100, GREATEST(0, 100 * {canopy} / NULLIF({denom}, 0))), 3) AS canopy_cover_min
+        , ROUND(LEAST(100, GREATEST(0, 100 * ({canopy} + {heightless} + {unobserved})
+                / NULLIF({denom}, 0))), 3) AS canopy_cover_max
     """
 
 
@@ -1309,12 +1312,14 @@ def compute_compliance(
     overlay_levels = [c for c in sedona.table("boundaries_buildings_overlay").columns if c != "building_id"]
     levels = list(dict.fromkeys([geo_level, sub_geo_level, *overlay_levels]))
     level_sel = ", ".join(f"o.{c}" for c in levels)
+    t3_300_cols = set(sedona.table("t3_300").columns)
+    route_sel = "".join(f", t.{c}" for c in ROUTE_COLUMNS if c in t3_300_cols)
     # The DISTINCT no longer guards against repeated building_ids
     # (`_reject_duplicate_buildings` rejects those outright); it still guards the
     # `t30` join, whose per-area rows can repeat a sub_geo_level when CSVs from
     # two runs sit in one directory.
     buildings_df = sedona.sql(f"""
-        SELECT DISTINCT t.building_id, {level_sel}{tree_sel}, t.{distance_col}{canopy_sel}{weight_sel}
+        SELECT DISTINCT t.building_id, {level_sel}{tree_sel}, t.{distance_col}{route_sel}{canopy_sel}{weight_sel}
         FROM t3_300 t
         JOIN boundaries_buildings_overlay o ON t.building_id = o.building_id
         {canopy_join}
@@ -1640,14 +1645,24 @@ def read_rule_metadata(path: Path) -> dict | None:
 def merge_t30_and_spectral(sedona: SparkSession, geo_level: str, sub_geo_level: str, has_spectral: bool) -> DataFrame:
     """Attach geo_level-averaged spectral indices to aggregated canopy cover.
 
-    Returns canopy cover alone when no Spectral output is available.
+    Returns canopy cover (plus any canopy area and coverage-bound columns) alone
+    when no Spectral output is available.
     """
+    t30_cols = [c for c in sedona.table("t30_agg").columns if c != geo_level]
+    t30_sel = ", ".join(f"t.{c}" for c in t30_cols)
     if not has_spectral:
-        t30_spectral = sedona.sql(f"SELECT {geo_level}, canopy_cover FROM t30_agg")
+        t30_spectral = sedona.sql(f"SELECT t.{geo_level}, {t30_sel} FROM t30_agg t")
         t30_spectral.createOrReplaceTempView("t30_spectral")
         return t30_spectral
 
-    index_cols = [c for c in sedona.table("spectral").columns if c not in (geo_level, sub_geo_level)]
+    geo_cols = {geo_level, sub_geo_level}
+    if sedona.catalog.tableExists("boundaries"):
+        geo_cols |= set(sedona.table("boundaries").columns) - {"geometry"}
+    index_cols = [c for c in sedona.table("spectral").columns if c not in geo_cols]
+    if not index_cols:
+        t30_spectral = sedona.sql(f"SELECT t.{geo_level}, {t30_sel} FROM t30_agg t")
+        t30_spectral.createOrReplaceTempView("t30_spectral")
+        return t30_spectral
     # The indices are averaged over the region's units, skipping the units left
     # unknown for want of a clear observation. The observation count is not
     # averaged with them: a region's indices are only as well observed as its
@@ -1672,9 +1687,9 @@ def merge_t30_and_spectral(sedona: SparkSession, geo_level: str, sub_geo_level: 
 
     sel = ", ".join(f"s.{c}" for c in index_cols)
     t30_spectral = sedona.sql(f"""
-    SELECT t.{geo_level}, t.canopy_cover, {sel}
+    SELECT COALESCE(t.{geo_level}, s.{geo_level}) AS {geo_level}, {t30_sel}, {sel}
     FROM t30_agg t
-    LEFT JOIN spectral_agg s ON t.{geo_level} = s.{geo_level}
+    FULL OUTER JOIN spectral_agg s ON t.{geo_level} = s.{geo_level}
     """)
     t30_spectral.createOrReplaceTempView("t30_spectral")
     return t30_spectral
@@ -2064,9 +2079,21 @@ def merge_all(
         extra_join += f"LEFT JOIN visibility_agg va ON u.{geo_level} = va.{geo_level}\n"
     comp_cols = [c for c in sedona.table("compliance_agg").columns if c != geo_level]
     comp_sel = "".join(f", ca.{c}" for c in comp_cols)
+    present_checks = [
+        f"t3_300_agg.{geo_level} IS NOT NULL",
+        f"ts.{geo_level} IS NOT NULL",
+        f"tca.{geo_level} IS NOT NULL",
+        f"ca.{geo_level} IS NOT NULL",
+    ]
+    if t30_buildings_buffers:
+        present_checks.append(f"tb.{geo_level} IS NOT NULL")
+    if visibility_buffers:
+        present_checks.append(f"va.{geo_level} IS NOT NULL")
+    where_clause = " OR ".join(present_checks)
     result = sedona.sql(f"""
     SELECT u.{geo_level}{agg_sel}{sel}{extra_sel}, tca.total_trees{comp_sel},
-           t3_300_agg.{geo_level} IS NOT NULL AS has_buildings, u.tree_count_measured, u.tree_count_complete
+           (t3_300_agg.{geo_level} IS NOT NULL OR ca.{geo_level} IS NOT NULL) AS has_buildings,
+           u.tree_count_measured, u.tree_count_complete
     FROM (SELECT {geo_level}, {tree_measured} FROM boundaries WHERE {geo_level} IS NOT NULL
           GROUP BY {geo_level}) u
     LEFT JOIN t3_300_agg ON u.{geo_level} = t3_300_agg.{geo_level}
@@ -2074,7 +2101,7 @@ def merge_all(
     LEFT JOIN tree_count_agg tca ON u.{geo_level} = tca.{geo_level}
     LEFT JOIN compliance_agg ca ON u.{geo_level} = ca.{geo_level}
     {extra_join}
-    WHERE t3_300_agg.{geo_level} IS NOT NULL OR ts.{geo_level} IS NOT NULL OR tca.{geo_level} IS NOT NULL
+    WHERE {where_clause}
     """)
     result.createOrReplaceTempView("t3_30_300_spectral")
     return result

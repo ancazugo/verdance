@@ -410,21 +410,43 @@ def _grid_suffixes(db: Path) -> list[str]:
     return out
 
 
-def _unit_sources(base: Path, db: Path) -> list[Source]:
-    """Native unit-level outputs; each keys on its first column (the sub-geo level it ran at).
+def _unit_sources(base: Path, db: Path, census_levels: list[str] | None = None) -> list[Source]:
+    """Native unit-level outputs keyed on the finest geography column they carry.
 
     Census-unit runs use the plain names; DGGS runs of T30, Tree_count and
     Merge use grid-suffixed ones (T30_h3_9/, T3_30_300_spectral_h3_9.parquet).
+    T30, Tree_count and Spectral record the parent `geo_level` beside
+    `sub_geo_level` via `with_parent_code()` (and Spectral's GEE properties
+    arrive alphabetically), so the unit key cannot be assumed to sit at column 0:
+    for a grid suffix we pick the grid column when present, otherwise the finest
+    configured census level present in the file, and exclude every parent level
+    from the metric columns.
     """
+    level_order = list(census_levels or [])
+    grid_cols = _grid_suffixes(db)
+    all_geo_cols = set(level_order) | set(grid_cols)
+
+    def _pick_key(cols: list[str], grid_col: str | None) -> str:
+        if grid_col and grid_col in cols:
+            return grid_col
+        # Finest configured census level present in the output (level_order is coarsest -> finest)
+        present = [lv for lv in level_order if lv in cols]
+        if present:
+            return present[-1]
+        return cols[0]
+
     sources = []
-    for suffix in ["", *(f"_{g}" for g in _grid_suffixes(db))]:
+    for grid_col in [None, *grid_cols]:
+        suffix = "" if grid_col is None else f"_{grid_col}"
         merged = db / f"T3_30_300_spectral{suffix}.parquet"
         if merged.exists():
             cols = _parquet_columns(merged)
             if cols:
-                sources.append(Source(str(merged), "parquet", cols[0], {c: c for c in cols[1:] if c not in _SKIP_COLUMNS}, "Merge"))
+                key = grid_col if (grid_col and grid_col in cols) else cols[0]
+                exclude = _SKIP_COLUMNS | {key} | all_geo_cols
+                sources.append(Source(str(merged), "parquet", key, {c: c for c in cols if c not in exclude}, "Merge"))
         for module in ("T30", "Tree_count", "Spectral"):
-            if suffix and module == "Spectral":
+            if grid_col and module == "Spectral":
                 continue  # Spectral has no DGGS mode
             name = f"{module}{suffix}"
             src = _source(db, base / name, f"{name}.parquet", "*.csv", "", {}, module)
@@ -433,8 +455,10 @@ def _unit_sources(base: Path, db: Path) -> list[Source]:
             cols = _columns(src.path, src.fmt)
             if not cols:
                 continue
-            src.key = cols[0]
-            src.columns = {c: c for c in cols[1:] if c not in _SKIP_COLUMNS}
+            key = _pick_key(cols, grid_col)
+            exclude = _SKIP_COLUMNS | {key} | all_geo_cols
+            src.key = key
+            src.columns = {c: c for c in cols if c not in exclude}
             if module == "Tree_count":
                 src.zero_fill = _zero_fill_codes(base / name, "Tree_count")
             sources.append(src)
@@ -547,7 +571,7 @@ def build_catalog(cfg: VerdanceConfig) -> Catalog:
         raise FileNotFoundError(
             f"{buildings} not found — run at least one verdance module (e.g. `verdance run -p T3`) first"
         )
-    unit_sources = _unit_sources(base, db)
+    unit_sources = _unit_sources(base, db, list(cfg.columns.geo_levels))
     return Catalog(
         study_area_name=cfg.study_area_name,
         crs=cfg.crs,

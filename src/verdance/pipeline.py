@@ -142,13 +142,45 @@ def _ensure_edge_lengths(edges_gdf: gpd.GeoDataFrame, source_col: str) -> gpd.Ge
     return edges_gdf
 
 
-def _coerce_null_columns(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
-    """Null out fully-null non-geometry columns so Spark can accept them (it can't infer a dtype from all-null).
+def _spark_null_type(dtype) -> str:
+    """Spark SQL type for an all-null pandas column so Spark registers genuine SQL NULLs."""
+    if pd.api.types.is_bool_dtype(dtype):
+        return "boolean"
+    if pd.api.types.is_integer_dtype(dtype):
+        return "bigint"
+    if pd.api.types.is_float_dtype(dtype):
+        return "double"
+    return "string"
 
-    Both float NaN (which stringifies to "nan") and object/None or pandas <NA>
-    values are mapped to None, so an all-null object column does not leak the
-    literal string "None" into Spark.
+
+def _gdf_to_spark(sedona: SparkSession, gdf: gpd.GeoDataFrame):
+    """Convert a GeoDataFrame to a Spark DataFrame without failing on all-null columns.
+
+    `sedona.createDataFrame(gdf)` cannot infer a Spark type from an all-None column
+    (raising `CANNOT_DETERMINE_TYPE` on pandas 2.x), while stringifying all-null
+    columns under pandas 3.0's `StringDtype` leaks IEEE `NaN` (`DoubleType`) where
+    SQL `IS NULL` evaluates False. Dropping all-null columns before inference and
+    restoring them via typed `lit(None).cast(...)` gives genuine SQL NULLs across
+    both pandas 2.x and 3.0.
     """
+    from pyspark.sql import functions as F
+
+    geom_col = gdf.geometry.name if isinstance(gdf, gpd.GeoDataFrame) else None
+    null_cols = [
+        (col, _spark_null_type(gdf[col].dtype))
+        for col in gdf.columns
+        if col != geom_col and gdf[col].isna().all()
+    ]
+    if not null_cols:
+        return sedona.createDataFrame(gdf)
+    sdf = sedona.createDataFrame(gdf.drop(columns=[c for c, _ in null_cols]))
+    for col, spark_type in null_cols:
+        sdf = sdf.withColumn(col, F.lit(None).cast(spark_type))
+    return sdf.select([f"`{c}`" for c in gdf.columns])
+
+
+def _coerce_null_columns(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """Deprecated compatibility helper; prefer `_gdf_to_spark` for Spark DataFrame creation."""
     if gdf.empty:
         return gdf
     geom_col = gdf.geometry.name if isinstance(gdf, gpd.GeoDataFrame) else None
@@ -157,9 +189,7 @@ def _coerce_null_columns(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
         return gdf
     gdf = gdf.copy()
     for col in null_cols:
-        gdf[col] = gdf[col].astype(str).replace(
-            {"nan": None, "None": None, "NaN": None, "NaT": None, "<NA>": None}
-        )
+        gdf[col] = pd.Series([None] * len(gdf), index=gdf.index, dtype="object")
     return gdf
 
 
@@ -293,7 +323,7 @@ def load_tables(
     road_edges_gdf = gpd.read_parquet(roads_edges_parquet) if load_roads_parks else None
     road_nodes_gdf = gpd.read_parquet(roads_nodes_parquet) if load_roads_parks else None
 
-    census_boundaries_sdf = sedona.createDataFrame(_coerce_null_columns(census_boundaries_gdf))
+    census_boundaries_sdf = _gdf_to_spark(sedona, census_boundaries_gdf)
     census_boundaries_sdf.createOrReplaceTempView("boundaries")
 
     # A canopy-only study has no footprints to register, and nothing that reads
@@ -315,11 +345,9 @@ def load_tables(
 
         # registered for interactive use; the pipeline itself reads the frames above
         if not park_sites_filtered.empty:
-            sedona.createDataFrame(_coerce_null_columns(park_sites_filtered)) \
-                .createOrReplaceTempView("public_park_sites")
+            _gdf_to_spark(sedona, park_sites_filtered).createOrReplaceTempView("public_park_sites")
         if not park_access_filtered.empty:
-            sedona.createDataFrame(_coerce_null_columns(park_access_filtered)) \
-                .createOrReplaceTempView("public_park_accesses")
+            _gdf_to_spark(sedona, park_access_filtered).createOrReplaceTempView("public_park_accesses")
 
     return {
         "census_boundaries_gdf": census_boundaries_gdf,
@@ -342,6 +370,13 @@ def _setup_parquet_files(cfg: VerdanceConfig, db_dir: Path) -> None:
     """
     logger.info("Setting up parquet cache from raw input files")
     col = cfg.columns
+
+    # Clear derived caches that depend on census/buildings/CRS so a rebuild
+    # never leaves stale DGGS grids, overlays, or context rings behind.
+    for pattern in ("*_boundaries_res*.parquet", "*_buildings_overlay_res*.parquet"):
+        for stale in db_dir.glob(pattern):
+            stale.unlink(missing_ok=True)
+    (db_dir / "context_buildings.parquet").unlink(missing_ok=True)
 
     excluded_gdf = None  # footprints the study's use filter excludes: obstacles, never observers
 
@@ -456,6 +491,8 @@ def _setup_parquet_files(cfg: VerdanceConfig, db_dir: Path) -> None:
         _write_parquet_atomic(parks_access_gdf, db_dir / "parks_access.parquet")
 
     if buildings_gdf is None:
+        for stale_name in ("buildings.parquet", "census_buildings_overlay.parquet", "excluded_buildings.parquet"):
+            (db_dir / stale_name).unlink(missing_ok=True)
         prov.write_provenance(db_dir, prov.input_provenance(cfg))
         logger.info("Parquet cache created successfully (no footprints: none configured)")
         return
@@ -545,10 +582,17 @@ def ensure_context_buildings(cfg: VerdanceConfig) -> Path | None:
     source = building_source(cfg.data.buildings)
     if cfg.context_buffer <= 0 or source is None:
         return None
+    expected_meta = {
+        "buffer": cfg.context_buffer,
+        "source": source,
+        "crs": cfg.crs,
+        "osm_building_types": list(cfg.osm.building_types) if (source == "osm" and cfg.osm.building_types is not None) else None,
+        "open_buildings_confidence": cfg.open_buildings.confidence_threshold if source == "open_buildings" else None,
+    }
     if out.exists():
         meta = pq.read_schema(out).metadata or {}
         cached = json.loads(meta.get(b"verdance_context") or meta.get(b"greenpy_context", b"{}"))
-        if cached.get("buffer") == cfg.context_buffer and cached.get("source", source) == source:
+        if all(cached.get(k) == v for k, v in expected_meta.items()):
             return out
 
     census_gdf = gpd.read_parquet(db_dir / "census_boundaries.parquet")
@@ -581,7 +625,7 @@ def ensure_context_buildings(cfg: VerdanceConfig) -> Path | None:
         table = pq.read_table(tmp)
         meta = {
             **(table.schema.metadata or {}),
-            b"verdance_context": json.dumps({"buffer": cfg.context_buffer, "source": source}).encode(),
+            b"verdance_context": json.dumps(expected_meta).encode(),
         }
         pq.write_table(table.replace_schema_metadata(meta), tmp)
         tmp.replace(out)

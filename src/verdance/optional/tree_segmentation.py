@@ -537,7 +537,16 @@ def segment_raster(
         df = pd.concat(parts, ignore_index=True)
         gdf = gpd.GeoDataFrame(df.drop(columns="geometry"), geometry=shapely.from_wkb(df["geometry"].values), crs=crs)
     else:
-        gdf = gpd.GeoDataFrame(columns=["height", "area", "top_x", "top_y"], geometry=[], crs=crs)
+        gdf = gpd.GeoDataFrame(
+            {
+                "height": pd.Series(dtype="float64"),
+                "area": pd.Series(dtype="float64"),
+                "top_x": pd.Series(dtype="float64"),
+                "top_y": pd.Series(dtype="float64"),
+            },
+            geometry=gpd.GeoSeries([], crs=crs),
+            crs=crs,
+        )
     gdf.insert(0, "treeID", np.arange(1, len(gdf) + 1))
 
     if dst_crs is not None and not crs.equals(CRS.from_user_input(dst_crs)):
@@ -605,8 +614,9 @@ def process_geo_code(
             n_workers=n_workers, geometry=ts.geometry, dst_crs=cfg.crs, region=region,
         )
         # a tree belongs to the geo_code containing its treetop
-        inside = shapely.intersects_xy(boundary.geometry.iloc[0], trees["top_x"].values, trees["top_y"].values)
-        trees = trees.loc[inside].reset_index(drop=True)
+        if not trees.empty:
+            inside = shapely.intersects_xy(boundary.geometry.iloc[0], trees["top_x"].values, trees["top_y"].values)
+            trees = trees.loc[inside].reset_index(drop=True)
         trees["treeID"] = np.arange(1, len(trees) + 1)
 
         out_dir.mkdir(parents=True, exist_ok=True)

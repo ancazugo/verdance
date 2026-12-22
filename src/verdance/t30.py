@@ -110,8 +110,11 @@ def canopy_fraction_tiles(
                 continue
             # Outside the read guard: a nodata value that contradicts the file is
             # a fault in the config, not an unreadable tile, and skipping it here
-            # would leave the run with no tiles and a misleading reason.
-            chm_xr_lst.append(_apply_declared_nodata(temp_rast, nodata, file))
+            # would leave the run with no tiles and a misleading reason. Check only
+            # metadata here so the RAM guard below still runs before any tile is
+            # materialised in memory.
+            _check_declared_nodata(temp_rast, nodata, file)
+            chm_xr_lst.append(temp_rast)
 
         if not chm_xr_lst:
             raise FileNotFoundError("No readable CHM tiles overlap the boundary")
@@ -145,7 +148,10 @@ def canopy_fraction_tiles(
                 "of RAM; reprojection may double it. Consider a finer geo_level."
             )
         try:
-            merged_chm_xr = merge_arrays(chm_xr_lst, method="last" if overlap == "latest" else "max")
+            prepared = [_prepare_tile_for_merge(a, nodata) for a in chm_xr_lst]
+            merged_chm_xr = merge_arrays(
+                prepared, method="last" if overlap == "latest" else "max", nodata=np.nan
+            )
         except MemoryError as e:
             # the mosaic is a driver-side numpy/Python array (not Spark JVM heap)
             raise MemoryError(
@@ -166,17 +172,10 @@ def canopy_fraction_tiles(
     return binary
 
 
-def _apply_declared_nodata(rast: xr.DataArray, nodata: float | None, path: str) -> xr.DataArray:
-    """Mask `nodata` where the tile declares none itself; refuse a contradiction.
-
-    A product that ships 255 or -9999 as a plain number is read as data, which
-    makes a hole in the coverage either canopy or a negative tree. The config
-    can declare the value, but only where the file is silent: if the tile says
-    one thing and the config another, one of the two is wrong about this raster
-    and guessing which would decide the coverage of the whole study.
-    """
+def _check_declared_nodata(rast: xr.DataArray, nodata: float | None, path: str) -> None:
+    """Refuse a `canopy_nodata` setting that contradicts the tile's own nodata tag (metadata-only)."""
     if nodata is None:
-        return rast
+        return
     # With masked=True the file's own value moves to `encoded_nodata` and
     # `nodata` becomes NaN, so the encoded one is what the tile actually says.
     declared = rast.rio.encoded_nodata
@@ -188,7 +187,32 @@ def _apply_declared_nodata(rast: xr.DataArray, nodata: float | None, path: str) 
             "Remove data.canopy_nodata to trust the file, or fix the tiles — reading both as "
             "nothing would drop valid pixels, and reading either as data would invent canopy."
         )
-    return rast.where(rast != nodata)
+
+
+def _prepare_tile_for_merge(rast: xr.DataArray, nodata: float | None) -> xr.DataArray:
+    """Ensure every tile carries NaN nodata before `merge_arrays` so gaps stay NaN and overlaps don't wipe valid data."""
+    if nodata is not None:
+        base = rast.astype("float32") if np.issubdtype(rast.dtype, np.integer) else rast
+        return base.where(rast != nodata).rio.write_nodata(np.nan)
+    if rast.rio.nodata is None:
+        base = rast.astype("float32") if np.issubdtype(rast.dtype, np.integer) else rast
+        return base.rio.write_nodata(np.nan)
+    return rast
+
+
+def _apply_declared_nodata(rast: xr.DataArray, nodata: float | None, path: str) -> xr.DataArray:
+    """Mask `nodata` where the tile declares none itself; refuse a contradiction.
+
+    A product that ships 255 or -9999 as a plain number is read as data, which
+    makes a hole in the coverage either canopy or a negative tree. The config
+    can declare the value, but only where the file is silent: if the tile says
+    one thing and the config another, one of the two is wrong about this raster
+    and guessing which would decide the coverage of the whole study.
+    """
+    _check_declared_nodata(rast, nodata, path)
+    if nodata is None:
+        return rast
+    return _prepare_tile_for_merge(rast, nodata)
 
 
 def _as_canopy_fraction(

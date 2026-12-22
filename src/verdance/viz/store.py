@@ -20,7 +20,7 @@ from loguru import logger
 
 from .catalog import BUILDING_KEY, CRITERIA_MET, RULE_FLAGS, T3_METRICS, Catalog, Source, UnitLayer, describe
 
-STORE_VERSION = 10  # 10: zero-filled only where the run licenses it; 9: unit_table() hashes non-identifier layer names
+STORE_VERSION = 11  # 11: unit sources key on finest geo level / grid col, excluding parent codes from metrics; 10: zero-filled only where licensed
 # building columns holding a census unit's name, e.g. "name:ADM3_code"
 NAME_PREFIX = "name:"
 N_CLASSES = 7
@@ -488,14 +488,23 @@ def _study_canopy(con: duckdb.DuckDBPyConnection, catalog: Catalog) -> dict | No
     grids = [u for u in catalog.unit_layers if u.name not in catalog.census_levels]
     for layer in [*reversed(census), *grids]:
         for src in layer.sources:
-            if src.module != "T30" or "total_pixels" not in _source_columns(con, src):
+            if src.module != "T30":
+                continue
+            src_cols = _source_columns(con, src)
+            weight_col = (
+                "observed_area_m2" if "observed_area_m2" in src_cols
+                else "total_pixels" if "total_pixels" in src_cols
+                else None
+            )
+            if weight_col is None:
                 continue
             key = _ident(src.key)
+            wcol = _ident(weight_col)
             row = con.execute(f"""
-                SELECT 100 * sum(cc / 100 * tp) / sum(tp), count(*)
-                FROM (SELECT {key}, any_value(canopy_cover) AS cc, any_value(total_pixels) AS tp
+                SELECT 100 * sum(cc / 100 * w) / sum(w), count(*)
+                FROM (SELECT {key}, any_value(canopy_cover) AS cc, any_value({wcol}) AS w
                       FROM {_reader(src)} WHERE {key} IS NOT NULL GROUP BY {key})
-                WHERE cc IS NOT NULL AND isfinite(CAST(cc AS DOUBLE)) AND tp > 0 AND isfinite(CAST(tp AS DOUBLE))
+                WHERE cc IS NOT NULL AND isfinite(CAST(cc AS DOUBLE)) AND w > 0 AND isfinite(CAST(w AS DOUBLE))
             """).fetchone()
             if row[0] is not None and math.isfinite(row[0]):
                 return {"value": float(row[0]), "units": row[1], "layer": layer.label}
