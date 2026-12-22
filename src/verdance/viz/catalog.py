@@ -13,6 +13,8 @@ from pathlib import Path
 from ..config.schema import WEIGHT_UNITS, VerdanceConfig
 from ..dggs import SYSTEM_NAMES
 from ..merge import RULE_MAX_DISTANCE, RULE_MIN_CANOPY, RULE_MIN_TREES, _buffers_in
+from ..utils.manifest import read_module_status
+from ..utils.run_status import region_evidence, regions_with_output
 
 BUILDING_KEY = "building_id"
 # the three criteria first (store relies on RULE_FLAGS[:3]), then the combined rule and the
@@ -35,7 +37,8 @@ T3_METRIC_LABELS = {"proximity": "trees nearby", "visibility": "trees in view"}
 # not another thing to map
 _SKIP_COLUMNS = {
     "total_pixels", "tree_pixels", "area", "geometry",
-    "canopy_area_m2", "canopy_modelled_m2",
+    "canopy_area_m2", "canopy_modelled_m2", "canopy_unknown_m2", "observed_area_m2", "eligible_area_m2",
+    "total_trees_min", "total_trees_status",
     "closest_park_access_id", "closest_park_site_id",
 }
 
@@ -287,9 +290,23 @@ def _source(db: Path, module_dir: Path, parquet: str, csv_glob: str, key: str, c
     return None
 
 
-def _codes(directory: Path, prefix: str, suffix: str) -> list[str]:
-    """Geo codes in `<prefix><code><suffix>` output filenames."""
-    return sorted(f.name[len(prefix):-len(suffix)] for f in directory.glob(f"{prefix}*{suffix}"))
+def _zero_fill_codes(directory: Path, process: str, buffer: int | None = None) -> list[str]:
+    """The regions where a feature absent from this module's output is a measured zero.
+
+    The rule Merge applies, so the map and the parquets agree. It used to be
+    every region with a CSV on disk, which drew a zero for a building the
+    default `sql` join had failed to match, and for a whole district whose
+    latest run had failed. Tree_count without a manifest is filled wherever it
+    left an output, as Merge does; T3 without one is not filled at all.
+    """
+    status = read_module_status(directory, f"{buffer}m" if buffer is not None else None)
+    present = regions_with_output(directory, process, buffer)
+    if process == "Tree_count" and not status.recorded:
+        return sorted(present)
+    return sorted(
+        code for code in present & status.succeeded
+        if region_evidence(status, directory, process, code, buffer).may_read_absent_as_zero
+    )
 
 
 def _csv_header(path: str) -> list[str]:
@@ -327,7 +344,7 @@ def _building_sources(cfg: VerdanceConfig, base: Path, db: Path) -> list[Source]
         col = f"tree_count_{b}m"
         src = _source(db, base / "T3", f"T3_{b}m.parquet", f"*_{b}m.csv", BUILDING_KEY, {col: col}, "T3")
         if src:
-            src.zero_fill = _codes(base / "T3", "T3_", f"_{b}m.csv")
+            src.zero_fill = _zero_fill_codes(base / "T3", "T3", b)
         sources.append(src)
 
     t300 = _source(db, base / "T300", "T300.parquet", "*.csv", BUILDING_KEY, {}, "T300")
@@ -419,7 +436,7 @@ def _unit_sources(base: Path, db: Path) -> list[Source]:
             src.key = cols[0]
             src.columns = {c: c for c in cols[1:] if c not in _SKIP_COLUMNS}
             if module == "Tree_count":
-                src.zero_fill = _codes(base / name, "Tree_count_", ".csv")
+                src.zero_fill = _zero_fill_codes(base / name, "Tree_count")
             sources.append(src)
     return [s for s in sources if s.columns]
 

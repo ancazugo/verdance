@@ -97,6 +97,15 @@ def region_output_path(output_dir: Path, process: str, geo_code, buffer: int | N
     return Path(output_dir) / f"{process}_{code}.csv"
 
 
+def regions_with_output(output_dir: Path, process: str, buffer: int | None = None) -> frozenset[str]:
+    """The geo codes a module left a non-empty per-region CSV for, whatever its manifest says."""
+    prefix, suffix = f"{process}_", f"_{buffer}m.csv" if buffer is not None else ".csv"
+    return frozenset(
+        f.name[len(prefix):-len(suffix)]
+        for f in Path(output_dir).glob(f"{prefix}*{suffix}") if f.stat().st_size
+    )
+
+
 @dataclass(frozen=True)
 class RegionEvidence:
     """What a module's run and its outputs together establish for one region."""

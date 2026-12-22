@@ -38,7 +38,13 @@ from .utils.manifest import (
     read_module_status,
     warn_on_incomplete_runs,
 )
-from .utils.run_status import NO_ACCESS_IN_RANGE, SPARSE_QUERY_METHOD, region_evidence
+from .utils.run_status import (
+    NO_ACCESS_IN_RANGE,
+    SPARSE_QUERY_METHOD,
+    region_evidence,
+    region_output_path,
+    regions_with_output,
+)
 
 
 def module_output_dirs(
@@ -62,6 +68,86 @@ def module_output_dirs(
     return dirs
 
 
+def _region_csvs(directory: Path, process: str, buffer: int | None = None) -> tuple[list[Path], list[Path]]:
+    """`(usable, superseded)` per-region CSVs of one module run.
+
+    A module writes a region's CSV only on success, so a region that succeeded
+    once and failed on a later run keeps the earlier file. Its manifest says the
+    region failed; the file is a number the latest run does not stand behind.
+    Only regions recorded as *failed* are set aside. One the manifest does not
+    mention keeps its file, or a study from before manifests would lose every
+    output it has.
+    """
+    pattern = f"*_{buffer}m.csv" if buffer is not None else "*.csv"
+    # A zero-byte file is a truncated write: no header, nothing to read
+    files = sorted(f for f in Path(directory).glob(pattern) if f.stat().st_size)
+    status = read_module_status(directory, f"{buffer}m" if buffer is not None else None)
+    failed = {region_output_path(directory, process, code, buffer) for code in status.failed}
+    superseded = [f for f in files if f in failed]
+    if superseded:
+        logger.warning(
+            f"{process}: leaving out {len(superseded)} output file(s) from an earlier run of regions that have "
+            f"since failed: {[f.name for f in superseded]}. Their values are unknown until the module is re-run."
+        )
+    return [f for f in files if f not in failed], superseded
+
+
+def _spark_path(path: Path) -> str:
+    """`path` with Hadoop's glob characters escaped, so a geo code holding one names a file and not a pattern."""
+    return re.sub(r"([\\*?\[\]{}])", r"\\\1", str(path))
+
+
+def _read_region_csvs(sedona: SparkSession, files: list[Path], id_cols: set[str]) -> DataFrame:
+    """Read per-region CSVs into one frame, matching columns by name and keeping `id_cols` as strings.
+
+    Spark reads a list of CSVs by *position*, under whichever file's header it
+    met first. Files of different versions share a directory as soon as one
+    region is re-run after an upgrade, and then a column added in the middle
+    shifts every one after it: a unit's pixel count was published as its canopy
+    area. So files are grouped by header, and the groups joined by name.
+    """
+    from pyspark.sql import functions as F
+    from pyspark.sql.types import StringType, StructField, StructType
+
+    by_header: dict[str, list[str]] = {}
+    for file in files:
+        with open(file, encoding="utf-8-sig") as handle:
+            by_header.setdefault(handle.readline().strip(), []).append(_spark_path(file))
+
+    def _read(paths: list[str]) -> DataFrame:
+        # Read once with inferSchema for numeric metrics, then force ID/code columns to StringType if needed
+        inferred = sedona.read.format("csv").option("header", True).option("inferSchema", True).load(paths)
+        # Only re-read if an ID column was inferred as non-string
+        if any(f.name in id_cols and not isinstance(f.dataType, StringType) for f in inferred.schema.fields):
+            schema = StructType([
+                StructField(f.name, StringType() if f.name in id_cols else f.dataType, True)
+                for f in inferred.schema.fields
+            ])
+            return sedona.read.format("csv").option("header", True).schema(schema).load(paths)
+        return inferred
+
+    frames = [_read(paths) for paths in by_header.values()]
+    if len(frames) == 1:
+        return frames[0]
+
+    logger.info(f"{files[0].parent.name}: outputs of {len(frames)} different formats, combined by column name")
+    # A column with no value anywhere in one group is inferred as a string there,
+    # and would drag the other groups' numbers to strings with it.
+    numeric = {
+        f.name: f.dataType for frame in frames for f in frame.schema.fields if not isinstance(f.dataType, StringType)
+    }
+    combined = None
+    for frame in frames:
+        for f in frame.schema.fields:
+            if (
+                isinstance(f.dataType, StringType) and f.name in numeric and f.name not in id_cols
+                and not frame.filter(F.col(f"`{f.name}`").isNotNull()).head(1)
+            ):
+                frame = frame.withColumn(f.name, F.col(f"`{f.name}`").cast(numeric[f.name]))
+        combined = frame if combined is None else combined.unionByName(frame, allowMissingColumns=True)
+    return combined
+
+
 def merge_output_csv(
     sedona: SparkSession, cfg: VerdanceConfig, t3_buffer_lst: list[int], file_format: str = "parquet",
     dggs: str | None = None, dggs_resolution: int | None = None,
@@ -71,6 +157,9 @@ def merge_output_csv(
     Modules with no CSV output (e.g. Spectral when it was never run) are
     skipped with a warning instead of failing. With a DGGS, T30 and Tree_count
     are read from (and written to) their grid-suffixed names, e.g. T30_h3_9.
+
+    A region its module's manifest records as failed contributes nothing, even
+    where an earlier run left a CSV for it (see `_region_csvs`).
     """
     logger.info("Merging module CSV outputs into parquet")
 
@@ -90,41 +179,32 @@ def merge_output_csv(
         from .dggs import get_system
         id_cols.add(get_system(dggs).column_name(dggs_resolution))
 
-    def _read_csv_preserving_ids(glob_path: str) -> DataFrame:
-        # Read once with inferSchema for numeric metrics, then force ID/code columns to StringType if needed
-        inferred = sedona.read.format("csv").option("header", True).option("inferSchema", True).load(glob_path)
-        from pyspark.sql.types import StringType, StructField, StructType
-        fields = [
-            StructField(f.name, StringType() if f.name in id_cols else f.dataType, True)
-            for f in inferred.schema.fields
-        ]
-        # Only re-read if an ID column was inferred as non-string
-        if any(f.name in id_cols and not isinstance(f.dataType, StringType) for f in inferred.schema.fields):
-            return sedona.read.format("csv").option("header", True).schema(StructType(fields)).load(glob_path)
-        return inferred
+    def _consolidate(directory: Path, process: str, out_path: Path, buffer: int | None = None) -> bool:
+        """Write one module run's parquet; False when it left no output at all."""
+        usable, superseded = _region_csvs(directory, process, buffer)
+        if not usable and not superseded:
+            return False
+        # Every region failed on its latest run: publish the columns and no rows,
+        # rather than leave the previous merge's parquet there to be read as current.
+        sdf = _read_region_csvs(sedona, usable or superseded, id_cols)
+        if not usable:
+            sdf = sdf.limit(0)
+        save_temp_file(sdf, out_path, coalesce=1, file_format=file_format, return_df=False)
+        return True
 
     for buffer in t3_buffer_lst:
-        if not list((base / "T3").glob(f"*_{buffer}m.csv")):
+        if not _consolidate(base / "T3", "T3", db_dir / f"T3_{buffer}m.parquet", buffer):
             logger.warning(f"No T3 CSV outputs found for buffer {buffer}m — skipping")
-            continue
-        t3_parquet = db_dir / f"T3_{buffer}m.parquet"
-        # the underscore matters: "*50m.csv" would also match T3_<code>_150m.csv
-        t3_sdf = _read_csv_preserving_ids(str(base / "T3") + f"/*_{buffer}m.csv")
-        save_temp_file(t3_sdf, t3_parquet, coalesce=1, file_format=file_format, return_df=False)
 
     for module in ["T30", "T300", "Spectral", "Tree_count"]:
         name = unit_output_name(module, dggs, dggs_resolution)
-        if not list((base / name).glob("*.csv")):
+        if not _consolidate(base / name, module, db_dir / f"{name}.parquet"):
             logger.warning(f"No {name} CSV outputs found — skipping")
-            continue
-        sdf = _read_csv_preserving_ids(str(base / name) + "/*.csv")
-        save_temp_file(sdf, db_dir / f"{name}.parquet", coalesce=1, file_format=file_format, return_df=False)
 
     # per-buffer modules: one consolidated parquet per buffer radius
     for name in ["T30_buildings", "Visibility"]:
         for buffer in _buffers_in(base / name, name, "csv"):
-            sdf = _read_csv_preserving_ids(str(base / name) + f"/*_{buffer}m.csv")
-            save_temp_file(sdf, db_dir / f"{name}_{buffer}m.parquet", coalesce=1, file_format=file_format, return_df=False)
+            _consolidate(base / name, name, db_dir / f"{name}_{buffer}m.parquet", buffer)
 
 
 def _buffers_in(directory: Path, prefix: str, extension: str) -> list[int]:
@@ -272,7 +352,7 @@ def _canopy_areas_recorded(sedona: SparkSession, table: str) -> bool:
     return all(c in cols for c in CANOPY_AREA_COLUMNS)
 
 
-def _canopy_area_rollup(prefix: str = "") -> str:
+def _canopy_area_rollup(prefix: str = "", unknown: bool = False) -> str:
     """SQL summing a canopy output's areas and re-deriving the whole-area bounds.
 
     The bounds cannot be averaged — a district is not the mean of its wards'
@@ -281,17 +361,21 @@ def _canopy_area_rollup(prefix: str = "") -> str:
     Aggregating this way keeps a district whose wards were each half observed
     reading as half observed, rather than as a confident average of two
     half-known figures.
+
+    `unknown` says the output records `canopy_unknown_m2`, the crowns of no
+    recorded height, which belong in the high end too.
     """
     canopy, observed, eligible = (
         f"SUM({prefix}canopy_area_m2)", f"SUM({prefix}observed_area_m2)", f"SUM({prefix}eligible_area_m2)"
     )
+    heightless = f"COALESCE(SUM({prefix}canopy_unknown_m2), 0)" if unknown else "0"
     return f"""
         , ROUND({canopy}, 3) AS canopy_area_m2
         , ROUND(SUM({prefix}canopy_modelled_m2), 3) AS canopy_modelled_m2
         , ROUND({observed}, 3) AS observed_area_m2
         , ROUND({eligible}, 3) AS eligible_area_m2
         , ROUND(100 * {canopy} / NULLIF({eligible}, 0), 3) AS canopy_cover_min
-        , ROUND(LEAST(100, 100 * ({canopy} + GREATEST(0, {eligible} - {observed}))
+        , ROUND(LEAST(100, 100 * ({canopy} + {heightless} + GREATEST(0, {eligible} - {observed}))
                 / NULLIF({eligible}, 0)), 3) AS canopy_cover_max
     """
 
@@ -307,6 +391,7 @@ def aggregate_t30(sedona: SparkSession, geo_level: str, sub_geo_level: str) -> D
     alongside, so the district says how much of itself was measured.
     """
     areas = _canopy_areas_recorded(sedona, "t30")
+    unknown = "canopy_unknown_m2" in {c.lower() for c in sedona.table("t30").columns}
     if geo_level == sub_geo_level:
         weight = "observed_area_m2" if areas else "total_pixels"
         query = f"""
@@ -316,7 +401,7 @@ def aggregate_t30(sedona: SparkSession, geo_level: str, sub_geo_level: str) -> D
             / NULLIF(SUM(CASE WHEN canopy_cover IS NOT NULL THEN {weight} END), 0),
             2
         ) AS canopy_cover
-        {_canopy_area_rollup() if areas else ""}
+        {_canopy_area_rollup(unknown=unknown) if areas else ""}
         FROM t30
         GROUP BY {geo_level}
         """
@@ -330,7 +415,7 @@ def aggregate_t30(sedona: SparkSession, geo_level: str, sub_geo_level: str) -> D
             / NULLIF(SUM(CASE WHEN t.canopy_cover IS NOT NULL THEN {weight} END), 0),
             2
         ) AS canopy_cover
-        {_canopy_area_rollup("t.") if areas else ""}
+        {_canopy_area_rollup("t.", unknown=unknown) if areas else ""}
         FROM t30 t
         {join}
         GROUP BY {parent}
@@ -743,7 +828,7 @@ def _canopy_area_select(sedona: SparkSession, table: str, alias: str) -> str:
     measured.
     """
     cols = {c.lower() for c in sedona.table(table).columns}
-    wanted = [c for c in ("canopy_area_m2", "observed_area_m2", "eligible_area_m2") if c in cols]
+    wanted = [c for c in ("canopy_area_m2", "canopy_unknown_m2", "observed_area_m2", "eligible_area_m2") if c in cols]
     return "".join(f", {alias}.{c}" for c in wanted)
 
 
@@ -753,7 +838,10 @@ def mark_partial_canopy(
     status_col: str = "t30_status",
     evidence_col: str = "t30_evidence",
 ) -> pd.DataFrame:
-    """Say why a canopy criterion is unknown where only part of the area was observed.
+    """Say why a canopy criterion is unknown where what was seen cannot settle it.
+
+    Two things leave it open: ground nobody observed, and crowns whose height
+    was never recorded, so nothing says they clear the height band.
 
     `evaluate_rule` leaves `meets_30` null when the bounds straddle 30 %, which
     on its own is indistinguishable from a module that never ran. The value is
@@ -777,14 +865,21 @@ def mark_partial_canopy(
     reason = (
         "canopy observed over "
         + (share.fillna(0).astype(str) if share is not None else pd.Series("part of", index=df.index))
-        + "% of the area; the whole-area share is between "
+        + "% of the area; "
+    )
+    if "canopy_unknown_m2" in df.columns:
+        unknown = pd.to_numeric(df["canopy_unknown_m2"], errors="coerce").fillna(0)
+        heightless = "crowns with no recorded height cover a further " + unknown.round(1).astype(str) + " m²; "
+        reason = reason + heightless.where(unknown > 0, "")
+    reason = (
+        reason + "the whole-area share is between "
         + lo.round(1).astype(str) + "% and " + hi.round(1).astype(str) + "%"
     )
     df[status_col] = df[status_col].mask(straddles, INCOMPLETE)
     df[evidence_col] = df[evidence_col].mask(straddles, reason)
     logger.warning(
         f"{int(straddles.sum())} buildings have a canopy measurement that cannot settle the 30 % "
-        "criterion: too little of the area was observed. meets_30 is left unknown for them"
+        "criterion: too little of the area was observed, or crowns have no recorded height. meets_30 is left unknown for them"
     )
     return df
 
@@ -1930,9 +2025,8 @@ def merge_all(
     multiply the unit rows.
     """
     if tree_licence is None:
-        tree_measured = "TRUE AS tree_count_measured"
+        tree_measured = "TRUE AS tree_count_measured, TRUE AS tree_count_complete"
     else:
-        codes = ", ".join(sql_str(c) for c in sorted(tree_licence.codes)) or "NULL"
         boundaries_float = {
             f.name for f in sedona.table("boundaries").schema.fields
             if f.dataType.typeName() in ("double", "float", "decimal")
@@ -1943,7 +2037,19 @@ def merge_all(
         # ward W2 failed was marked measured, and the district published
         # `total_trees = 0` with W2's trees never counted. A unit's absent total
         # is a measured zero only if *every* part of it was measured.
-        tree_measured = f"MIN(CASE WHEN {code_expr} IN ({codes}) THEN 1 ELSE 0 END) = 1 AS tree_count_measured"
+        def _every_part_in(regions) -> str:
+            codes = ", ".join(sql_str(c) for c in sorted(regions)) or "NULL"
+            return f"MIN(CASE WHEN {code_expr} IN ({codes}) THEN 1 ELSE 0 END) = 1"
+
+        # The same question of a total that is present: did every part of the
+        # unit put its trees into the sum? Asked of the outputs rather than of
+        # the finished regions, so that counts from before manifests, beside one
+        # region re-run since, are still whole totals.
+        counted = tree_licence.codes if tree_licence.counted is None else tree_licence.counted
+        tree_measured = (
+            f"{_every_part_in(tree_licence.codes)} AS tree_count_measured, "
+            f"{_every_part_in(counted)} AS tree_count_complete"
+        )
     ts_cols = [c for c in sedona.table("t30_spectral").columns if c != geo_level]
     sel = "".join(f", ts.{c}" for c in ts_cols)
     agg_cols = [c for c in sedona.table("t3_300_agg").columns if c != geo_level]
@@ -1960,7 +2066,7 @@ def merge_all(
     comp_sel = "".join(f", ca.{c}" for c in comp_cols)
     result = sedona.sql(f"""
     SELECT u.{geo_level}{agg_sel}{sel}{extra_sel}, tca.total_trees{comp_sel},
-           t3_300_agg.{geo_level} IS NOT NULL AS has_buildings, u.tree_count_measured
+           t3_300_agg.{geo_level} IS NOT NULL AS has_buildings, u.tree_count_measured, u.tree_count_complete
     FROM (SELECT {geo_level}, {tree_measured} FROM boundaries WHERE {geo_level} IS NOT NULL
           GROUP BY {geo_level}) u
     LEFT JOIN t3_300_agg ON u.{geo_level} = t3_300_agg.{geo_level}
@@ -1986,6 +2092,13 @@ def fill_unit_counts(result_df: pd.DataFrame, t3_buffer_lst: list[int]) -> pd.Da
     `total_trees = 0` for districts nothing had counted, beside a canopy figure
     that made the row look measured.
 
+    A total that is present is still not one where Tree_count ran finer than the
+    merge and lost part of the unit: it is the sum of the parts that finished.
+    It used to be published as the unit's total with nothing marking it. Now
+    `total_trees` is null there, `total_trees_min` keeps what was counted — a
+    lower bound, equal to the total everywhere else — and `total_trees_status`
+    reads `incomplete`.
+
     `t3_buffer_lst` is accepted for a stable signature and no longer used: the
     per-buffer tree means are not filled here at all. They used to be. The fill
     now happens per building in `merge_t3_and_t300`, where the licence can be
@@ -1997,7 +2110,18 @@ def fill_unit_counts(result_df: pd.DataFrame, t3_buffer_lst: list[int]) -> pd.Da
     result_df = result_df.copy()
     measured = result_df.pop("tree_count_measured") if "tree_count_measured" in result_df.columns else True
     total = result_df["total_trees"].astype("Int64")
-    result_df["total_trees"] = total.mask(total.isna() & measured, 0)
+    total = total.mask(total.isna() & measured, 0)
+    result_df["total_trees_min"] = total
+    if "tree_count_complete" in result_df.columns:
+        partial = total.notna() & ~result_df.pop("tree_count_complete").astype(bool)
+        if partial.any():
+            logger.warning(
+                f"{int(partial.sum())} units have trees counted in only part of them, because Tree_count did not "
+                "finish the rest. total_trees is left unknown there; total_trees_min holds the partial count."
+            )
+        total = total.mask(partial)
+    result_df["total_trees"] = total
+    result_df["total_trees_status"] = total.notna().map({True: MEASURED, False: INCOMPLETE})
     result_df.pop("has_buildings")
     return result_df
 
@@ -2005,7 +2129,9 @@ def fill_unit_counts(result_df: pd.DataFrame, t3_buffer_lst: list[int]) -> pd.Da
 #: The regions one T3 buffer's run licenses reading an absent building as a
 #: measured zero: the overlay column holding its codes, and the codes it
 #: finished. Both are needed — the codes alone do not say what they are codes of.
-ZeroFillLicence = namedtuple("ZeroFillLicence", "level codes")
+#: `counted` is Tree_count's alone: the regions with an output in the merge,
+#: finished or predating the record. None means the same regions as `codes`.
+ZeroFillLicence = namedtuple("ZeroFillLicence", "level codes counted", defaults=(None,))
 
 
 def zero_fill_licences(
@@ -2086,7 +2212,7 @@ def tree_count_licence(
         code for code in status.succeeded
         if region_evidence(status, directory, "Tree_count", code).may_read_absent_as_zero
     )
-    return ZeroFillLicence(status.geo_level, codes)
+    return ZeroFillLicence(status.geo_level, codes, regions_with_output(directory, "Tree_count") - status.failed)
 
 
 def warn_on_unlicensed_zero_fill(base_dir: Path, t3_buffer_lst: list[int]) -> list[int]:
@@ -2192,7 +2318,7 @@ def process_data(
         result_df = fill_unit_counts(result_sdf.toPandas(), t3_buffer_lst)
         tree_cols = [f"tree_count_{b}m" for b in t3_buffer_lst]
 
-        leading = [geo_level, "total_trees"] + tree_cols + ["canopy_cover"] + [
+        leading = [geo_level, "total_trees", "total_trees_min", "total_trees_status"] + tree_cols + ["canopy_cover"] + [
             f"building_canopy_cover_{b}m" for b in tables["t30_buildings_buffers"]
         ] + ["park_distance_manhattan", "park_distance_euclidean", "water_distance",
              "pct_meets_3", "pct_meets_30", "pct_meets_300", "pct_meets_3_30_300",

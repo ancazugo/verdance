@@ -80,8 +80,9 @@ def _city(base, *, t3_failed=(), t300_failed=(), stale_values=False, t3_missing=
 
     `stale_values` writes the failed district's rows anyway, which is the state
     a succeeded-then-retried-and-failed region actually leaves on disk:
-    `merge_output_csv` consolidates whatever CSVs it finds, so the earlier run's
-    values survive into the parquet under a manifest that records the failure.
+    the earlier run's values in the parquet under a manifest that records the
+    failure. `merge_output_csv` now leaves such a region out, so this stands for
+    a parquet consolidated before the failure, and for the mask as a second line.
     That is the only arrangement in which the status mask does any work — with
     the rows absent the value is null and `evaluate_rule` nulls the flag on its
     own, so a fixture without this case cannot tell the two apart.
@@ -274,16 +275,15 @@ def test_a_successful_retry_restores_a_clean_run(spark, tmp_path):
 def test_a_stale_value_from_a_superseded_run_publishes_no_flag(spark, tmp_path):
     """The case the status mask exists for, and the only one that exercises it.
 
-    D1 finished once, was retried, and the retry failed. Its CSV is still on
-    disk, so `merge_output_csv` consolidates the earlier values into the parquet
-    and the buildings arrive with a tree count — a real measurement from a run
+    D1 finished once, was retried, and the retry failed, and the parquet still
+    holds the earlier values, so the buildings arrive with a tree count — a real measurement from a run
     the manifest no longer stands behind. The value being present is exactly why
     nulling the flag has to come from the status: `evaluate_rule` has no reason
     to doubt a 5.
 
-    The stale `tree_count_50m` is still published beside the nulled flag. That
-    is the recorded `merge_output_csv` follow-up, asserted here so the day it is
-    fixed this test says so rather than silently passing.
+    `merge_output_csv` leaves a failed region's CSV out before this point (see
+    `test_outputs_that_were_wrong.py`); the parquet is written directly here so
+    that the mask is tested without it.
     """
     base = tmp_path / "stale"
     _city(base, t3_failed=["D1"], stale_values=True)

@@ -17,7 +17,7 @@ from .dggs import get_system
 from .utils.cache import cache_dir_for
 from .utils.canopy import PIXEL_EDGE_CONVENTION, POINT_CROWN_MODEL
 from .utils import provenance as prov
-from .utils.data_processing import canonical_building_id, normalise_building_ids
+from .utils.data_processing import assign_missing_building_ids, canonical_building_id, normalise_building_ids
 from .utils import run_status as prov_access
 
 
@@ -464,7 +464,7 @@ def _setup_parquet_files(cfg: VerdanceConfig, db_dir: Path) -> None:
     # cache: every downstream join is then string-to-string between identically
     # normalised values, and none of them relies on Spark coercing a numeric
     # column against a stringified one. See `normalise_building_ids`.
-    buildings_gdf = normalise_building_ids(buildings_gdf)
+    buildings_gdf = assign_missing_building_ids(normalise_building_ids(buildings_gdf))
     _warn_on_duplicate_building_ids(buildings_gdf)
     buildings_gdf = attach_building_weights(buildings_gdf, cfg)
 
@@ -474,7 +474,7 @@ def _setup_parquet_files(cfg: VerdanceConfig, db_dir: Path) -> None:
     # obstacle layer behind.
     excluded_path = db_dir / "excluded_buildings.parquet"
     if excluded_gdf is not None and not excluded_gdf.empty:
-        excluded_gdf = normalise_building_ids(excluded_gdf)
+        excluded_gdf = assign_missing_building_ids(normalise_building_ids(excluded_gdf))
         eligible_ids = set(buildings_gdf["building_id"].astype(str))
         excluded_gdf = excluded_gdf[~excluded_gdf["building_id"].astype(str).isin(eligible_ids)]
         _write_parquet_atomic(excluded_gdf, excluded_path)
@@ -570,7 +570,7 @@ def ensure_context_buildings(cfg: VerdanceConfig) -> Path | None:
         gdf = gpd.GeoDataFrame({"building_id": []}, geometry=[], crs=cfg.crs)
     # Normalised the same way as buildings.parquet: the exclusion below, and
     # Visibility's obstacle lookup, both compare these ids with that file's.
-    gdf = normalise_building_ids(gdf)
+    gdf = assign_missing_building_ids(normalise_building_ids(gdf))
     inside = set(pd.read_parquet(db_dir / "buildings.parquet", columns=["building_id"])["building_id"].astype(str))
     gdf = gdf[~gdf["building_id"].astype(str).isin(inside)].reset_index(drop=True)
 
@@ -632,7 +632,18 @@ def _build_overlay(buildings_gdf: gpd.GeoDataFrame, boundaries_gdf: gpd.GeoDataF
     `intersects` (not `within`) keeps points lying exactly on a shared unit
     boundary, which then go to the first matching unit.
     """
-    points_gdf = buildings_gdf[["building_id", "geometry"]].copy()
+    points_gdf = buildings_gdf[["building_id", "geometry"]].reset_index(drop=True)
+    # Only a cache built before `assign_missing_building_ids` still has these.
+    # Dropped here, and counted, because the dedupe below would otherwise fold
+    # all of them into a single null row and report the rest as lying outside
+    # the boundaries.
+    unidentified = points_gdf["building_id"].isna()
+    if unidentified.any():
+        logger.warning(
+            f"{int(unidentified.sum())} buildings have no building_id in this parquet cache, so they appear in no "
+            "output and in no denominator. Rerun with --rebuild_cache to give them one."
+        )
+        points_gdf = points_gdf[~unidentified]
     points_gdf["geometry"] = points_gdf.representative_point()
     overlay_gdf = gpd.sjoin(points_gdf, boundaries_gdf[code_cols + ["geometry"]], how="inner", predicate="intersects")
     overlay_df = pd.DataFrame(overlay_gdf[["building_id"] + code_cols]).drop_duplicates(subset="building_id")
@@ -646,7 +657,10 @@ def _build_overlay(buildings_gdf: gpd.GeoDataFrame, boundaries_gdf: gpd.GeoDataF
     # cover the footprints' extent. Those are eligible buildings excluded from
     # every denominator, which is the fault plan item 1 exists to prevent, and
     # it happens before any of item 1's machinery can see it.
-    unplaced = len(points_gdf) - overlay_df["building_id"].nunique()
+    # Counted by row, not by id: a repeated id is reported when the cache is
+    # built, and is neither outside the boundaries nor on one.
+    placed = overlay_gdf.index.nunique()
+    unplaced = len(points_gdf) - placed
     if unplaced:
         logger.warning(
             f"{unplaced} of {len(points_gdf)} buildings fall in no {'/'.join(code_cols)} unit and are "
@@ -658,7 +672,7 @@ def _build_overlay(buildings_gdf: gpd.GeoDataFrame, boundaries_gdf: gpd.GeoDataF
     # matches two units and is assigned to whichever the join returned first.
     # One assignment is the invariant Merge needs, so the dedupe stays, but
     # which one is arbitrary and the user should be told how often it was.
-    ambiguous = len(overlay_gdf) - len(overlay_df)
+    ambiguous = len(overlay_gdf) - placed
     if ambiguous:
         logger.warning(
             f"{ambiguous} buildings lie on a boundary between two {'/'.join(code_cols)} units and were "

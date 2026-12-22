@@ -21,6 +21,7 @@ from .utils.canopy import (
     crown_geometries,
     load_survey_extent,
     observed_area,
+    split_by_height,
     with_coverage_bounds,
 )
 from .utils.data_processing import (
@@ -170,6 +171,8 @@ def get_canopy_cover_buildings_raster(
     result_df["canopy_area_m2"] = (result_df["tree_pixels"] * pixel_area).round(3)
     # Nothing is assumed on the raster path: a canopy pixel was observed as one
     result_df["canopy_modelled_m2"] = 0.0
+    # ...and every pixel of a height model has a height
+    result_df["canopy_unknown_m2"] = 0.0
     result_df["observed_area_m2"] = (result_df["total_pixels"] * pixel_area).round(3)
     result_df["eligible_area_m2"] = result_df["eligible_area_m2"].round(3)
     return with_coverage_bounds(result_df)[RESULT_COLUMNS]
@@ -221,17 +224,15 @@ def get_canopy_cover_buildings_vector(
     result_df = result_df.drop(columns="geometry")
 
     trees_clean = trees_gdf[trees_gdf.geometry.notna() & ~trees_gdf.geometry.is_empty]
-    if "tree_height" in trees_clean.columns:
-        if low_threshold is not None:
-            trees_clean = trees_clean[trees_clean["tree_height"] >= low_threshold]
-        if high_threshold is not None:
-            trees_clean = trees_clean[trees_clean["tree_height"] <= high_threshold]
+    trees_clean, heightless = split_by_height(trees_clean, low_threshold, high_threshold)
 
-    crowns = crown_geometries(trees_clean) if not trees_clean.empty else trees_clean.iloc[:0]
-    if crowns.empty:
+    crowns = crown_geometries(trees_clean)
+    unknown_crowns = crown_geometries(heightless)
+    if crowns.empty and unknown_crowns.empty:
         result_df["tree_pixels"] = 0.0
         result_df["canopy_area_m2"] = 0.0
         result_df["canopy_modelled_m2"] = 0.0
+        result_df["canopy_unknown_m2"] = 0.0
         result_df["eligible_area_m2"] = result_df["_area"].round(3)
         result_df["total_pixels"] = result_df["_area"].round()
         result_df["canopy_cover"] = 0.0
@@ -239,6 +240,8 @@ def get_canopy_cover_buildings_vector(
 
     def _clipped_union_area(subset: gpd.GeoDataFrame, column: str) -> pd.DataFrame:
         """Area of (union of these crowns) ∩ each buffer, per building."""
+        if subset.empty:
+            return pd.DataFrame({"building_id": result_df["building_id"].iloc[:0], column: pd.Series(dtype=float)})
         view = f"t30b_crowns_{column}_{sfx}"
         sedona.createDataFrame(subset[["geometry"]]).createOrReplaceTempView(view)
         return sedona.sql(f"""
@@ -250,15 +253,19 @@ def get_canopy_cover_buildings_vector(
         """).toPandas()
 
     result_df = result_df.merge(_clipped_union_area(crowns, "canopy_area_m2"), on="building_id", how="left")
-    modelled = crowns[crowns["crown_modelled"]]
-    if modelled.empty:
-        result_df["canopy_modelled_m2"] = 0.0
-    else:
-        result_df = result_df.merge(
-            _clipped_union_area(modelled, "canopy_modelled_m2"), on="building_id", how="left"
-        )
+    modelled = crowns[crowns["crown_modelled"].astype(bool)]
+    result_df = result_df.merge(_clipped_union_area(modelled, "canopy_modelled_m2"), on="building_id", how="left")
 
     result_df["canopy_area_m2"] = result_df["canopy_area_m2"].fillna(0.0)
+    if unknown_crowns.empty:
+        result_df["canopy_unknown_m2"] = 0.0
+    else:
+        # Only the ground no qualifying crown already covers is in question
+        either = gpd.GeoDataFrame(pd.concat([crowns, unknown_crowns], ignore_index=True), crs=trees_gdf.crs)
+        result_df = result_df.merge(_clipped_union_area(either, "either_m2"), on="building_id", how="left")
+        result_df["canopy_unknown_m2"] = (
+            result_df["either_m2"].fillna(0.0) - result_df["canopy_area_m2"]
+        ).clip(lower=0).round(3)
     result_df["canopy_modelled_m2"] = result_df["canopy_modelled_m2"].fillna(0.0)
     result_df = result_df[result_df["_area"] > 0].copy()
     result_df["tree_pixels"] = result_df["canopy_area_m2"].round(3)
@@ -290,7 +297,7 @@ def process_geo_code(
     > a GEE canopy-height asset binarised server-side
     (cfg.data.canopy_height_ee_path) > tree polygon areas (cfg.data.trees_dir).
     Writes `T30_buildings_<geo_code>_<buffer>m.csv` with columns building_id,
-    tree_pixels, canopy_area_m2, canopy_modelled_m2, total_pixels,
+    tree_pixels, canopy_area_m2, canopy_modelled_m2, canopy_unknown_m2, total_pixels,
     canopy_cover. Returns the DataFrame, the cached CSV when overwrite is
     False, or None on error.
     """

@@ -27,6 +27,7 @@ from .utils.canopy import (
     crown_geometries,
     load_survey_extent,
     observed_area,
+    split_by_height,
     with_coverage_bounds,
 )
 from .utils.data_processing import (
@@ -260,6 +261,8 @@ def get_canopy_cover_raster(subgeo_gdf: gpd.GeoDataFrame, binary_chm_xr: xr.Data
     subgeo_gdf["canopy_area_m2"] = [round(c * pixel_area, 3) for c in canopy]
     # Nothing is assumed on the raster path: a canopy pixel was observed as one
     subgeo_gdf["canopy_modelled_m2"] = 0.0
+    # ...and every pixel of a height model has a height
+    subgeo_gdf["canopy_unknown_m2"] = 0.0
     # What the raster actually saw, against what the unit is: nodata is not canopy
     # and not bare ground, and the difference is what the bounds are made of.
     subgeo_gdf["observed_area_m2"] = [round(v * pixel_area, 3) for v in valid]
@@ -272,6 +275,7 @@ def get_canopy_cover_vector(
     subgeo_gdf: gpd.GeoDataFrame,
     trees_gdf: gpd.GeoDataFrame,
     survey_extent: gpd.GeoDataFrame | None = None,
+    heightless_gdf: gpd.GeoDataFrame | None = None,
 ) -> gpd.GeoDataFrame:
     """Vector-based canopy cover: canopy area inside each census unit / unit area.
 
@@ -291,6 +295,11 @@ def get_canopy_cover_vector(
     contributed. `total_pixels` holds the unit area in m² (1 m² ≈ one pixel)
     so the Merge step can area-weight its aggregation, consistent with the
     raster path.
+
+    `heightless_gdf` holds the trees whose height was never recorded. They stay
+    out of the cover, and the ground only they shade is `canopy_unknown_m2`,
+    which raises `canopy_cover_max`: the 30 % verdict is then withheld exactly
+    where those crowns could change it.
     """
     logger.debug("Calculating canopy cover from tree vectors")
 
@@ -298,28 +307,30 @@ def get_canopy_cover_vector(
     unit_areas = subgeo_gdf.geometry.area
     units = subgeo_gdf[["geometry"]].reset_index(names="_idx")
 
-    canopy_area = pd.Series(0.0, index=subgeo_gdf.index)
-    modelled_area = pd.Series(0.0, index=subgeo_gdf.index)
+    def _clip(trees: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+        crowns = crown_geometries(trees)
+        if crowns.empty:
+            return crowns.assign(_idx=pd.Series(dtype=units["_idx"].dtype))
+        return gpd.overlay(crowns, units, how="intersection", keep_geom_type=True)
 
-    crowns = crown_geometries(trees_gdf)
-    if not crowns.empty:
-        pieces = gpd.overlay(crowns, units, how="intersection", keep_geom_type=True)
-        if not pieces.empty:
-            def _union_area(group):
-                return shapely.union_all(group.values).area
+    def _union_area(pieces: gpd.GeoDataFrame) -> pd.Series:
+        if pieces.empty:
+            return pd.Series(0.0, index=subgeo_gdf.index)
+        areas = pieces.groupby("_idx").geometry.agg(lambda g: shapely.union_all(g.values).area)
+        return areas.reindex(subgeo_gdf.index).fillna(0.0).astype(float)
 
-            canopy_area = canopy_area.add(pieces.groupby("_idx").geometry.agg(_union_area), fill_value=0)
-            modelled = pieces[pieces["crown_modelled"]]
-            if not modelled.empty:
-                modelled_area = modelled_area.add(
-                    modelled.groupby("_idx").geometry.agg(_union_area), fill_value=0
-                )
-
-    canopy_area = canopy_area.reindex(subgeo_gdf.index).fillna(0)
-    modelled_area = modelled_area.reindex(subgeo_gdf.index).fillna(0)
+    pieces = _clip(trees_gdf)
+    canopy_area = _union_area(pieces)
+    modelled_area = _union_area(pieces[pieces["crown_modelled"].astype(bool)])
+    unknown_area = pd.Series(0.0, index=subgeo_gdf.index)
+    if heightless_gdf is not None and not heightless_gdf.empty:
+        # Only the ground no qualifying crown already covers is in question
+        either = pd.concat([pieces, _clip(heightless_gdf)], ignore_index=True)
+        unknown_area = (_union_area(either) - canopy_area).clip(lower=0)
     surveyed = observed_area(subgeo_gdf, survey_extent)
     subgeo_gdf["canopy_area_m2"] = canopy_area.round(3)
     subgeo_gdf["canopy_modelled_m2"] = modelled_area.round(3)
+    subgeo_gdf["canopy_unknown_m2"] = unknown_area.round(3)
     subgeo_gdf["observed_area_m2"] = surveyed.round(3)
     subgeo_gdf["eligible_area_m2"] = unit_areas.round(3)
     # Cover is over what was surveyed, not over the whole unit: a street-tree
@@ -327,6 +338,22 @@ def get_canopy_cover_vector(
     subgeo_gdf["canopy_cover"] = (canopy_area / surveyed.where(surveyed > 0) * 100).round(3)
     subgeo_gdf["total_pixels"] = unit_areas.fillna(0).round().astype(int)
     return with_coverage_bounds(subgeo_gdf)
+
+
+def heightless_share(
+    subgeo_gdf: gpd.GeoDataFrame, trees_gdf: gpd.GeoDataFrame, heightless_gdf: gpd.GeoDataFrame,
+) -> pd.Series:
+    """Per unit, the % of the mapped trees touching it that have no recorded height (0 where there are none)."""
+    units = subgeo_gdf[["geometry"]].reset_index(names="_idx")
+
+    def _count(trees: gpd.GeoDataFrame) -> pd.Series:
+        if trees.empty:
+            return pd.Series(0, index=subgeo_gdf.index)
+        hits = gpd.sjoin(units, trees[["geometry"]], how="inner", predicate="intersects")
+        return hits.groupby("_idx").size().reindex(subgeo_gdf.index).fillna(0)
+
+    total = _count(trees_gdf)
+    return (100 * _count(heightless_gdf) / total.where(total > 0)).fillna(0).round(1)
 
 
 def process_geo_code(
@@ -349,7 +376,8 @@ def process_geo_code(
     downloaded at gee_scale metres (cfg.data.canopy_height_ee_path) > tree
     polygon areas (cfg.data.trees_dir). Writes `T30_<geo_code>.csv` with columns <sub_geo_level>, canopy_cover,
     canopy_area_m2, canopy_modelled_m2 (the part of the canopy modelled from
-    point records) and total_pixels. Returns the
+    point records), canopy_unknown_m2 (crowns of no recorded height, left out
+    of the cover), heightless_crown_pct and total_pixels. Returns the
     DataFrame, the cached CSV when overwrite is False, or None on error.
     """
     start_time = time.time()
@@ -393,12 +421,17 @@ def process_geo_code(
 
         elif cfg.data.trees_dir:
             trees_gdf = load_trees_gdf(Path(cfg.data.trees_dir), geo_boundary_gdf, cfg)
-            if "tree_height" in trees_gdf.columns:
-                h = pd.to_numeric(trees_gdf["tree_height"], errors="coerce")
-                trees_gdf = trees_gdf[(h >= low_threshold) & (h <= high_threshold)]
+            in_band, heightless = split_by_height(trees_gdf, low_threshold, high_threshold)
             geo_canopy_cover_df = get_canopy_cover_vector(
-                geo_boundary_gdf, trees_gdf, survey_extent=load_survey_extent(cfg)
+                geo_boundary_gdf, in_band, survey_extent=load_survey_extent(cfg), heightless_gdf=heightless,
             )
+            geo_canopy_cover_df["heightless_crown_pct"] = heightless_share(geo_boundary_gdf, trees_gdf, heightless)
+            if len(heightless):
+                logger.warning(
+                    f"T30: {geo_code}: {len(heightless)} of {len(trees_gdf)} trees have no recorded height. They are "
+                    "left out of canopy_cover and counted in canopy_cover_max, so meets_30 is unknown where they "
+                    "could change it."
+                )
 
         else:
             raise ValueError(
@@ -406,8 +439,10 @@ def process_geo_code(
                 "canopy_height_ee_path, or trees_dir to compute T30"
             )
 
+        if "heightless_crown_pct" not in geo_canopy_cover_df.columns:
+            geo_canopy_cover_df["heightless_crown_pct"] = 0.0
         geo_canopy_cover_df = geo_canopy_cover_df[
-            [sub_geo_level, "canopy_cover", *AREA_COLUMNS, *BOUND_COLUMNS, "total_pixels"]
+            [sub_geo_level, "canopy_cover", *AREA_COLUMNS, *BOUND_COLUMNS, "heightless_crown_pct", "total_pixels"]
         ]
         geo_canopy_cover_df = with_parent_code(geo_canopy_cover_df, geo_level, geo_code, sub_geo_level)
         write_csv_atomic(geo_canopy_cover_df, out_path)
