@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- 2026-12-22 — **`T30_buildings` lost part of a buffer on reprojected rasters.** Sedona's `RS_ZonalStats` miscounts a geometry crossing a tile edge when the raster's pixel width and height differ by even a rounding error, as reprojected Meta rasters can. In Cambridge (Meta v2, 100 m) half the buildings were measured over part of their buffer, 26 % of them moved by more than 2 percentage points (at most 33), and 43 % had an unknown "30". Pixels are now counted with rasterio, shared out over Spark (`t30_buildings.py`): 100 s instead of 26 min for the same city. **Re-run `T30_buildings` and `Merge` for results from `meta_chm` or a GEE canopy**, 0.4.0 and earlier included, where the fault was silent; `T30` is not affected. Tests in `tests/test_t30_buildings_zonal.py`; `docs/modules.md` updated.
+
 ## [0.5.0] - 2026-12-22
 
 Every published figure now says what it rests on, and `verdance assess` reports how far
