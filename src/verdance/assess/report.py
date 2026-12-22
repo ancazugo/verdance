@@ -27,7 +27,7 @@ from .components import (
     class_population,
     combined_reference,
 )
-from .sampling import SampleDesign, frame_fingerprint, verify_sample
+from .sampling import SampleDesign, frame_fingerprint, split_holdout, stratum_key, verify_sample
 from .sensitivity import sensitivity
 
 
@@ -121,7 +121,21 @@ def assess_run(
         if design.holdout and city_column:
             report["held_out_cities"] = sorted(set(map(str, design.holdout)))
 
+    def _design_strata(frame_part: pd.DataFrame, sample_part: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, int] | None]:
+        if design is None:
+            return sample_part, None
+        if not all(col in frame_part.columns for col in design.strata):
+            return sample_part, None
+        f_strata = stratum_key(frame_part, design.strata)
+        s_pop = {str(k): int(v) for k, v in f_strata.value_counts().items()}
+        if "stratum" in sample_part.columns:
+            return sample_part, s_pop
+        if all(col in sample_part.columns for col in design.strata):
+            return sample_part.assign(stratum=stratum_key(sample_part, design.strata)), s_pop
+        return sample_part, None
+
     def _one(frame_part: pd.DataFrame, sample_part: pd.DataFrame) -> dict:
+        sample_with_strata, s_pop = _design_strata(frame_part, sample_part)
         results = {}
         for flag, spec in CRITERIA.items():
             if flag not in frame_part.columns:
@@ -129,24 +143,38 @@ def assess_run(
                                  "reason": f"the run published no {flag} column"}
                 continue
             results[flag] = assess_criterion(
-                sample_part, spec,
+                sample_with_strata, spec,
                 predicted_value_col=value_columns.get(flag),
                 population=class_population(frame_part[flag]),
                 z=z,
+                stratum_population=s_pop,
             )
         if COMBINED.flag in frame_part.columns:
             results[COMBINED.flag] = assess_criterion(
-                sample_part, COMBINED,
+                sample_with_strata, COMBINED,
                 predicted_value_col=None,
                 population=class_population(frame_part[COMBINED.flag]),
                 z=z,
-                reference=combined_reference(sample_part),
+                reference=combined_reference(sample_with_strata),
+                stratum_population=s_pop,
             )
         for flag, result in results.items():
             result["evidence"] = evidence_verdict(result, rule)
         return results
 
-    report["criteria"] = _one(frame, sample)
+    # When the design reserves held-out cities, weight the held-out sample back
+    # to the held-out cities' population rather than diluting it across tuning
+    # cities that were deliberately excluded from sampling.
+    if design is not None and design.holdout and design.city_column and design.city_column in frame.columns:
+        _, eval_frame = split_holdout(frame, design)
+        if design.city_column in sample.columns:
+            eval_sample = sample[sample[design.city_column].astype("string").isin([str(c) for c in design.holdout])]
+        else:
+            eval_sample = sample
+    else:
+        eval_frame, eval_sample = frame, sample
+
+    report["criteria"] = _one(eval_frame, eval_sample)
     if city_column and city_column in frame.columns and city_column in sample.columns:
         cities = {}
         for city in sorted(frame[city_column].dropna().astype("string").unique()):

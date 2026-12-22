@@ -70,10 +70,17 @@ def download_binary_canopy(
     height = max(1, math.ceil((maxy - miny) / scale))
     transform = affine.Affine(scale, 0.0, minx, 0.0, -scale, maxy)
 
-    collection = ee.ImageCollection(cfg.data.canopy_height_ee_path)
-    # mosaic() drops the source projection; pin it back so the threshold is
-    # evaluated on native pixels rather than on GEE's averaged height pyramids
-    native = collection.first().projection()
+    b4326 = [float(v) for v in geo_boundary_gdf.to_crs("EPSG:4326").total_bounds]
+    region = ee.Geometry.Rectangle(b4326, proj="EPSG:4326", geodesic=False)
+    base_collection = ee.ImageCollection(cfg.data.canopy_height_ee_path)
+    collection = base_collection.filterBounds(region)
+    # mosaic() drops the source projection; pin it back from a tile overlapping
+    # this study area (rather than an arbitrary first global tile) so the
+    # threshold is evaluated on native pixels rather than averaged pyramids.
+    first_img = collection.first()
+    if first_img is None:
+        raise ValueError(f"GEE canopy collection {cfg.data.canopy_height_ee_path!r} has no tiles covering the study area")
+    native = first_img.projection()
     img = collection.mosaic().setDefaultProjection(native)
     # toFloat() so masked pixels (filled with xee's int32 sentinel) become NaN cleanly
     binary = (
@@ -103,9 +110,11 @@ def download_binary_canopy(
         rename = {d: ("x" if d.lower() in ("x", "lon") else "y") for d in da.dims}
         da = da.rename(rename).transpose("y", "x")
         da = da.sortby("y", ascending=False).sortby("x")
-        # Materialise once so caching + returning never downloads twice from GEE
-        da = da.load()
-        da = da.rio.write_crs(cfg.crs).rio.write_nodata(float("nan")).expand_dims("band")
+        # Materialise once so caching + returning never downloads twice from GEE.
+        # Write the explicit transform so 1-pixel widths/heights never fall back
+        # to Affine.identity() at (0, 0).
+        da = da.load().expand_dims("band")
+        da = da.rio.write_crs(cfg.crs).rio.write_transform(transform).rio.write_nodata(float("nan"))
     finally:
         ds.close()
 

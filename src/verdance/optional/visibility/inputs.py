@@ -87,6 +87,11 @@ class VisibilityInputs:
 
     def owned(self, geo_level: str, geo_code: str) -> np.ndarray:
         """Indices of the buildings that geo_code owns (overlay: representative point in the unit)."""
+        from ...utils.manifest import _code_str
+
         if geo_level not in self._codes:
-            self._codes[geo_level] = self.overlay[geo_level].astype(str).to_numpy()
-        return np.sort(self.overlay["pos"].to_numpy()[self._codes[geo_level] == str(geo_code)])
+            self._codes[geo_level] = np.array(
+                [_code_str(v) if pd.notna(v) else None for v in self.overlay[geo_level].tolist()],
+                dtype=object,
+            )
+        return np.sort(self.overlay["pos"].to_numpy()[self._codes[geo_level] == _code_str(geo_code)])

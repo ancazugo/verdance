@@ -61,6 +61,8 @@ class HeightSource(ABC):
         }
         if self.kind == "native":
             payload["storey_height"] = self.cfg.heights.storey_height
+            payload["min_height"] = self.cfg.heights.min_height
+            payload["max_height"] = self.cfg.heights.max_height
         if self.kind == "vector":
             payload["min_overlap"] = self.cfg.heights.min_overlap
         return hashlib.sha1(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:10]

@@ -30,6 +30,7 @@ from .utils.canopy import (
     split_by_height,
     with_coverage_bounds,
 )
+from .utils.manifest import _code_str
 from .utils.data_processing import (
     get_sub_geo_boundaries,
     find_overlapping_rasters,
@@ -352,6 +353,18 @@ def get_canopy_cover_vector(
         either = pd.concat([pieces, _clip(heightless_gdf)], ignore_index=True)
         unknown_area = (_union_area(either) - canopy_area).clip(lower=0)
     surveyed = observed_area(subgeo_gdf, survey_extent)
+    # Any mapped canopy inside the unit that overhangs or sits outside the
+    # declared survey_extent is ground we *do* know has canopy — include it in
+    # observed_area_m2 so canopy_cover never exceeds 100 % and the overhanging
+    # crown is not double-counted as unobserved ground in canopy_cover_max.
+    if survey_extent is not None and not survey_extent.empty and not pieces.empty:
+        ext = survey_extent.to_crs(subgeo_gdf.crs) if survey_extent.crs and subgeo_gdf.crs else survey_extent
+        survey_geom = shapely.union_all(ext.geometry.values)
+        if survey_geom is not None and not survey_geom.is_empty:
+            diff_geoms = shapely.difference(pieces.geometry.values, survey_geom)
+            keep = (~shapely.is_missing(diff_geoms)) & (~shapely.is_empty(diff_geoms))
+            overhang = pieces.assign(geometry=diff_geoms).loc[keep]
+            surveyed = (surveyed + _union_area(overhang)).clip(upper=unit_areas)
     subgeo_gdf["canopy_area_m2"] = canopy_area.round(3)
     subgeo_gdf["canopy_modelled_m2"] = modelled_area.round(3)
     subgeo_gdf["canopy_unknown_m2"] = unknown_area.round(3)
@@ -407,7 +420,7 @@ def process_geo_code(
     start_time = time.time()
     logger.info(f"T30: processing {geo_code}")
 
-    out_path = output_dir / f"T30_{geo_code}.csv"
+    out_path = output_dir / f"T30_{_code_str(geo_code)}.csv"
 
     if out_path.exists() and not overwrite:
         return pd.read_csv(out_path)

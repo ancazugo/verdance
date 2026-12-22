@@ -139,8 +139,10 @@ def process_geo_code(
     overlay_path: Path | None = None,
 ) -> pd.DataFrame | None:
     """Visible trees per building of one geo_code with exact geometry -> Visibility_<geo_code>_<buffer>m.csv."""
+    from ...utils.manifest import _code_str
+
     start = time.time()
-    out_path = Path(output_dir) / f"Visibility_{geo_code}_{buffer}m.csv"
+    out_path = Path(output_dir) / f"Visibility_{_code_str(geo_code)}_{buffer}m.csv"
     if out_path.exists() and not overwrite:
         return pd.read_csv(out_path)
     sfx = view_suffix(geo_code)

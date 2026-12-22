@@ -102,34 +102,52 @@ def allocate(sizes: dict[str, int], design: SampleDesign, spread: dict[str, floa
     populated = {name: size for name, size in sizes.items() if size > 0}
     if not populated:
         return {}
-    floors = {name: min(size, design.min_per_stratum) for name, size in populated.items()}
-    remaining = design.size - sum(floors.values())
-    if remaining <= 0:
-        if remaining < 0:
+    out = {name: min(size, design.min_per_stratum) for name, size in populated.items()}
+    total_pop = sum(populated.values())
+    target = min(design.size, total_pop)
+    if sum(out.values()) >= target:
+        if sum(out.values()) > design.size:
             logger.warning(
                 f"A sample of {design.size} cannot give {design.min_per_stratum} units to each of "
                 f"{len(populated)} strata; every stratum gets its floor and the sample is "
-                f"{sum(floors.values())} units instead"
+                f"{sum(out.values())} units instead"
             )
-        return {name: min(count, populated[name]) for name, count in floors.items()}
+        return out
 
-    if design.allocation == "equal":
-        shares = {name: 1.0 for name in populated}
-    elif design.allocation == "neyman":
-        spread = spread or {}
-        shares = {name: size * max(spread.get(name, 0.5), 1e-9) for name, size in populated.items()}
-    else:
-        shares = {name: float(size) for name, size in populated.items()}
+    # Iteratively distribute the remaining budget across uncapped strata so a
+    # small stratum hitting its population size redistributes its surplus rather
+    # than silently shrinking the sample.
+    while sum(out.values()) < target:
+        open_strata = {name: populated[name] - out[name] for name in populated if out[name] < populated[name]}
+        if not open_strata:
+            break
+        remaining = target - sum(out.values())
+        if design.allocation == "equal":
+            shares = {name: 1.0 for name in open_strata}
+        elif design.allocation == "neyman":
+            sp = spread or {}
+            shares = {name: populated[name] * max(sp.get(name, 0.5), 1e-9) for name in open_strata}
+        else:
+            shares = {name: float(populated[name]) for name in open_strata}
 
-    total_share = sum(shares.values())
-    extra = {name: remaining * share / total_share for name, share in shares.items()}
-    out = {name: floors[name] + int(value) for name, value in extra.items()}
-    # Hand the rounding remainder to the strata with the largest fractional part,
-    # so the sample is exactly the size that was asked for.
-    short = design.size - sum(out.values())
-    for name in sorted(extra, key=lambda n: (-(extra[n] % 1), n))[:max(0, short)]:
-        out[name] += 1
-    return {name: min(count, populated[name]) for name, count in out.items()}
+        total_share = sum(shares.values())
+        extra = {name: remaining * share / total_share for name, share in shares.items()}
+        capped_any = False
+        for name, value in extra.items():
+            if value >= open_strata[name]:
+                out[name] = populated[name]
+                capped_any = True
+        if capped_any:
+            continue
+        for name, value in extra.items():
+            out[name] += int(value)
+        # Hand the rounding remainder to the strata with the largest fractional part,
+        # so the sample is exactly the size that was asked for.
+        short = target - sum(out.values())
+        for name in sorted(extra, key=lambda n: (-(extra[n] % 1), n))[:max(0, short)]:
+            out[name] += 1
+        break
+    return out
 
 
 def frame_fingerprint(frame: pd.DataFrame, id_column: str) -> dict:
@@ -154,7 +172,25 @@ def draw_sample(frame: pd.DataFrame, design: SampleDesign, id_column: str) -> pd
     frame = frame.copy()
     frame["stratum"] = stratum_key(frame, design.strata)
     sizes = frame["stratum"].value_counts().to_dict()
-    quotas = allocate(sizes, design)
+    spread: dict[str, float] | None = None
+    if design.allocation == "neyman":
+        # Per-stratum Bernoulli standard deviation sqrt(p * (1 - p)) from the
+        # run's predicted pass flag so Neyman places more units in strata near
+        # 50 % pass share rather than collapsing to proportional allocation.
+        flag_col = next(
+            (c for c in ("meets_3_30_300", "meets_3", "meets_30", "meets_300") if c in frame.columns),
+            None,
+        )
+        if flag_col is not None:
+            spread = {}
+            for s_name, grp in frame.groupby("stratum"):
+                vals = grp[flag_col].dropna()
+                if len(vals):
+                    p = float((vals == True).mean())  # noqa: E712
+                    spread[s_name] = float(np.sqrt(max(p * (1.0 - p), 0.0)))
+                else:
+                    spread[s_name] = 0.5
+    quotas = allocate(sizes, design, spread=spread)
     picked = []
     for stratum, quota in sorted(quotas.items()):
         rows = frame[frame["stratum"] == stratum].sort_values(id_column, kind="stable")

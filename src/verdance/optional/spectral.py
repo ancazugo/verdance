@@ -392,18 +392,22 @@ def process_geo_code(
     DataFrame, the cached CSV when overwrite is False, or None on error. Fills
     `dates_out` with the scenes actually observed, for the run manifest.
     """
-    start_time = time.time()
-    logger.info(f"Spectral: processing {geo_code}")
+    from ..utils.manifest import _code_str
 
-    out_path = output_dir / f"Spectral_{geo_code}.csv"
+    start_time = time.time()
+    code_key = _code_str(geo_code)
+    logger.info(f"Spectral: processing {code_key}")
+
+    out_path = output_dir / f"Spectral_{code_key}.csv"
     if out_path.exists() and not overwrite:
         return pd.read_csv(out_path)
 
     try:
         import ee
 
+        ee_code = geo_code.item() if hasattr(geo_code, "item") else geo_code
         boundaries_fc = ee.FeatureCollection(gee_boundaries_asset)
-        filt_fc = boundaries_fc.filter(ee.Filter.eq(geo_level, geo_code))
+        filt_fc = boundaries_fc.filter(ee.Filter.eq(geo_level, ee_code))
         sub_values = filt_fc.aggregate_array(sub_geo_level).distinct()
         collection = build_collection(
             filt_fc, imagery_ee_path, windows, cloud_coverage,
@@ -414,7 +418,7 @@ def process_geo_code(
         if dates_out is not None:
             observed = observation_dates(collection)
             if observed:
-                dates_out[geo_code] = observed
+                dates_out[code_key] = observed
 
         def dissolve_by_code(sub_code):
             geom = filt_fc.filter(ee.Filter.eq(sub_geo_level, sub_code)).union().geometry()

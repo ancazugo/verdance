@@ -71,6 +71,9 @@ class Source:
     # geo codes the module ran over; rows missing within them mean 0, not unknown
     # (T3's rdd path omits tree-less buildings, Tree_count omits tree-less units)
     zero_fill: list[str] = field(default_factory=list)
+    # geography column `zero_fill` codes belong to (from the run manifest);
+    # None only for legacy manifest-less Tree_count runs
+    zero_fill_level: str | None = None
     # metrics computed from the file's columns: metric name -> SQL expression
     expressions: dict[str, str] = field(default_factory=dict)
 
@@ -99,13 +102,18 @@ class TreeSource:
     paths: list[Path]
     height_col: str
     area_col: str
+    layer: str | None = None
+    trees_crs: str | None = None
+    tree_units: str = "m"
 
 
 @dataclass
 class ParkSource:
-    """Park polygons backing the map, and the minimum area T300 counted."""
+    """Park polygons backing the map, and the filter criteria T300 applied."""
     path: Path
     min_area_ha: float | None  # parks below this are ignored by T300 (park_min_area_ha)
+    function_col: str | None = None
+    function_value: object = None
 
 
 @dataclass
@@ -309,6 +317,13 @@ def _zero_fill_codes(directory: Path, process: str, buffer: int | None = None) -
     )
 
 
+def _zero_fill_licence(directory: Path, process: str, buffer: int | None = None) -> tuple[list[str], str | None]:
+    """`(codes, geo_level)` where absent rows mean 0; `geo_level` scopes the match to one column."""
+    status = read_module_status(directory, f"{buffer}m" if buffer is not None else None)
+    codes = _zero_fill_codes(directory, process, buffer)
+    return codes, (status.geo_level if status.recorded else None)
+
+
 def _csv_header(path: str) -> list[str]:
     files = _expand(path)
     if not files:
@@ -344,7 +359,7 @@ def _building_sources(cfg: VerdanceConfig, base: Path, db: Path) -> list[Source]
         col = f"tree_count_{b}m"
         src = _source(db, base / "T3", f"T3_{b}m.parquet", f"*_{b}m.csv", BUILDING_KEY, {col: col}, "T3")
         if src:
-            src.zero_fill = _zero_fill_codes(base / "T3", "T3", b)
+            src.zero_fill, src.zero_fill_level = _zero_fill_licence(base / "T3", "T3", b)
         sources.append(src)
 
     t300 = _source(db, base / "T300", "T300.parquet", "*.csv", BUILDING_KEY, {}, "T300")
@@ -460,7 +475,7 @@ def _unit_sources(base: Path, db: Path, census_levels: list[str] | None = None) 
             src.key = key
             src.columns = {c: c for c in cols if c not in exclude}
             if module == "Tree_count":
-                src.zero_fill = _zero_fill_codes(base / name, "Tree_count")
+                src.zero_fill, src.zero_fill_level = _zero_fill_licence(base / name, "Tree_count")
             sources.append(src)
     return [s for s in sources if s.columns]
 
@@ -548,7 +563,14 @@ def _rule_gradients(db: Path) -> dict[str, str]:
 
 def _park_source(cfg: VerdanceConfig, db: Path) -> ParkSource | None:
     path = db / "parks_sites.parquet"
-    return ParkSource(path, cfg.park_min_area_ha) if path.exists() else None
+    if not path.exists():
+        return None
+    return ParkSource(
+        path,
+        cfg.park_min_area_ha,
+        function_col=cfg.columns.park_function_col,
+        function_value=cfg.columns.park_function_value,
+    )
 
 
 def _tree_source(cfg: VerdanceConfig) -> TreeSource | None:
@@ -556,10 +578,17 @@ def _tree_source(cfg: VerdanceConfig) -> TreeSource | None:
         return None
     p = Path(cfg.data.trees_dir)
     # same files T3 reads: a single file, or the .gpkg/.parquet tiles of a directory (e.g. from -p Trees)
-    paths = [p] if p.is_file() else sorted([*p.glob("*.gpkg"), *p.glob("*.parquet")])
+    paths = [p] if p.is_file() else sorted([*p.glob("*.gpkg"), *p.glob("*.parquet"), *p.glob("*.geoparquet")])
     if not paths:
         return None
-    return TreeSource(paths, cfg.columns.tree_height_col, cfg.columns.tree_area_col)
+    return TreeSource(
+        paths,
+        cfg.columns.tree_height_col,
+        cfg.columns.tree_area_col,
+        layer=cfg.columns.tree_layer,
+        trees_crs=cfg.data.trees_crs,
+        tree_units=cfg.data.tree_units,
+    )
 
 
 def build_catalog(cfg: VerdanceConfig) -> Catalog:

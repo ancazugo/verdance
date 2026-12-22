@@ -143,6 +143,8 @@ def assess_criterion(
     population: dict[str, int],
     z: float = Z95,
     reference: pd.Series | None = None,
+    stratum_population: dict[str, int] | None = None,
+    stratum_col: str = "stratum",
 ) -> dict:
     """Compare one criterion against the reference observations in `sample`.
 
@@ -150,7 +152,10 @@ def assess_criterion(
     optionally the run's measurement (`predicted_value_col`), and the
     observation (`spec.reference_column`). `population` is how many units of
     the whole study the run put in each class — `pass`, `fail` and `unknown` —
-    which is what weights the sample back to the city.
+    which is what weights the sample back to the city. When `stratum_population`
+    is also supplied (for a design whose sampling strata split mapped classes at
+    unequal sampling rates), the corrected pass rate and coverage weight by
+    those design strata directly.
     """
     if spec.flag not in sample.columns:
         return {"criterion": spec.flag, "available": False,
@@ -169,9 +174,21 @@ def assess_criterion(
 
     hits = {name: row.get(PASS, 0) for name, row in counts.items()}
     examined = {name: sum(v for k, v in row.items() if k in (PASS, FAIL)) for name, row in counts.items()}
-    corrected = stratified_proportion(hits, examined, population, z, require_all=False)
-    covered = sum(size for name, size in population.items() if examined.get(name, 0) > 0)
-    total = sum(population.values())
+    if stratum_population and stratum_col in sample.columns:
+        s_hits: dict[str, int] = {}
+        s_examined: dict[str, int] = {}
+        strata_vals = sample[stratum_col].astype("string")
+        for s_name in stratum_population:
+            ref_s = reference[strata_vals == str(s_name)]
+            s_hits[s_name] = int((ref_s == True).sum())  # noqa: E712
+            s_examined[s_name] = int(ref_s.notna().sum())
+        corrected = stratified_proportion(s_hits, s_examined, stratum_population, z, require_all=False)
+        covered = sum(size for name, size in stratum_population.items() if s_examined.get(name, 0) > 0)
+        total = sum(stratum_population.values())
+    else:
+        corrected = stratified_proportion(hits, examined, population, z, require_all=False)
+        covered = sum(size for name, size in population.items() if examined.get(name, 0) > 0)
+        total = sum(population.values())
 
     near = _near_threshold(sample, spec, predicted_value_col, mapped, reference)
     out = {
@@ -296,7 +313,11 @@ def assess_detection(
         return {"available": False, "reason": "no detections or no reference trees"}
     spread = reference_trees.get("ref_crown_spread")
     if radius is None:
-        radius = np.maximum(3.0, (spread.to_numpy(float) / 2) if spread is not None else 3.0)
+        if spread is not None:
+            half_spread = pd.to_numeric(spread, errors="coerce").to_numpy(dtype=float) / 2.0
+            radius = np.fmax(3.0, half_spread)
+        else:
+            radius = 3.0
     scores = point_scores(
         detections[[x, y]].to_numpy(float),
         reference_trees[[x, y]].to_numpy(float),

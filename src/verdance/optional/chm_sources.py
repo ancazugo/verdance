@@ -502,7 +502,10 @@ def resolve_overlap(
         window = full
         if bounds is not None:
             try:
-                window = rasterio.windows.from_bounds(*bounds, transform=src.transform).round_offsets().round_lengths().intersection(full)
+                raw_w = rasterio.windows.from_bounds(*bounds, transform=src.transform)
+                c0, r0 = math.floor(raw_w.col_off), math.floor(raw_w.row_off)
+                c1, r1 = math.ceil(raw_w.col_off + raw_w.width), math.ceil(raw_w.row_off + raw_w.height)
+                window = rasterio.windows.Window(c0, r0, c1 - c0, r1 - r0).intersection(full)
             except rasterio.errors.WindowError:
                 return []
         transform, crs = src.transform, src.crs

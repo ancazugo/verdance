@@ -12,10 +12,47 @@ cannot be trusted) or "warning" (worth knowing, not fatal).
 from pathlib import Path
 
 import geopandas as gpd
+import pandas as pd
 from shapely.geometry import box
 
 from .config.requirements import PROCESS_INPUTS, missing_inputs
 from .config.schema import VerdanceConfig, is_osm
+
+
+def _is_parquet(path: Path) -> bool:
+    return path.suffix.lower() in (".parquet", ".geoparquet")
+
+
+def _read_sample_vector(path: Path, *, rows: int | None = None, layer: str | None = None) -> gpd.GeoDataFrame:
+    """Read a vector file (GeoParquet or OGR), optionally capped at `rows`."""
+    if _is_parquet(path):
+        gdf = gpd.read_parquet(path)
+        return gdf.head(rows) if rows is not None else gdf
+    kwargs = {}
+    if layer:
+        kwargs["layer"] = layer
+    if rows is not None:
+        kwargs["rows"] = rows
+    return gpd.read_file(path, **kwargs)
+
+
+def _read_column_values(path: Path, col: str) -> tuple[bool, pd.Series | None]:
+    """Read a single attribute column across the full file without geometry."""
+    if _is_parquet(path):
+        import pyarrow.parquet as pq
+
+        schema_cols = set(pq.read_schema(path).names)
+        if col not in schema_cols:
+            return False, None
+        return True, pd.read_parquet(path, columns=[col])[col]
+    import pyogrio
+
+    info = pyogrio.read_info(path)
+    fields = set(info.get("fields", ()))
+    if col not in fields:
+        return False, None
+    df = pyogrio.read_dataframe(path, columns=[col], read_geometry=False)
+    return True, df[col]
 
 Finding = tuple[str, str]
 
@@ -54,12 +91,12 @@ def check_tree_inventory(cfg: VerdanceConfig) -> list[Finding]:
 
     files = [path] if path.is_file() else sorted(
         [p for pattern in ("*.gpkg", "*.parquet", "*.geoparquet") for p in path.glob(pattern)]
-    )[:1]
+    )
     if not files:
         return [("warning", f"data.trees_dir: no .gpkg/.parquet tree files in {path}")]
 
     file = files[0]
-    layers = tree_file_layers(file) if file.suffix.lower() not in (".parquet", ".geoparquet") else []
+    layers = tree_file_layers(file) if not _is_parquet(file) else []
     if len(layers) > 1 and cfg.columns.tree_layer not in layers:
         level = "error" if cfg.data.trees_layer_required else "warning"
         out.append((
@@ -71,11 +108,8 @@ def check_tree_inventory(cfg: VerdanceConfig) -> list[Finding]:
     try:
         # Named explicitly even when falling back, so reading the file to check it
         # does not itself warn about the ambiguity it is checking for.
-        read = {"layer": cfg.columns.tree_layer if cfg.columns.tree_layer in layers else layers[0]} if layers else {}
-        head = (
-            gpd.read_parquet(file) if file.suffix.lower() in (".parquet", ".geoparquet")
-            else gpd.read_file(file, rows=50, **read)
-        )
+        chosen_layer = (cfg.columns.tree_layer if cfg.columns.tree_layer in layers else layers[0]) if layers else None
+        head = _read_sample_vector(file, rows=50, layer=chosen_layer)
     except Exception as e:
         return out + [("warning", f"Could not read data.trees_dir file {file.name}: {e}")]
 
@@ -103,36 +137,65 @@ def check_tree_inventory(cfg: VerdanceConfig) -> list[Finding]:
             "square metres on read — check the file is not already metric",
         ))
 
-    out += _check_tree_extent(cfg, head, file)
+    out += _check_tree_extent(cfg, files)
     return out
 
 
-def _check_tree_extent(cfg: VerdanceConfig, trees: gpd.GeoDataFrame, file: Path) -> list[Finding]:
-    """Whether the tree file's extent reaches the study area at all.
+def _check_tree_extent(cfg: VerdanceConfig, files: list[Path]) -> list[Finding]:
+    """Whether the tree dataset's extent reaches the study area at all.
 
-    A layer that misses the city is the visible symptom of several invisible
-    faults — the wrong CRS declared, the wrong tile downloaded, coordinates in
-    feet — and the run it produces is not empty-looking: T3 counts zero trees
-    everywhere and publishes a city with no canopy.
+    Uses full-file extent metadata across all tree tiles and the full census
+    boundary file so regional multi-tile directories or large boundary files
+    never trigger false errors from head-row sampling.
     """
-    if trees.empty or not cfg.data.census_boundaries or not Path(cfg.data.census_boundaries).exists():
+    import math
+    from pyproj import CRS, Transformer
+
+    from .utils.data_processing import _vector_bounds_and_crs
+
+    if not cfg.data.census_boundaries or not Path(cfg.data.census_boundaries).exists():
         return []
-    if trees.crs is None:
-        if not cfg.data.trees_crs:
-            return []
-        trees = trees.set_crs(cfg.data.trees_crs)
     try:
-        census = gpd.read_file(cfg.data.census_boundaries, rows=200).to_crs(cfg.crs)
-        tree_box = box(*trees.to_crs(cfg.crs).total_bounds)
+        target_crs = CRS.from_user_input(cfg.crs)
+        cb_bounds, cb_crs = _vector_bounds_and_crs(Path(cfg.data.census_boundaries))
+        if any(math.isnan(v) for v in cb_bounds):
+            return []
+        cminx, cminy, cmaxx, cmaxy = cb_bounds
+        if cb_crs is not None:
+            src_crs = CRS.from_user_input(cb_crs)
+            if src_crs != target_crs:
+                cminx, cminy, cmaxx, cmaxy = Transformer.from_crs(
+                    src_crs, target_crs, always_xy=True
+                ).transform_bounds(cminx, cminy, cmaxx, cmaxy)
+        census_box = box(cminx, cminy, cmaxx, cmaxy)
+
+        any_valid = False
+        for f in files:
+            tb, t_crs = _vector_bounds_and_crs(f, layer=cfg.columns.tree_layer)
+            if any(math.isnan(v) for v in tb):
+                continue
+            eff_crs = t_crs if t_crs is not None else cfg.data.trees_crs
+            if eff_crs is None:
+                continue
+            any_valid = True
+            tminx, tminy, tmaxx, tmaxy = tb
+            src_crs = CRS.from_user_input(eff_crs)
+            if src_crs != target_crs:
+                tminx, tminy, tmaxx, tmaxy = Transformer.from_crs(
+                    src_crs, target_crs, always_xy=True
+                ).transform_bounds(tminx, tminy, tmaxx, tmaxy)
+            if box(tminx, tminy, tmaxx, tmaxy).intersects(census_box):
+                return []
     except Exception as e:  # a boundary file this cannot open is the census check's business
         return [("warning", f"Could not compare tree and boundary extents: {e}")]
-    if not tree_box.intersects(box(*census.total_bounds)):
-        return [(
-            "error",
-            f"{file.name}'s extent does not overlap the census boundaries at all — check "
-            "data.trees_crs and that the file covers this study area",
-        )]
-    return []
+    if not any_valid:
+        return []
+    label = files[0].name if len(files) == 1 else f"{len(files)} files in {files[0].parent.name}"
+    return [(
+        "error",
+        f"{label}'s extent does not overlap the census boundaries at all — check "
+        "data.trees_crs and that the file covers this study area",
+    )]
 
 
 def check_park_access_references(cfg: VerdanceConfig) -> list[Finding]:
@@ -143,6 +206,8 @@ def check_park_access_references(cfg: VerdanceConfig) -> list[Finding]:
     points for the whole study — a run that completes and reports distances to
     places nobody can necessarily enter.
     """
+    from .utils.manifest import _code_str
+
     col = cfg.columns
     if not (cfg.data.parks_access and cfg.data.parks_sites and col.park_access_ref_col):
         return []
@@ -152,16 +217,16 @@ def check_park_access_references(cfg: VerdanceConfig) -> list[Finding]:
     if not (access_path.exists() and sites_path.exists()):
         return []
     try:
-        access = gpd.read_file(access_path, rows=500)
-        sites = gpd.read_file(sites_path, rows=2000)
+        has_ref, ref_col = _read_column_values(access_path, col.park_access_ref_col)
+        has_id, id_col = _read_column_values(sites_path, col.park_id)
     except Exception as e:
         return [("warning", f"Could not read the park layers to check entrance references: {e}")]
-    if col.park_access_ref_col not in access.columns:
+    if not has_ref:
         return [("error", f"columns.park_access_ref_col: '{col.park_access_ref_col}' is not in {access_path.name}")]
-    if col.park_id not in sites.columns:
+    if not has_id:
         return [("error", f"columns.park_id: '{col.park_id}' is not in {sites_path.name}")]
-    refs = set(access[col.park_access_ref_col].dropna().astype(str))
-    ids = set(sites[col.park_id].dropna().astype(str))
+    refs = {_code_str(v) for v in ref_col.dropna().tolist()}
+    ids = {_code_str(v) for v in id_col.dropna().tolist()}
     if refs and not (refs & ids):
         return [(
             "error",
@@ -170,7 +235,7 @@ def check_park_access_references(cfg: VerdanceConfig) -> list[Finding]:
         )]
     unmatched = len(refs - ids)
     if unmatched:
-        return [("warning", f"{unmatched} of {len(refs)} entrance references match no park id (sampled)")]
+        return [("warning", f"{unmatched} of {len(refs)} entrance references match no park id")]
     return []
 
 
@@ -212,9 +277,24 @@ def check_projection(cfg: VerdanceConfig) -> list[Finding]:
     if not cfg.data.census_boundaries or not Path(cfg.data.census_boundaries).exists():
         return []
     try:
-        census = gpd.read_file(cfg.data.census_boundaries, rows=200)
-        centroid = census.to_crs("EPSG:4326").union_all().centroid
-        distortion = projection_distortion(cfg.crs, float(centroid.x), float(centroid.y))
+        census = _read_sample_vector(Path(cfg.data.census_boundaries), rows=200)
+        wgs = census.to_crs("EPSG:4326")
+        minx, miny, maxx, maxy = wgs.total_bounds
+        if maxx - minx > 180.0:
+            # Antimeridian-straddling study area: wrap negative longitudes into
+            # [0, 360) before averaging so the test point sits in the Pacific
+            # rather than near 0° longitude.
+            pts = wgs.geometry.representative_point()
+            lons = [float(p.x) + 360.0 if p.x < 0 else float(p.x) for p in pts if p is not None and not p.is_empty]
+            lats = [float(p.y) for p in pts if p is not None and not p.is_empty]
+            lon = sum(lons) / len(lons)
+            if lon > 180.0:
+                lon -= 360.0
+            lat = sum(lats) / len(lats)
+        else:
+            centroid = wgs.union_all().centroid
+            lon, lat = float(centroid.x), float(centroid.y)
+        distortion = projection_distortion(cfg.crs, lon, lat)
     except Exception as e:
         return [("warning", f"Could not check whether {cfg.crs} suits this study area: {e}")]
     worst = max(abs(distortion["east"]), abs(distortion["north"]))

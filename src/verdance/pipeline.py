@@ -37,9 +37,15 @@ def _read_vector(path: str, layer: str | None = None) -> gpd.GeoDataFrame:
     """Read a vector file regardless of format (parquet, gpkg, shp, geojson, etc.)."""
     p = Path(path)
     if p.suffix.lower() in (".parquet", ".geoparquet"):
-        return gpd.read_parquet(p)
-    kwargs = {"layer": layer} if layer else {}
-    return gpd.read_file(p, **kwargs)
+        gdf = gpd.read_parquet(p)
+    else:
+        kwargs = {"layer": layer} if layer else {}
+        gdf = gpd.read_file(p, **kwargs)
+    if gdf.geometry.name != "geometry":
+        if "geometry" in gdf.columns:
+            gdf = gdf.drop(columns=["geometry"])
+        gdf = gdf.rename_geometry("geometry")
+    return gdf
 
 
 def _rename_columns(gdf: gpd.GeoDataFrame, mapping: dict[str | None, str]) -> gpd.GeoDataFrame:
@@ -54,7 +60,8 @@ def _rename_columns(gdf: gpd.GeoDataFrame, mapping: dict[str | None, str]) -> gp
     renames = {k: v for k, v in mapping.items() if k and k in gdf.columns and k != v}
     if not renames:
         return gdf
-    collisions = [v for v in renames.values() if v in gdf.columns]
+    # Exclude targets that are themselves being renamed away (swapped renames)
+    collisions = [v for v in renames.values() if v in gdf.columns and v not in renames]
     if collisions:
         logger.warning(f"Dropping pre-existing column(s) {collisions} that collide with rename targets {renames}")
         gdf = gdf.drop(columns=collisions)
@@ -316,7 +323,9 @@ def load_tables(
         check_input_cache(cfg, db_dir, rebuild=rebuild_cache)
 
     if dggs is not None:
-        census_parquet, buildings_overlay_parquet = ensure_dggs_files(sedona, db_dir, cfg, dggs, dggs_resolution)
+        census_parquet, buildings_overlay_parquet = ensure_dggs_files(
+            sedona, db_dir, cfg, dggs, dggs_resolution, build_overlay=buildings_parquet.exists()
+        )
 
     buildings_gdf = gpd.read_parquet(buildings_parquet) if load_buildings_gdf else None
     census_boundaries_gdf = gpd.read_parquet(census_parquet)
@@ -477,10 +486,21 @@ def _setup_parquet_files(cfg: VerdanceConfig, db_dir: Path) -> None:
         parks_access_gdf = osm.derive_park_access_points(parks_sites_gdf, road_edges_gdf, query_polygon, cfg.crs)
     else:
         parks_access_gdf = _read_vector(cfg.data.parks_access).to_crs(cfg.crs)
-        parks_access_gdf = _rename_columns(
-            parks_access_gdf,
-            {col.park_id: "park_id", col.park_access_ref_col: "park_access_ref"},
-        )
+        if (
+            col.park_id
+            and col.park_access_ref_col
+            and col.park_id == col.park_access_ref_col
+            and col.park_id in parks_access_gdf.columns
+        ):
+            # When the same column serves as both the access point's park_id and
+            # park_access_ref, keep both canonical names instead of collapsing them.
+            parks_access_gdf = _rename_columns(parks_access_gdf, {col.park_id: "park_id"})
+            parks_access_gdf = parks_access_gdf.assign(park_access_ref=parks_access_gdf["park_id"])
+        else:
+            parks_access_gdf = _rename_columns(
+                parks_access_gdf,
+                {col.park_id: "park_id", col.park_access_ref_col: "park_access_ref"},
+            )
     if parks_access_gdf is not None:
         if "access_evidence" not in parks_access_gdf.columns:
             # The study supplied these, so how each one was established is the
@@ -736,7 +756,7 @@ def build_buildings_overlay(db_dir: Path, cfg: VerdanceConfig) -> None:
 
 # Modules whose outputs are keyed by the sub-geo unit; in DGGS mode they are
 # written under grid-suffixed names so grid and census-unit results coexist
-UNIT_LEVEL_OUTPUTS = ("T30", "Tree_count", "T3_30_300_spectral", "T3_30_300_buildings")
+UNIT_LEVEL_OUTPUTS = ("T30", "Tree_count", "T3_30_300_spectral", "T3_30_300_buildings", "merge_outcome")
 
 
 def unit_output_name(name: str, dggs: str | None = None, dggs_resolution: int | None = None) -> str:
@@ -747,13 +767,20 @@ def unit_output_name(name: str, dggs: str | None = None, dggs_resolution: int | 
 
 
 def ensure_dggs_files(
-    sedona: SparkSession, db_dir: Path, cfg: VerdanceConfig, system_name: str, resolution: int
+    sedona: SparkSession,
+    db_dir: Path,
+    cfg: VerdanceConfig,
+    system_name: str,
+    resolution: int,
+    *,
+    build_overlay: bool = True,
 ) -> tuple[Path, Path]:
     """Build (if missing) and return the DGGS boundaries and buildings-overlay parquets.
 
     Files are system- and resolution-suffixed so multiple grids can coexist in
     the same database directory (for h3 the names match the pre-DGGS caches,
-    which stay valid).
+    which stay valid). When `build_overlay` is False or `buildings.parquet` does
+    not exist (canopy-only DGGS studies), only the grid boundaries are built.
     """
     system = get_system(system_name)
     system.validate_resolution(resolution)
@@ -765,10 +792,11 @@ def ensure_dggs_files(
         grid_gdf = system.build_boundaries(sedona, census_gdf, resolution, cfg.columns.geo_levels, cfg.crs)
         _write_parquet_atomic(grid_gdf, grid_parquet)
 
-    if not grid_overlay_parquet.exists():
+    buildings_parquet = db_dir / "buildings.parquet"
+    if build_overlay and not grid_overlay_parquet.exists() and buildings_parquet.exists():
         logger.info(f"Building {system.name}/buildings overlay lookup")
         sedona.read.format("geoparquet").load(str(grid_parquet)).createOrReplaceTempView("dggs_grid_src")
-        sedona.read.format("geoparquet").load(str(db_dir / "buildings.parquet")) \
+        sedona.read.format("geoparquet").load(str(buildings_parquet)) \
             .createOrReplaceTempView("dggs_buildings_src")
         try:
             code_cols = cfg.columns.geo_levels + [system.column_name(resolution)]
@@ -1148,7 +1176,7 @@ def _filter_parks(parks_sites_gdf: gpd.GeoDataFrame, cfg: VerdanceConfig) -> gpd
     one without re-deriving areas from geometry.
     """
     col = cfg.columns
-    if col.park_function_col and col.park_function_value:
+    if col.park_function_col and col.park_function_value is not None and col.park_function_value != []:
         func_col = col.park_function_col
         func_val = col.park_function_value
         values = func_val if isinstance(func_val, list) else [func_val]
@@ -1160,8 +1188,9 @@ def _filter_parks(parks_sites_gdf: gpd.GeoDataFrame, cfg: VerdanceConfig) -> gpd
         n_before = len(parks_sites_gdf)
         parks_sites_gdf = parks_sites_gdf[parks_sites_gdf[func_col].isin(values)]
         logger.info(f"Filtered parks on {func_col} in {values}: {n_before} → {len(parks_sites_gdf)}")
-    if "park_area_m2" not in parks_sites_gdf.columns:
-        parks_sites_gdf = parks_sites_gdf.assign(park_area_m2=parks_sites_gdf.geometry.area.round(1))
+    # Always compute park area from projected geometry rather than trusting an
+    # arbitrary pre-existing `park_area_m2` attribute from source files.
+    parks_sites_gdf = parks_sites_gdf.assign(park_area_m2=parks_sites_gdf.geometry.area.round(1))
     if cfg.park_min_area_ha:
         n_before = len(parks_sites_gdf)
         parks_sites_gdf = parks_sites_gdf[parks_sites_gdf["park_area_m2"] >= cfg.park_min_area_ha * 10_000]
@@ -1171,8 +1200,12 @@ def _filter_parks(parks_sites_gdf: gpd.GeoDataFrame, cfg: VerdanceConfig) -> gpd
 
 def _filter_park_access(parks_access_gdf: gpd.GeoDataFrame, parks_sites_gdf: gpd.GeoDataFrame, cfg: VerdanceConfig) -> gpd.GeoDataFrame:
     """Filter park access points to those linked to filtered park sites."""
+    from .utils.manifest import _code_str
+
     if "park_access_ref" in parks_access_gdf.columns:
-        return parks_access_gdf[parks_access_gdf["park_access_ref"].isin(parks_sites_gdf["park_id"])].reset_index(drop=True)
+        site_ids = {_code_str(v) for v in parks_sites_gdf["park_id"].dropna().tolist()}
+        refs = parks_access_gdf["park_access_ref"].map(lambda v: _code_str(v) if pd.notna(v) else None)
+        return parks_access_gdf[refs.isin(site_ids)].reset_index(drop=True)
     if cfg.park_min_area_ha or cfg.columns.park_function_col:
         logger.warning(
             "Park access points have no park_access_ref link (columns.park_access_ref_col) — "

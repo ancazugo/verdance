@@ -17,6 +17,7 @@ from pyspark.sql.session import SparkSession
 
 from .config.schema import VerdanceConfig
 from .utils.data_processing import get_geometries, load_trees_gdf, sql_str, view_suffix, drop_geo_views, with_parent_code, write_csv_atomic
+from .utils.manifest import _code_str
 from .utils.sedona_rdd import create_spatial_rdds, count_trees_rdd
 
 
@@ -73,7 +74,7 @@ def process_geo_code(
     start_time = time.time()
     logger.info(f"Tree_count: processing {geo_code}")
 
-    out_path = output_dir / f"Tree_count_{geo_code}.csv"
+    out_path = output_dir / f"Tree_count_{_code_str(geo_code)}.csv"
 
     if out_path.exists() and not overwrite:
         return pd.read_csv(out_path)

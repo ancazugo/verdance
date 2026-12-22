@@ -1003,8 +1003,27 @@ def attach_local_target(df: pd.DataFrame, cfg: VerdanceConfig) -> pd.DataFrame:
         return df
     values = pd.to_numeric(df[target.column], errors="coerce")
     met = values >= target.threshold if target.comparison == "ge" else values <= target.threshold
+    flag = met.astype("boolean").mask(values.isna())
+    # When the local target tests canopy cover, respect coverage-bound
+    # uncertainty and failed-module status the same way `meets_30` does so a
+    # partially surveyed or failed unit is never reported as decided.
+    if target.column == "canopy_cover" or target.column.startswith("building_canopy_cover_"):
+        lo_col, hi_col = BOUND_COLUMNS
+        if lo_col in df.columns and hi_col in df.columns:
+            lo = pd.to_numeric(df[lo_col], errors="coerce")
+            hi = pd.to_numeric(df[hi_col], errors="coerce")
+            has_bounds = lo.notna() & hi.notna()
+            if target.comparison == "ge":
+                straddles = has_bounds & (lo < target.threshold) & (hi >= target.threshold)
+                bounded = (lo >= target.threshold).astype("boolean").mask(straddles)
+            else:
+                straddles = has_bounds & (lo <= target.threshold) & (hi > target.threshold)
+                bounded = (hi <= target.threshold).astype("boolean").mask(straddles)
+            flag = flag.where(~has_bounds, bounded)
+        if "t30_status" in df.columns:
+            flag = flag.mask(df["t30_status"] == FAILED)
     df = df.copy()
-    df[LOCAL_TARGET_FLAG] = met.astype("boolean").mask(values.isna())
+    df[LOCAL_TARGET_FLAG] = flag
     logger.info(
         f"local_target '{target.name}': {int((df[LOCAL_TARGET_FLAG] == True).sum())} of "  # noqa: E712
         f"{int(df[LOCAL_TARGET_FLAG].notna().sum())} evaluated buildings meet it "
@@ -1314,15 +1333,35 @@ def compute_compliance(
     level_sel = ", ".join(f"o.{c}" for c in levels)
     t3_300_cols = set(sedona.table("t3_300").columns)
     route_sel = "".join(f", t.{c}" for c in ROUTE_COLUMNS if c in t3_300_cols)
+
+    # If a local_target tests a Spectral index (e.g. NDVI, NDWI), join unit-level
+    # Spectral values onto each building using all matching overlay geo columns.
+    spectral_sel, spectral_join = "", ""
+    lt_col = cfg.local_target.column
+    selected_cols = {
+        "building_id", *levels, distance_col, canopy_col,
+        *(c for c in (prox_col, vis_col) if c),
+        *(c for c in ROUTE_COLUMNS if c in t3_300_cols),
+    }
+    if lt_col and lt_col not in selected_cols and sedona.catalog.tableExists("spectral"):
+        spec_cols = set(sedona.table("spectral").columns)
+        if lt_col in spec_cols:
+            spec_keys = [k for k in dict.fromkeys([sub_geo_level, geo_level, *overlay_levels]) if k in spec_cols]
+            if spec_keys:
+                spec_on = " AND ".join(f"o.{k} = sp.{k}" for k in spec_keys)
+                spectral_sel = f", sp.{lt_col}"
+                spectral_join = f"LEFT JOIN spectral sp ON {spec_on}"
+
     # The DISTINCT no longer guards against repeated building_ids
     # (`_reject_duplicate_buildings` rejects those outright); it still guards the
     # `t30` join, whose per-area rows can repeat a sub_geo_level when CSVs from
     # two runs sit in one directory.
     buildings_df = sedona.sql(f"""
-        SELECT DISTINCT t.building_id, {level_sel}{tree_sel}, t.{distance_col}{route_sel}{canopy_sel}{weight_sel}
+        SELECT DISTINCT t.building_id, {level_sel}{tree_sel}, t.{distance_col}{route_sel}{canopy_sel}{spectral_sel}{weight_sel}
         FROM t3_300 t
         JOIN boundaries_buildings_overlay o ON t.building_id = o.building_id
         {canopy_join}
+        {spectral_join}
         {vis_join}
         {weight_join}
     """).toPandas()
@@ -1454,7 +1493,12 @@ def module_provenance_report(
     for name, directory in sorted(dirs.items()):
         # Every variant: a buffered module keeps one manifest per buffer, and a
         # single buffer measured against a rebuilt cache taints the merge.
-        paths = sorted(Path(directory).glob("_manifest*.json"))
+        dir_path = Path(directory)
+        paths = sorted(dir_path.glob("_manifest*.json"))
+        if not paths:
+            if dir_path.is_dir() and any(dir_path.glob("*.csv")):
+                unverifiable.append(name)
+            continue
         for path in paths:
             variant = path.stem[len("_manifest"):].lstrip("_") or None
             status = read_module_status(directory, variant)
@@ -1470,7 +1514,7 @@ def module_provenance_report(
         "inputs_key": current,
         "modules": modules,
         "unverifiable": sorted(unverifiable),
-        "consistent": len(keys) <= 1 and not mismatched,
+        "consistent": len(keys) <= 1 and not mismatched and not unverifiable,
     }
 
     if len(keys) > 1:
@@ -1517,21 +1561,40 @@ def run_outcome(result_df: pd.DataFrame) -> dict:
     of the city is affected, because one unknown building and half the city are
     both "partial" and a caller usually wants to tell them apart.
     """
-    criteria = sorted({
+    def _count_total(series: pd.Series) -> int | float:
+        total = float(series.fillna(0).sum())
+        return int(total) if total.is_integer() else round(total, 3)
+
+    all_criteria = sorted({
         c[len("unknown_"):] for c in result_df.columns if c.startswith("unknown_")
     })
-    unknown = {c: int(result_df[f"unknown_{c}"].fillna(0).sum()) for c in criteria}
+    # Building-counted criteria are named `meets_*`; weighted twins carry the
+    # unit prefix (`dwellings_meets_*`, `residents_meets_*`) and must not be
+    # conflated with building counts in `unknown` or warning logs.
+    criteria = [c for c in all_criteria if c.startswith("meets_")]
+    weighted_criteria = [c for c in all_criteria if not c.startswith("meets_")]
+
+    unknown = {c: _count_total(result_df[f"unknown_{c}"]) for c in criteria}
     units = {
         c: int((result_df[f"unknown_{c}"].fillna(0) > 0).sum()) for c in criteria
     }
+    weighted_unknown = {c: _count_total(result_df[f"unknown_{c}"]) for c in weighted_criteria}
+    weighted_units = {
+        c: int((result_df[f"unknown_{c}"].fillna(0) > 0).sum()) for c in weighted_criteria
+    }
     eligible = int(result_df["eligible_buildings"].fillna(0).sum()) if "eligible_buildings" in result_df else 0
-    return {
-        "outcome": PARTIAL if any(v > 0 for v in unknown.values()) else COMPLETE,
+    is_partial = any(v > 0 for v in unknown.values()) or any(v > 0 for v in weighted_unknown.values())
+    out = {
+        "outcome": PARTIAL if is_partial else COMPLETE,
         "eligible_buildings": eligible,
         "units": int(len(result_df)),
         "unknown": unknown,
         "units_with_unknowns": units,
     }
+    if weighted_unknown:
+        out["weighted_unknown"] = weighted_unknown
+        out["weighted_units_with_unknowns"] = weighted_units
+    return out
 
 
 def write_run_outcome(path: Path, result_df: pd.DataFrame, provenance: dict | None = None) -> dict:
@@ -1550,13 +1613,21 @@ def write_run_outcome(path: Path, result_df: pd.DataFrame, provenance: dict | No
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(outcome, indent=2, sort_keys=True))
     if outcome["outcome"] == PARTIAL:
-        worst = max(outcome["unknown"], key=lambda c: outcome["unknown"][c])
-        logger.warning(
-            f"Merge completed with unmeasured buildings — {path.name} records the detail. "
-            f"Worst criterion {worst}: {outcome['unknown'][worst]} of {outcome['eligible_buildings']} "
-            f"buildings unknown, across {outcome['units_with_unknowns'][worst]} of {outcome['units']} units. "
-            "Percentages in the merged table are over evaluated buildings, not eligible ones."
-        )
+        if outcome["unknown"]:
+            worst = max(outcome["unknown"], key=lambda c: outcome["unknown"][c])
+            logger.warning(
+                f"Merge completed with unmeasured buildings — {path.name} records the detail. "
+                f"Worst criterion {worst}: {outcome['unknown'][worst]} of {outcome['eligible_buildings']} "
+                f"buildings unknown, across {outcome['units_with_unknowns'][worst]} of {outcome['units']} units. "
+                "Percentages in the merged table are over evaluated buildings, not eligible ones."
+            )
+        elif outcome.get("weighted_unknown"):
+            worst = max(outcome["weighted_unknown"], key=lambda c: outcome["weighted_unknown"][c])
+            logger.warning(
+                f"Merge completed with unmeasured weighted units — {path.name} records the detail. "
+                f"Worst criterion {worst}: {outcome['weighted_unknown'][worst]} unknown across "
+                f"{outcome['weighted_units_with_unknowns'][worst]} of {outcome['units']} units."
+            )
     return outcome
 
 

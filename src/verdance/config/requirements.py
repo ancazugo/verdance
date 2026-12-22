@@ -19,12 +19,11 @@ CANOPY_SOURCES = ("chm_tiles_dir", "meta_chm", "canopy_height_ee_path", "trees_d
 
 _GROUPS: dict[str, tuple[str, ...]] = {
     "canopy": CANOPY_SOURCES,
-    "canopy_raster": CANOPY_SOURCES[:-1],  # Trees segments a raster; crowns are its output, not its input
     "trees": ("trees_dir",),
 }
 
 PROCESS_INPUTS: dict[str, tuple[str, ...]] = {
-    "Trees": ("census_boundaries", "canopy_raster"),
+    "Trees": ("census_boundaries", "trees_dir"),
     "Heights": ("census_boundaries", "buildings"),
     "T3": ("census_boundaries", "buildings", "trees"),
     "T30": ("census_boundaries", "canopy"),
@@ -32,10 +31,10 @@ PROCESS_INPUTS: dict[str, tuple[str, ...]] = {
     "T300": ("census_boundaries", "buildings", "parks_sites", "parks_access", "roads"),
     "Tree_count": ("census_boundaries", "trees"),
     "Visibility": ("census_boundaries", "buildings", "trees"),
-    "Spectral": ("census_boundaries",),
+    "Spectral": ("census_boundaries", "gee_boundaries_asset"),
     "Merge": ("census_boundaries", "buildings"),
 }
-"""Per process, the `data` keys it reads. A key naming a group in `_GROUPS` is
+"""Per process, the config keys it reads. A key naming a group in `_GROUPS` is
 satisfied by any one of that group's keys."""
 
 
@@ -45,7 +44,7 @@ def needs_buildings(process: str) -> bool:
 
 
 def missing_inputs(cfg: VerdanceConfig, process: str) -> list[str]:
-    """The `data` keys `process` needs and the config does not set, in words.
+    """The inputs `process` needs and the config does not set, in words.
 
     Returns an empty list for an unknown process rather than inventing a
     requirement for it: a new module's inputs are declared above, deliberately,
@@ -58,8 +57,18 @@ def missing_inputs(cfg: VerdanceConfig, process: str) -> list[str]:
                 alternatives = " or ".join(f"data.{alt}" for alt in _GROUPS[key])
                 missing.append(f"{alternatives} (a canopy source for {process})" if "canopy" in key
                                else f"{alternatives} (needed by {process})")
+        elif key == "gee_boundaries_asset":
+            if not cfg.gee_boundaries_asset:
+                missing.append(f"gee_boundaries_asset (needed by {process})")
         elif not getattr(cfg.data, key, None):
             missing.append(f"data.{key} (needed by {process})")
+
+    if process == "Trees":
+        # Trees segments local CHM tiles or Meta CHM (v1 by default even when
+        # data.meta_chm is unset); it never reads canopy_height_ee_path.
+        src = cfg.tree_segmentation.source
+        if src == "chm_tiles" and not cfg.data.chm_tiles_dir:
+            missing.append("data.chm_tiles_dir (needed when tree_segmentation.source is 'chm_tiles')")
     return missing
 
 

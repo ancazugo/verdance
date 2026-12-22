@@ -127,8 +127,10 @@ def process_geo_code_raster(
     params: VisibilityParams, output_dir: Path, overwrite: bool = True,
 ) -> pd.DataFrame | None:
     """Visible trees per building of one geo_code -> Visibility_<geo_code>_<buffer>m.csv."""
+    from ...utils.manifest import _code_str
+
     start = time.time()
-    out_path = Path(output_dir) / f"Visibility_{geo_code}_{int(params.buffer)}m.csv"
+    out_path = Path(output_dir) / f"Visibility_{_code_str(geo_code)}_{int(params.buffer)}m.csv"
     if out_path.exists() and not overwrite:
         return pd.read_csv(out_path)
     try:

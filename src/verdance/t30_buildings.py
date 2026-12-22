@@ -26,6 +26,7 @@ from .utils.canopy import (
     split_by_height,
     with_coverage_bounds,
 )
+from .utils.manifest import _code_str
 from .utils.data_processing import (
     get_geometries,
     filter_buffer_geometries,
@@ -289,6 +290,7 @@ def get_canopy_cover_buildings_vector(
 
     crowns = crown_geometries(trees_clean)
     unknown_crowns = crown_geometries(heightless)
+
     if crowns.empty and unknown_crowns.empty:
         result_df["tree_pixels"] = 0.0
         result_df["canopy_area_m2"] = 0.0
@@ -296,7 +298,7 @@ def get_canopy_cover_buildings_vector(
         result_df["canopy_unknown_m2"] = 0.0
         result_df["eligible_area_m2"] = result_df["_area"].round(3)
         result_df["total_pixels"] = result_df["_area"].round()
-        result_df["canopy_cover"] = 0.0
+        result_df["canopy_cover"] = np.where(result_df["observed_area_m2"] > 0, 0.0, np.nan)
         return with_coverage_bounds(result_df)[RESULT_COLUMNS]
 
     def _clipped_union_area(subset: gpd.GeoDataFrame, column: str) -> pd.DataFrame:
@@ -305,17 +307,39 @@ def get_canopy_cover_buildings_vector(
             return pd.DataFrame({"building_id": result_df["building_id"].iloc[:0], column: pd.Series(dtype=float)})
         view = f"t30b_crowns_{column}_{sfx}"
         sedona.createDataFrame(subset[["geometry"]]).createOrReplaceTempView(view)
-        return sedona.sql(f"""
-            SELECT b.building_id,
-                   ST_Area(ST_Intersection(FIRST(b.geometry), ST_Union_Aggr(t.geometry))) AS {column}
-            FROM buildings_buffers_{sfx} b
-            JOIN {view} t ON ST_Intersects(b.geometry, t.geometry)
-            GROUP BY b.building_id
-        """).toPandas()
+        try:
+            return sedona.sql(f"""
+                SELECT b.building_id,
+                       ST_Area(ST_Intersection(FIRST(b.geometry), ST_Union_Aggr(t.geometry))) AS {column}
+                FROM buildings_buffers_{sfx} b
+                JOIN {view} t ON ST_Intersects(b.geometry, t.geometry)
+                GROUP BY b.building_id
+            """).toPandas()
+        finally:
+            sedona.catalog.dropTempView(view)
 
     result_df = result_df.merge(_clipped_union_area(crowns, "canopy_area_m2"), on="building_id", how="left")
     modelled = crowns[crowns["crown_modelled"].astype(bool)]
     result_df = result_df.merge(_clipped_union_area(modelled, "canopy_modelled_m2"), on="building_id", how="left")
+
+    # Any mapped canopy inside the buffer that overhangs or lies outside the
+    # declared survey_extent is ground we know has canopy — add it to
+    # observed_area_m2 (capped at buffer area) so canopy_cover never exceeds
+    # 100 % and overhanging crowns are not double-counted as unobserved.
+    if survey_extent is not None and not survey_extent.empty and not crowns.empty:
+        import shapely
+
+        ext = survey_extent.to_crs(trees_gdf.crs) if survey_extent.crs and trees_gdf.crs else survey_extent
+        survey_geom = shapely.union_all(ext.geometry.values)
+        if survey_geom is not None and not survey_geom.is_empty:
+            diff_geoms = shapely.difference(crowns.geometry.values, survey_geom)
+            keep = (~shapely.is_missing(diff_geoms)) & (~shapely.is_empty(diff_geoms))
+            overhang = crowns.assign(geometry=diff_geoms).loc[keep]
+            if not overhang.empty:
+                result_df = result_df.merge(_clipped_union_area(overhang, "_overhang_m2"), on="building_id", how="left")
+                result_df["observed_area_m2"] = (
+                    result_df["observed_area_m2"] + result_df["_overhang_m2"].fillna(0.0)
+                ).clip(upper=result_df["_area"]).round(3)
 
     result_df["canopy_area_m2"] = result_df["canopy_area_m2"].fillna(0.0)
     if unknown_crowns.empty:
@@ -365,7 +389,7 @@ def process_geo_code(
     start_time = time.time()
     logger.info(f"T30_buildings: processing {geo_code} with buffer {buffer}m")
 
-    out_path = output_dir / f"T30_buildings_{geo_code}_{buffer}m.csv"
+    out_path = output_dir / f"T30_buildings_{_code_str(geo_code)}_{buffer}m.csv"
 
     if out_path.exists() and not overwrite:
         return pd.read_csv(out_path)
@@ -413,7 +437,7 @@ def process_geo_code(
             from .utils.cache import cache_dir_for
             chm_paths = resolve_overlap(
                 chm_paths, cfg.data.chm_overlap,
-                cache_dir_for(cfg) / "composite" / f"T30_buildings_{geo_code}_b{buffer}m",
+                cache_dir_for(cfg) / "composite" / f"T30_buildings_{_code_str(geo_code)}_b{buffer}m",
                 bounds=tuple(search_gdf.total_bounds),
                 nodata=cfg.data.canopy_nodata,
             )

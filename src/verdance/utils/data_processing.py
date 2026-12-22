@@ -88,7 +88,14 @@ def rename_tree_columns(gdf: gpd.GeoDataFrame, cfg) -> gpd.GeoDataFrame:
         col.tree_area_col: "tree_area",
         col.tree_id_col: "tree_id",
     }
-    return gdf.rename(columns={k: v for k, v in mapping.items() if k in gdf.columns})
+    renames = {k: v for k, v in mapping.items() if k and k in gdf.columns and k != v}
+    if not renames:
+        return gdf
+    collisions = [v for v in renames.values() if v in gdf.columns and v not in renames]
+    if collisions:
+        logger.warning(f"Dropping pre-existing tree column(s) {collisions} that collide with rename targets {renames}")
+        gdf = gdf.drop(columns=collisions)
+    return gdf.rename(columns=renames)
 
 
 def tree_file_layers(path: Path) -> list[str]:
@@ -196,19 +203,49 @@ def load_trees_gdf(
     elif not trees_dir.exists():
         raise FileNotFoundError(f"Tree path does not exist: {trees_dir}")
     else:
-        paths = find_overlapping_files(geo_boundary_gdf, trees_dir, pattern="*.gpkg")
-        paths += find_overlapping_files(geo_boundary_gdf, trees_dir, pattern="*.parquet")
-        paths += find_overlapping_files(geo_boundary_gdf, trees_dir, pattern="*.geoparquet")
+        import math
+
+        layer = cfg.columns.tree_layer
+        fallback_crs = cfg.data.trees_crs
+        paths = find_overlapping_files(
+            geo_boundary_gdf, trees_dir, pattern="*.gpkg", layer=layer, fallback_crs=fallback_crs
+        )
+        paths += find_overlapping_files(
+            geo_boundary_gdf, trees_dir, pattern="*.parquet", layer=layer, fallback_crs=fallback_crs
+        )
+        paths += find_overlapping_files(
+            geo_boundary_gdf, trees_dir, pattern="*.geoparquet", layer=layer, fallback_crs=fallback_crs
+        )
         logger.debug(f"Found {len(paths)} tree vector files")
         if not paths:
-            raise FileNotFoundError(f"No tree .gpkg/.parquet files in {trees_dir} overlap the boundary")
-        norm_parts = []
-        for path in paths:
-            g = _with_tree_crs(read_tree_file(path, cfg), cfg, path)
-            if g.geometry.name != "geometry":
-                g = g.rename_geometry("geometry")
-            norm_parts.append(g)
-        trees_gdf = gpd.GeoDataFrame(pd.concat(norm_parts, ignore_index=True), geometry="geometry", crs=cfg.crs)
+            # A treeless region segmented by `-p Trees` writes a valid 0-row parquet
+            # whose bbox is NaN and is skipped by `find_overlapping_files`. If the
+            # directory holds any 0-row tree file, return that empty frame rather
+            # than failing the region with FileNotFoundError.
+            all_files = sorted(
+                p for pat in ("*.gpkg", "*.parquet", "*.geoparquet") for p in trees_dir.glob(pat)
+            )
+            empty_template = None
+            for p in all_files:
+                try:
+                    bbox, _ = _vector_bounds_and_crs(p, layer=layer)
+                    if all(math.isnan(v) for v in bbox):
+                        empty_template = _with_tree_crs(read_tree_file(p, cfg), cfg, p)
+                        break
+                except Exception:
+                    continue
+            if empty_template is not None:
+                trees_gdf = empty_template
+            else:
+                raise FileNotFoundError(f"No tree .gpkg/.parquet files in {trees_dir} overlap the boundary")
+        else:
+            norm_parts = []
+            for path in paths:
+                g = _with_tree_crs(read_tree_file(path, cfg), cfg, path)
+                if g.geometry.name != "geometry":
+                    g = g.rename_geometry("geometry")
+                norm_parts.append(g)
+            trees_gdf = gpd.GeoDataFrame(pd.concat(norm_parts, ignore_index=True), geometry="geometry", crs=cfg.crs)
 
     if trees_gdf.geometry.name != "geometry":
         trees_gdf = trees_gdf.rename_geometry("geometry")
@@ -216,7 +253,9 @@ def load_trees_gdf(
     return trees_gdf if trees_gdf.crs is not None else trees_gdf.set_crs(cfg.crs)
 
 
-def _vector_bounds_and_crs(path: Path) -> tuple[tuple[float, float, float, float], object | None]:
+def _vector_bounds_and_crs(
+    path: Path, layer: str | None = None
+) -> tuple[tuple[float, float, float, float], object | None]:
     """File 2D extent and CRS without reading features: GeoParquet metadata or pyogrio.read_info."""
     if path.suffix.lower() in (".parquet", ".geoparquet"):
         import json
@@ -226,7 +265,9 @@ def _vector_bounds_and_crs(path: Path) -> tuple[tuple[float, float, float, float
         if b"geo" in meta:
             geo = json.loads(meta[b"geo"])
             col_meta = geo["columns"][geo["primary_column"]]
-            crs = col_meta.get("crs") or "EPSG:4326"
+            # GeoParquet spec: omitted "crs" defaults to OGC:CRS84 (EPSG:4326),
+            # whereas an explicit `"crs": null` means unknown/missing CRS (None).
+            crs = col_meta["crs"] if "crs" in col_meta else "EPSG:4326"
             bbox = col_meta.get("bbox")
             if bbox:
                 if len(bbox) == 6:
@@ -237,20 +278,30 @@ def _vector_bounds_and_crs(path: Path) -> tuple[tuple[float, float, float, float
 
     import pyogrio
 
-    info = pyogrio.read_info(path, force_total_bounds=True)
+    layers = tree_file_layers(path)
+    read_layer = layer if (layer and layer in layers) else (layers[0] if layers else None)
+    read_kwargs = {"layer": read_layer} if read_layer else {}
+    info = pyogrio.read_info(path, force_total_bounds=True, **read_kwargs)
     bounds = info.get("total_bounds")
     if bounds is not None and len(bounds) >= 4:
         return (float(bounds[0]), float(bounds[1]), float(bounds[2]), float(bounds[3])), info.get("crs")
-    gdf = gpd.read_file(path)
+    gdf = gpd.read_file(path, **read_kwargs)
     return tuple(gdf.total_bounds), gdf.crs
 
 
-def _vector_bounds(path: Path) -> tuple:
+def _vector_bounds(path: Path, layer: str | None = None) -> tuple:
     """File extent without reading features: GeoParquet bbox metadata, or the OGR layer extent."""
-    return _vector_bounds_and_crs(path)[0]
+    return _vector_bounds_and_crs(path, layer=layer)[0]
 
 
-def find_overlapping_files(boundary_gdf: gpd.GeoDataFrame, files_dir: Path, pattern: str = "*.gpkg") -> list[Path]:
+def find_overlapping_files(
+    boundary_gdf: gpd.GeoDataFrame,
+    files_dir: Path,
+    pattern: str = "*.gpkg",
+    *,
+    layer: str | None = None,
+    fallback_crs: str | None = None,
+) -> list[Path]:
     """
     Returns paths from files_dir whose bounding box intersects boundary_gdf.
     Uses file extent metadata and transforms bounds to boundary_gdf.crs when
@@ -274,12 +325,13 @@ def find_overlapping_files(boundary_gdf: gpd.GeoDataFrame, files_dir: Path, patt
     hits: list[Path] = []
     for p in files:
         try:
-            bbox, file_crs = _vector_bounds_and_crs(p)
+            bbox, file_crs = _vector_bounds_and_crs(p, layer=layer)
             if any(math.isnan(v) for v in bbox):
                 continue
             minx, miny, maxx, maxy = bbox
-            if target_crs is not None and file_crs is not None:
-                src_crs = CRS.from_user_input(file_crs)
+            effective_crs = file_crs if file_crs is not None else fallback_crs
+            if target_crs is not None and effective_crs is not None:
+                src_crs = CRS.from_user_input(effective_crs)
                 if src_crs != target_crs:
                     minx, miny, maxx, maxy = Transformer.from_crs(
                         src_crs, target_crs, always_xy=True

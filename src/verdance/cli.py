@@ -236,9 +236,11 @@ def run(
         # publish a half-measured city opt in; the rest read merge_outcome.json.
         if fail_on_partial:
             from .merge import PARTIAL, run_outcome
+            from .pipeline import unit_output_name
 
             if run_outcome(result)["outcome"] == PARTIAL:
-                logger.error("Merge was partial and --fail_on_partial is set; see database/merge_outcome.json")
+                outcome_name = f"{unit_output_name('merge_outcome', dggs, dggs_resolution)}.json"
+                logger.error(f"Merge was partial and --fail_on_partial is set; see database/{outcome_name}")
                 raise typer.Exit(2)
         return
 
@@ -247,13 +249,14 @@ def run(
         return
 
     if process == "Heights":
-        _run_heights(cfg, overwrite)
+        _run_heights(cfg, overwrite, rebuild_cache=rebuild_cache)
         return
 
     if process == "Visibility" and vis_engine == "raster":
         _run_visibility_raster(
             cfg, geo_level or geo_levels[0], sub_geo_level or geo_levels[-1], geo_code,
             buffer, tree_area, tree_height, dggs, dggs_resolution, n_workers if parallel else None, overwrite,
+            rebuild_cache=rebuild_cache,
         )
         return
 
@@ -313,6 +316,7 @@ def run(
             dirs["spectral"], "Spectral", codes, succeeded, failed, cfg=cfg, duration_s=time.time() - start,
             extra={
                 "geo_level": spectral_geo_level, "sub_geo_level": sub_geo_level or geo_levels[-1],
+                "inputs_key": provenance.inputs_key(cfg),
                 # The sensor, the windows and the compositing method, so a
                 # published index can say what it was measured from (plan item 9).
                 "params": provenance.module_params(cfg, "Spectral", {
@@ -424,14 +428,16 @@ def run(
     logger.info(f"{process} completed: {len(succeeded)}/{len(codes)} regions")
 
 
-def _run_heights(cfg, overwrite: bool) -> None:
+def _run_heights(cfg, overwrite: bool, rebuild_cache: bool = False) -> None:
     """Attach a height to every building from the heights.sources chain (no Spark needed)."""
     from .heights.enrich import build_building_heights
-    from .pipeline import _setup_parquet_files, ensure_context_buildings, setup_output_dirs
+    from .pipeline import _setup_parquet_files, check_input_cache, ensure_context_buildings, setup_output_dirs
 
     db_dir = setup_output_dirs(cfg)["database"]
     if not (db_dir / "buildings.parquet").exists():
         _setup_parquet_files(cfg, db_dir)
+    else:
+        check_input_cache(cfg, db_dir, rebuild=rebuild_cache)
     ensure_context_buildings(cfg)
     build_building_heights(cfg, overwrite=overwrite)
 
@@ -439,6 +445,7 @@ def _run_heights(cfg, overwrite: bool) -> None:
 def _run_visibility_raster(
     cfg, geo_level: str, sub_geo_level: str, geo_code: str | None, buffer: int, tree_area: int, tree_height: int,
     dggs: str | None, dggs_resolution: int | None, n_threads: int | None, overwrite: bool,
+    rebuild_cache: bool = False,
 ) -> None:
     """Visibility with the raster engine: geo codes in turn, each ray-cast on n_threads threads (no Spark
     unless a DGGS overlay has to be built)."""
@@ -450,7 +457,13 @@ def _run_visibility_raster(
     from .optional.visibility.inputs import VisibilityInputs
     from .optional.visibility.params import VisibilityParams
     from .optional.visibility.raster_engine import process_geo_code_raster
-    from .pipeline import _setup_parquet_files, build_buildings_overlay, ensure_dggs_files, setup_output_dirs
+    from .pipeline import (
+        _setup_parquet_files,
+        build_buildings_overlay,
+        check_input_cache,
+        ensure_dggs_files,
+        setup_output_dirs,
+    )
 
     if not cfg.data.trees_dir:
         raise typer.BadParameter("Visibility needs data.trees_dir (tree crowns with heights)")
@@ -458,6 +471,8 @@ def _run_visibility_raster(
     db_dir = dirs["database"]
     if not (db_dir / "buildings.parquet").exists():
         _setup_parquet_files(cfg, db_dir)
+    else:
+        check_input_cache(cfg, db_dir, rebuild=rebuild_cache)
     boundaries_path, overlay_path = db_dir / "census_boundaries.parquet", db_dir / "census_buildings_overlay.parquet"
     if dggs is not None:
         from .utils.sedona_config import get_spark
@@ -483,7 +498,16 @@ def _run_visibility_raster(
     write_run_manifest(
         dirs["visibility"], "Visibility", codes, succeeded, failed,
         cfg=cfg, duration_s=time.time() - start,
-        extra={"geo_level": geo_level, "sub_geo_level": sub_geo_level, "buffer": buffer, "engine": "raster"},
+        extra={
+            "geo_level": geo_level,
+            "sub_geo_level": sub_geo_level,
+            "buffer": buffer,
+            "engine": "raster",
+            "inputs_key": provenance.inputs_key(cfg),
+            "params": provenance.module_params(cfg, "Visibility", {
+                "buffer": buffer, "tree_area": tree_area, "tree_height": tree_height,
+            }),
+        },
         merge_existing=(geo_code is not None),
     )
 
@@ -823,14 +847,17 @@ def assess(
     from .merge import local_target_record
     from .pipeline import WEIGHT_COLUMN
 
-    frame = _published_table(cfg, table)
+    table_path = Path(table) if table else Path(cfg.output.base_dir) / "database" / "T3_30_300_buildings.parquet"
+    frame = _published_table(cfg, table, id_column=id_column)
+    if table is None and id_column == "building_id" and id_column in frame.columns:
+        frame = _enrich_assessment_settings(frame, Path(cfg.output.base_dir) / "database")
     design = None
     if protocol is not None:
         design, _ = read_protocol(protocol)
     sample = frame.iloc[:0].copy()
     if reference is not None:
         observations = (
-            pd.read_parquet(reference) if reference.suffix == ".parquet"
+            pd.read_parquet(reference) if reference.suffix.lower() in (".parquet", ".geoparquet")
             else pd.read_csv(reference, dtype={id_column: "string"})
         )
         if id_column not in observations.columns:
@@ -849,7 +876,7 @@ def assess(
     report = assess_run(
         frame, sample, design=design, id_column=id_column, city_column=city_column,
         weight_col=WEIGHT_COLUMN if cfg.weights.column else None,
-        value_columns=_assessment_value_columns(frame.columns),
+        value_columns=_assessment_value_columns(frame.columns, table_path),
         rule=EvidenceRule(min_examined=min_examined, max_half_width=max_half_width / 100),
         local_target=local_target_record(cfg),
     )
@@ -871,7 +898,7 @@ def assess(
     typer.echo(f"Report: {paths['markdown']}")
 
 
-def _published_table(cfg, table: Optional[Path]):
+def _published_table(cfg, table: Optional[Path], *, id_column: str = "building_id"):
     """The run's published per-building table, or whichever table was named."""
     import pandas as pd
 
@@ -879,19 +906,95 @@ def _published_table(cfg, table: Optional[Path]):
     if not path.exists():
         typer.echo(f"Error: no published table at {path} — run Merge first, or pass --table", err=True)
         raise typer.Exit(1)
-    return pd.read_parquet(path) if path.suffix == ".parquet" else pd.read_csv(path)
+    if path.suffix.lower() in (".parquet", ".geoparquet"):
+        return pd.read_parquet(path)
+    return pd.read_csv(path, dtype={id_column: "string"})
 
 
-def _assessment_value_columns(columns) -> dict[str, str]:
-    """Which published column holds each criterion's own measurement, for the error table."""
+def _enrich_assessment_settings(frame, db_dir: Path):
+    """Attach sibling module measurement columns from `database/` for multi-setting sensitivity.
+
+    `T3_30_300_buildings.parquet` carries only the single setting chosen for the
+    rule (one distance metric, one canopy source, one T3 buffer), whereas Merge
+    consolidates every available buffer/distance/visibility/building-canopy
+    parquet beside it. Joining those missing measurement columns lets
+    `verdance assess` measure the true span across every setting the run
+    produced.
+    """
+    import re
+    import pandas as pd
+
+    out = frame.copy()
+    out["building_id"] = out["building_id"].astype("string")
+
+    def _left_join(path: Path, rename: dict[str, str] | None = None, want: tuple[str, ...] | None = None) -> None:
+        nonlocal out
+        if not path.exists():
+            return
+        try:
+            other = pd.read_parquet(path)
+        except Exception:
+            return
+        if "building_id" not in other.columns:
+            return
+        if rename:
+            other = other.rename(columns={k: v for k, v in rename.items() if k in other.columns})
+        cols = [
+            c for c in other.columns
+            if c != "building_id" and c not in out.columns and (want is None or c in want)
+        ]
+        if not cols:
+            return
+        other = other[["building_id", *cols]].assign(building_id=other["building_id"].astype("string"))
+        other = other.drop_duplicates(subset=["building_id"])
+        out = out.merge(other, on="building_id", how="left")
+
+    _left_join(db_dir / "T300.parquet", want=("distance_euclidean", "distance_manhattan"))
+    for p in sorted(db_dir.glob("T3_*m.parquet")):
+        m = re.fullmatch(r"T3_(\d+)m\.parquet", p.name)
+        if m:
+            _left_join(p, want=(f"tree_count_{m.group(1)}m",))
+    for p in sorted(db_dir.glob("T30_buildings_*m.parquet")):
+        m = re.fullmatch(r"T30_buildings_(\d+)m\.parquet", p.name)
+        if m:
+            b = m.group(1)
+            _left_join(p, rename={"canopy_cover": f"building_canopy_cover_{b}m"}, want=(f"building_canopy_cover_{b}m",))
+    for p in sorted(db_dir.glob("Visibility_*m.parquet")):
+        m = re.fullmatch(r"Visibility_(\d+)m\.parquet", p.name)
+        if m:
+            b = m.group(1)
+            _left_join(
+                p,
+                rename={"visible_trees": f"visible_trees_{b}m", "visible_trees_ground": f"visible_trees_ground_{b}m"},
+                want=(f"visible_trees_{b}m", f"visible_trees_ground_{b}m"),
+            )
+    return out
+
+
+def _assessment_value_columns(columns, table_path: Path | None = None) -> dict[str, str]:
+    """Which published column holds each criterion's own measurement, for the error table.
+
+    Reads `verdance_rule` metadata from the parquet first so the measurement
+    error table matches the exact columns `meets_3`/`meets_30`/`meets_300` were
+    evaluated against, falling back to `available_settings` only when metadata
+    is absent (e.g. a CSV table).
+    """
     from .assess.sensitivity import available_settings
+    from .merge import read_rule_metadata
+
+    col_set = set(columns)
+    chosen: dict[str, str] = {}
+    if table_path is not None and table_path.exists() and table_path.suffix.lower() in (".parquet", ".geoparquet"):
+        meta = read_rule_metadata(table_path) or {}
+        for meta_key, flag in (("t3_col", "meets_3"), ("t30_col", "meets_30"), ("distance_col", "meets_300")):
+            col = meta.get(meta_key)
+            if col and col in col_set:
+                chosen[flag] = col
 
     settings = available_settings(columns)
-    chosen = {}
     for criterion, flag in (("3", "meets_3"), ("30", "meets_30"), ("300", "meets_300")):
-        options = settings.get(criterion)
-        if options:
-            chosen[flag] = next(iter(options.values()))
+        if flag not in chosen and settings.get(criterion):
+            chosen[flag] = next(iter(settings[criterion].values()))
     return chosen
 
 

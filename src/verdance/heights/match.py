@@ -141,9 +141,15 @@ def zonal_heights(
                     win = win.intersection(full)
                 except rasterio.errors.WindowError:
                     continue  # footprints entirely outside the raster
-                values = src.read(1, window=win, masked=False).astype(np.float64)
+                raw = src.read(1, window=win, masked=False)
+                nd_mask = None
                 if nodata is not None and not np.isnan(nodata):
-                    values[values == nodata] = np.nan
+                    # Compare in the band's native dtype before widening to float64 so
+                    # float32 nodata values (e.g. -3.4028235e+38 or -9999.9) match exactly.
+                    nd_mask = raw == np.asarray(nodata, dtype=raw.dtype)
+                values = raw.astype(np.float64)
+                if nd_mask is not None:
+                    values[nd_mask] = np.nan
                 wt = rasterio.windows.transform(win, transform)
                 shape = values.shape
                 h, q = _zonal_block(geoms[idx], values, wt, shape, stat, all_touched=False)

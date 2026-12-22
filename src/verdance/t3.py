@@ -25,6 +25,7 @@ from .utils.data_processing import (
     drop_geo_views,
     write_csv_atomic,
 )
+from .utils.manifest import _code_str
 from .utils.sedona_rdd import create_spatial_rdds, count_trees_rdd
 
 
@@ -152,7 +153,7 @@ def process_geo_code(
     start_time = time.time()
     logger.info(f"T3: processing {geo_code} with buffer {buffer}m")
 
-    out_path = output_dir / f"T3_{geo_code}_{buffer}m.csv"
+    out_path = output_dir / f"T3_{_code_str(geo_code)}_{buffer}m.csv"
 
     if out_path.exists() and not overwrite:
         return pd.read_csv(out_path)

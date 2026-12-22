@@ -37,7 +37,13 @@ def dem_layers(cfg: VerdanceConfig, bounds: tuple) -> list[Path]:
         return []
     key = source.strip().lower()
     if key in DEM_SOURCES:
-        return _gee_dem(cfg, key, bounds)
+        paths = _gee_dem(cfg, key, bounds)
+        if not paths:
+            raise FileNotFoundError(
+                f"terrain.source={source!r} returned no DEM coverage for bounds {bounds} — "
+                "refusing to fall back silently to flat ground (set terrain.source: null for flat ground)"
+            )
+        return paths
     path = Path(source)
     if path.is_dir():
         all_paths = sorted(p for p in path.rglob("*") if p.is_file() and p.suffix.lower() in _DEM_SUFFIXES)
@@ -56,6 +62,11 @@ def dem_layers(cfg: VerdanceConfig, bounds: tuple) -> list[Path]:
                     paths.append(p)
             except Exception:
                 continue
+        if not paths:
+            raise FileNotFoundError(
+                f"No DEM rasters in {path} overlap bounds {bounds} — refusing to fall back silently to "
+                "flat ground (check DEM CRS/extent or set terrain.source: null for flat ground)"
+            )
         return paths
     if path.exists():
         return [path]
@@ -92,7 +103,12 @@ def _gee_dem(cfg: VerdanceConfig, source: str, bounds: tuple) -> list[Path]:
         if is_collection:
             region = ee.Geometry.Rectangle(list(b4326), proj="EPSG:4326", geodesic=False)
             col = ee.ImageCollection(asset).filterBounds(region).select(band)
-            img = col.mosaic().setDefaultProjection(col.first().projection())
+            first = col.first()
+            if first is None or (hasattr(col, "size") and col.size().getInfo() == 0):
+                raise FileNotFoundError(
+                    f"GEE terrain source {source!r} ({asset}) has no DEM tiles covering {b4326}"
+                )
+            img = col.mosaic().setDefaultProjection(first.projection())
         else:
             img = ee.Image(asset).select(band)
         return img.resample("bilinear").rename(band)

@@ -78,8 +78,12 @@ def tag(payload: dict) -> str:
 
 def tiles_with_footprints(buildings: gpd.GeoDataFrame, res: float, tile_px: int = TILE_PX) -> list[tuple[int, int]]:
     """(row, col) of the tile_px*res grid tiles (aligned to multiples of the tile side) touched by footprints."""
+    geoms = buildings.geometry.to_numpy()
+    valid = (~shapely.is_missing(geoms)) & (~shapely.is_empty(geoms))
+    if not valid.any():
+        return []
     side = res * tile_px
-    b = shapely.bounds(buildings.geometry.values)
+    b = shapely.bounds(geoms[valid])
     tiles = set()
     for c0, c1, r0, r1 in zip(
         np.floor(b[:, 0] / side).astype(int), np.floor(b[:, 2] / side).astype(int),
