@@ -2,9 +2,10 @@
 
 ## Current state
 
-- **0.5.0 is prepared, not released.** PR #33 (`fix/pre-0.5.0-wrong-numbers`) is merged on `upstream/master` (`a8e9a39`); PR #34 (`release-0.5.0`) is open against `master`. This consolidated branch (`fix/pre-0.5.0-review`, off `upstream/master`) resolves every critical (`C1`–`C17`), high (`H1`–`H29`), medium (`M1`–`M10`), and low (`L1`–`L7`) finding from the pre-0.5.0 review. Nothing is tagged; PyPI serves 0.4.0.
+- **0.5.0 is ready to release.** PR #33 (`fix/pre-0.5.0-wrong-numbers`) and PR #35 (`fix/pre-0.5.0-review`, resolving all `C1`–`C17`, `H1`–`H29`, `M1`–`M10`, and `L1`–`L7` review findings) are merged on `upstream/master` (`a4c7a03`). PR #34 (`release-0.5.0`) is rebased on `master` and ready to merge. Nothing is tagged; PyPI serves 0.4.0.
+- To release once PR #34 is merged: tag the merge commit `v0.5.0` and push the tag to `upstream` (`docs/development.md`). If that is not on 2026-12-22, update the date in `CITATION.cff` and `CHANGELOG.md` first.
 - All nine sections of the [review plan](docs/superpowers/plans/2026-11-28-global-3-30-300-review.md) are merged. Section 7's boxes stay open: the apparatus is built, the field observations are not collected.
-- Local checks on `fix/pre-0.5.0-review`: `pytest` 982 passed (0 Typer deprecation warnings), `ruff` clean, `mkdocs build --strict` clean.
+- Local checks on `release-0.5.0`: `pytest` 982 passed (0 Typer deprecation warnings), `ruff` clean, `mkdocs build --strict` clean.
 
 ## What's broken / watch out for
 
@@ -23,6 +24,6 @@
 
 ## Next steps
 
-1. Merge the PR for `fix/pre-0.5.0-review` into `sdgresearch/verdance:master`, then rebase/merge PR #34 (`release-0.5.0`) and tag `v0.5.0` on `upstream`.
+1. Merge PR #34 (`release-0.5.0`) into `sdgresearch/verdance:master`, then tag `v0.5.0` and push the tag to `upstream`.
 2. Run Cambridge end to end on 0.5.0 with one Overture layer and a Spectral run, which exercises both untested live paths and gives the first settings span for a real city.
 3. Bound T3 and Visibility for trees with no recorded height, as T30 now is, and plan item 7's field observations with `verdance sample`.
