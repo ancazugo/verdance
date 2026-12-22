@@ -174,6 +174,19 @@ def assess_criterion(
 
     hits = {name: row.get(PASS, 0) for name, row in counts.items()}
     examined = {name: sum(v for k, v in row.items() if k in (PASS, FAIL)) for name, row in counts.items()}
+    # When the run left some units unknown AND those units were actually sampled
+    # against ground truth, include the unknown stratum in overall and producer's
+    # accuracy: real passes the run left unknown are missed passes, and unknown
+    # units are not correctly classified.
+    if population.get(UNKNOWN, 0) > 0 and examined.get(UNKNOWN, 0) > 0:
+        acc_counts = {
+            **decided,
+            UNKNOWN: {ref: n for ref, n in counts.get(UNKNOWN, {}).items() if ref in (PASS, FAIL)},
+        }
+        acc_population = {**decided_population, UNKNOWN: population[UNKNOWN]}
+    else:
+        acc_counts = decided
+        acc_population = decided_population
     if stratum_population and stratum_col in sample.columns:
         s_hits: dict[str, int] = {}
         s_examined: dict[str, int] = {}
@@ -207,11 +220,11 @@ def assess_criterion(
         "true_fail": int(decided.get(FAIL, {}).get(FAIL, 0)),
         "unknown_predicted_examined": int(examined.get(UNKNOWN, 0)),
         "unobserved": int(sum(row.get(UNKNOWN, 0) for row in counts.values())),
-        "overall_accuracy": overall_accuracy(decided, decided_population, z).as_dict(),
+        "overall_accuracy": overall_accuracy(acc_counts, acc_population, z).as_dict(),
         "users_accuracy_pass": users_accuracy(
             decided.get(PASS, {}).get(PASS, 0), sampled.get(PASS, 0), z
         ).as_dict(),
-        "producers_accuracy_pass": producers_accuracy(decided, decided_population, PASS, z).as_dict(),
+        "producers_accuracy_pass": producers_accuracy(acc_counts, acc_population, PASS, z).as_dict(),
         "corrected_pass_rate": corrected.as_dict(),
         "published_pass_rate": _published_rate(population),
         "coverage": covered / total if total else float("nan"),

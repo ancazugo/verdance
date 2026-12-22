@@ -12,6 +12,7 @@ from pathlib import Path
 
 from collections import namedtuple
 
+import numpy as np
 import pandas as pd
 from loguru import logger
 from pyspark.sql.dataframe import DataFrame
@@ -329,9 +330,27 @@ def _sub_level_parent(sedona: SparkSession, table: str, geo_level: str, sub_geo_
     with a warning naming the table, because a silently halved canopy figure is
     worse than a noisy one.
     """
-    cols = {c.lower() for c in sedona.table(table).columns}
-    if geo_level.lower() in cols:
-        return f"t.{geo_level}", ""
+    cols_by_lower = {c.lower(): c for c in sedona.table(table).columns}
+    if geo_level.lower() in cols_by_lower:
+        return f"t.{cols_by_lower[geo_level.lower()]}", ""
+    # When a module ran at a coarser level (e.g. geo_levels[0]) than the merge
+    # (e.g. geo_levels[-2]), the table carries that coarser parent alongside
+    # sub_geo_level. Joining through `boundaries` on BOTH the recorded parent
+    # column(s) and sub_geo_level keeps duplicate child codes across parents
+    # separated instead of collapsing them.
+    if sedona.catalog.tableExists("boundaries"):
+        skip = {"geometry", "area", geo_level.lower(), sub_geo_level.lower()}
+        b_cols = [c for c in sedona.table("boundaries").columns if c.lower() not in skip]
+        shared = [(cols_by_lower[c.lower()], c) for c in b_cols if c.lower() in cols_by_lower]
+        if shared:
+            sel_cols = ", ".join(dict.fromkeys([*(b for _, b in shared), sub_geo_level, geo_level]))
+            on_clause = " AND ".join(
+                [*(f"t.{t_col} = b.{b_col}" for t_col, b_col in shared), f"t.{sub_geo_level} = b.{sub_geo_level}"]
+            )
+            return (
+                f"b.{geo_level}",
+                f"\n    LEFT JOIN (SELECT DISTINCT {sel_cols} FROM boundaries) b\n    ON {on_clause}\n    ",
+            )
     if (table, geo_level) not in _PARENT_KEY_WARNED:
         _PARENT_KEY_WARNED.add((table, geo_level))
         logger.warning(
@@ -859,6 +878,9 @@ def mark_partial_canopy(
     lo = pd.to_numeric(df[bounds[0]], errors="coerce")
     hi = pd.to_numeric(df[bounds[1]], errors="coerce")
     straddles = lo.notna() & hi.notna() & (lo < RULE_MIN_CANOPY) & (hi >= RULE_MIN_CANOPY)
+    # Never overwrite a failed region's status with `incomplete` (e.g. a stale
+    # CSV from an earlier run had straddling bounds while the latest run failed).
+    straddles &= df[status_col] != FAILED
     if not straddles.any():
         return df
 
@@ -1099,6 +1121,7 @@ def summarise_rule(
     weights = None
     if weight_col and weight_col in evaluated_df.columns:
         weights = pd.to_numeric(evaluated_df[weight_col], errors="coerce")
+        weights = weights.where(np.isfinite(weights) & (weights >= 0))
     weighted_cols: list[str] = []
 
     out = grouped.size().to_frame("eligible_buildings")
@@ -2391,6 +2414,7 @@ def process_data(
     )
     try:
         reject_duplicate_building_ids(sedona, [
+            *(["buildings"] if sedona.catalog.tableExists("buildings") else []),
             *(f"visibility_{b}m" for b in tables["visibility_buffers"]),
             *(f"t30_buildings_{b}m" for b in tables["t30_buildings_buffers"]),
         ])

@@ -75,6 +75,19 @@ def crown_geometries(trees_gdf: gpd.GeoDataFrame, area_col: str = "tree_area") -
 
     is_poly = trees_gdf.geometry.geom_type.isin(["Polygon", "MultiPolygon"])
     crowns = trees_gdf.loc[is_poly, ["geometry"]].copy()
+    if not crowns.empty:
+        invalid = ~shapely.is_valid(crowns.geometry.values)
+        if invalid.any():
+            repaired = shapely.make_valid(crowns.geometry.values)
+            cleaned = []
+            for g in repaired:
+                if g.geom_type in ("Polygon", "MultiPolygon"):
+                    cleaned.append(g)
+                else:
+                    polys = [p for p in shapely.get_parts(g) if p.geom_type in ("Polygon", "MultiPolygon")]
+                    cleaned.append(shapely.unary_union(polys) if polys else shapely.Polygon())
+            crowns["geometry"] = gpd.GeoSeries(cleaned, index=crowns.index, crs=trees_gdf.crs)
+            crowns = crowns[~crowns.geometry.is_empty].copy()
     crowns["crown_modelled"] = False
 
     points = trees_gdf.loc[~is_poly]
@@ -91,6 +104,9 @@ def crown_geometries(trees_gdf: gpd.GeoDataFrame, area_col: str = "tree_area") -
                 "and contribute no canopy — they cannot be given a crown"
             )
         discs = points.loc[usable, ["geometry"]].copy()
+        not_point = discs.geometry.geom_type != "Point"
+        if not_point.any():
+            discs.loc[not_point, "geometry"] = shapely.point_on_surface(discs.loc[not_point, "geometry"].values)
         discs["geometry"] = discs.geometry.buffer(
             _disc_radius(area[usable].to_numpy()), resolution=_CROWN_QUAD_SEGS
         )

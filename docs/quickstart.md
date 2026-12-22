@@ -86,6 +86,7 @@ The environment variables themselves are listed under
 
 !!! warning "Rebuild the cache after changing inputs"
 
-    The parquet cache under `database/` is built once from the inputs. **Delete
-    `<output.base_dir>/database/` after changing input files or column mappings** so it
-    is rebuilt.
+    The parquet cache under `database/` is built once from the inputs. Pass
+    `--rebuild_cache` on your next `verdance run` after changing input files or
+    column mappings so the input cache is rebuilt without deleting cached CHMs,
+    building heights, merged outputs, or `viz.duckdb`.

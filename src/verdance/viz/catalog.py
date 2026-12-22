@@ -142,6 +142,11 @@ class Catalog:
             paths += [u.boundaries] + ([u.overlay] if u.overlay else [])
         if self.trees:
             paths += self.trees.paths
+        # Include module manifests so re-runs changing query_method or failed/succeeded
+        # regions invalidate cached viz.duckdb stores.
+        for mod_dir in sorted(self.base_dir.iterdir()) if self.base_dir.is_dir() else []:
+            if mod_dir.is_dir():
+                paths += sorted(mod_dir.glob("_manifest*.json"))
         return sorted(set(paths))
 
 
@@ -399,8 +404,8 @@ def _building_sources(cfg: VerdanceConfig, base: Path, db: Path) -> list[Source]
     if heights is not None:
         sources.append(Source(str(heights), "parquet", BUILDING_KEY, {"building_height": "building_height"}, "Heights"))
 
-    rule = db / "T3_30_300_buildings.parquet"
-    if rule.exists():
+    rule = _rule_parquet(db)
+    if rule is not None:
         cols = _parquet_columns(rule)
         columns = {c: c for c in RULE_FLAGS if c in cols}
         # the unit canopy the rule's "30" used (T30_buildings canopy already has its own metric)
@@ -423,6 +428,20 @@ def _grid_suffixes(db: Path) -> list[str]:
         if m and m.group(1) in SYSTEM_NAMES:
             out.append(f"{m.group(1)}_{m.group(2)}")
     return out
+
+
+def _rule_parquet(db: Path) -> Path | None:
+    """Published per-building rule parquet: census merge if present, else the first DGGS merge."""
+    census_rule = db / "T3_30_300_buildings.parquet"
+    if census_rule.exists():
+        return census_rule
+    for g in _grid_suffixes(db):
+        grid_rule = db / f"T3_30_300_buildings_{g}.parquet"
+        if grid_rule.exists():
+            return grid_rule
+    for grid_rule in sorted(db.glob("T3_30_300_buildings_*.parquet")):
+        return grid_rule
+    return None
 
 
 def _unit_sources(base: Path, db: Path, census_levels: list[str] | None = None) -> list[Source]:
@@ -526,8 +545,8 @@ def _t3_metric(db: Path) -> str | None:
     """Which metric the run counted the rule's "3" by, from Merge's own record."""
     from ..merge import read_rule_metadata
 
-    rule = db / "T3_30_300_buildings.parquet"
-    meta = read_rule_metadata(rule) if rule.exists() else None
+    rule = _rule_parquet(db)
+    meta = read_rule_metadata(rule) if rule is not None else None
     return (meta or {}).get("t3_metric")
 
 
@@ -535,8 +554,8 @@ def _rule_gradients(db: Path) -> dict[str, str]:
     """Which metric each rule flag tests: Merge's verdance_rule metadata, else the columns beside the flags."""
     from ..merge import read_rule_metadata
 
-    rule = db / "T3_30_300_buildings.parquet"
-    if not rule.exists():
+    rule = _rule_parquet(db)
+    if rule is None:
         return {}
     cols = _parquet_columns(rule)
     out = {}

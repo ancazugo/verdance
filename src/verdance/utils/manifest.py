@@ -8,6 +8,7 @@ the config hash and timings, giving `--no-overwrite` resumes an auditable record
 of what actually completed.
 """
 
+from decimal import Decimal
 import errno
 import json
 import math
@@ -19,6 +20,7 @@ from datetime import datetime, timezone
 from hashlib import sha1
 from pathlib import Path
 
+import numpy as np
 from loguru import logger
 
 from .provenance import describe_differences
@@ -56,10 +58,19 @@ def _code_str(code) -> str:
     `dropna()` does not downcast — so a code arrives here as `1001.0` and a
     plain `str()` would write `"1001.0"`. Merge reads codes as strings
     (`"1001"`), so every lookup would miss and report a false unknown for a
-    region that ran perfectly. numpy's float64 subclasses float, so this
-    catches it too.
+    region that ran perfectly. Handles numpy floats (`float32`/`float64`),
+    `Decimal`, and `np.integer` uniformly.
     """
-    if isinstance(code, float) and code.is_integer():
+    if isinstance(code, (float, np.floating)):
+        f = float(code)
+        if math.isfinite(f) and f.is_integer():
+            return str(int(f))
+        return str(f)
+    if isinstance(code, Decimal):
+        if code.is_finite() and code == code.to_integral_value():
+            return str(int(code))
+        return format(code.normalize(), "f") if code.is_finite() else str(code)
+    if isinstance(code, np.integer):
         return str(int(code))
     return str(code)
 
@@ -75,7 +86,7 @@ def stale_regions(prev: dict, retried) -> list[str]:
     retried = {_code_str(c) for c in retried}
     out = []
     for code in prev.get("succeeded") or []:
-        if isinstance(code, bool) or not isinstance(code, (str, int, float)):
+        if isinstance(code, (bool, np.bool_)) or not isinstance(code, (str, int, float, np.integer, np.floating, Decimal)):
             continue
         text = _code_str(code)
         if text not in retried:

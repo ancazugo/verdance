@@ -77,8 +77,31 @@ def unit_table(layer_name: str) -> str:
 
 
 def fingerprint(catalog: Catalog, include_trees: bool) -> str:
-    """Hash of the inputs a store was built from, so a stale viz.duckdb is detected."""
-    h = hashlib.sha256(f"{STORE_VERSION}|{include_trees}|{catalog.crs}".encode())
+    """Hash of the inputs and display/filter settings a store was built from, so a stale viz.duckdb is detected."""
+    config_state = {
+        "version": STORE_VERSION,
+        "include_trees": include_trees,
+        "crs": catalog.crs,
+        "study_area_name": catalog.study_area_name,
+        "t3_metric": catalog.t3_metric,
+        "rule_gradients": catalog.rule_gradients,
+        "unit_layers": [(u.name, u.label, u.name_col) for u in catalog.unit_layers],
+        "parks": (
+            (catalog.parks.min_area_ha, catalog.parks.function_col, catalog.parks.function_value)
+            if catalog.parks else None
+        ),
+        "trees": (
+            (catalog.trees.height_col, catalog.trees.area_col, catalog.trees.layer,
+             catalog.trees.trees_crs, catalog.trees.tree_units)
+            if (include_trees and catalog.trees) else None
+        ),
+        "zero_fill": [
+            (s.path, s.zero_fill_level, s.zero_fill)
+            for s in catalog.building_sources + [src for u in catalog.unit_layers for src in u.sources]
+            if s.zero_fill
+        ],
+    }
+    h = hashlib.sha256(json.dumps(config_state, sort_keys=True, default=str).encode())
     for p in catalog.fingerprint_paths():
         if not include_trees and catalog.trees and p in catalog.trees.paths:
             continue
@@ -538,9 +561,10 @@ def study_summary(con: duckdb.DuckDBPyConnection, catalog: Catalog, layers: dict
 
 def _rule_t3_metric(catalog: Catalog) -> str | None:
     from ..merge import read_rule_metadata
+    from .catalog import _rule_parquet
 
-    rule = catalog.base_dir / "database" / "T3_30_300_buildings.parquet"
-    meta = read_rule_metadata(rule) if rule.exists() else None
+    rule = _rule_parquet(catalog.base_dir / "database")
+    meta = read_rule_metadata(rule) if rule is not None else None
     return (meta or {}).get("t3_metric")
 
 

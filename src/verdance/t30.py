@@ -380,13 +380,22 @@ def get_canopy_cover_vector(
 def heightless_share(
     subgeo_gdf: gpd.GeoDataFrame, trees_gdf: gpd.GeoDataFrame, heightless_gdf: gpd.GeoDataFrame,
 ) -> pd.Series:
-    """Per unit, the % of the mapped trees touching it that have no recorded height (0 where there are none)."""
+    """Per unit, the % of the mapped tree crowns touching it that have no recorded height (0 where there are none)."""
     units = subgeo_gdf[["geometry"]].reset_index(names="_idx")
 
-    def _count(trees: gpd.GeoDataFrame) -> pd.Series:
+    def _to_crowns(trees: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
         if trees.empty:
+            return trees
+        try:
+            return crown_geometries(trees)
+        except ValueError:
+            return trees[["geometry"]]
+
+    def _count(trees: gpd.GeoDataFrame) -> pd.Series:
+        crowns = _to_crowns(trees)
+        if crowns.empty:
             return pd.Series(0, index=subgeo_gdf.index)
-        hits = gpd.sjoin(units, trees[["geometry"]], how="inner", predicate="intersects")
+        hits = gpd.sjoin(units, crowns[["geometry"]], how="inner", predicate="intersects")
         return hits.groupby("_idx").size().reindex(subgeo_gdf.index).fillna(0)
 
     total = _count(trees_gdf)
@@ -422,10 +431,10 @@ def process_geo_code(
 
     out_path = output_dir / f"T30_{_code_str(geo_code)}.csv"
 
-    if out_path.exists() and not overwrite:
-        return pd.read_csv(out_path)
-
     try:
+        if out_path.exists() and not overwrite:
+            return pd.read_csv(out_path)
+
         geo_boundary_sdf = get_sub_geo_boundaries(sedona, geo_level, geo_code, sub_geo_level)
         geo_boundary_gdf = gpd.GeoDataFrame(geo_boundary_sdf.toPandas(), geometry="geometry", crs=cfg.crs)
 

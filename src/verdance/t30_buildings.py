@@ -81,6 +81,11 @@ def get_canopy_cover_buildings_raster(
     # mid-file corruption cheaply, and fail loudly on CRS mismatches — a tile
     # in another CRS would silently miss every building in RS_Intersects.
     expected_crs = CRS.from_epsg(epsg)
+    from collections import defaultdict
+    import functools
+    import math
+
+    paths_by_nd: dict[float | None, list[str]] = defaultdict(list)
     valid_paths = []
     pixel_areas: set[float] = set()
     for path in chm_paths:
@@ -93,6 +98,14 @@ def get_canopy_cover_buildings_raster(
                         f"EPSG:{epsg} — reproject the tiles or fix cfg.crs"
                     )
                 _check_declared_nodata(r, nodata, str(path))
+                declared = r.rio.encoded_nodata
+                if declared is None:
+                    declared = r.rio.nodata
+                eff_nd: float | None = None
+                if declared is not None and math.isfinite(float(declared)):
+                    eff_nd = float(declared)
+                elif nodata is not None and math.isfinite(float(nodata)):
+                    eff_nd = float(nodata)
                 if not already_binary and product in ("mask", "fraction"):
                     vals = r.where(r != nodata) if nodata is not None else r
                     finite = vals.where(vals.notnull())
@@ -116,6 +129,7 @@ def get_canopy_cover_buildings_raster(
                 xres, yres = r.rio.resolution()
                 pixel_areas.add(round(abs(xres * yres), 6))
             valid_paths.append(str(path))
+            paths_by_nd[eff_nd].append(str(path))
         except ValueError:
             raise
         except Exception as e:
@@ -126,26 +140,20 @@ def get_canopy_cover_buildings_raster(
 
     logger.debug(f"Loading {len(valid_paths)}/{len(chm_paths)} valid CHM tiles into Sedona")
 
-    raster_sdf = (
-        sedona.read.format("binaryFile")
-        .load(valid_paths)
-        .selectExpr("RS_FromGeoTiff(content) AS raster")
-    )
-    raster_sdf.createOrReplaceTempView(f"raw_tiles_{sfx}")
-
     # Tile-explode large rasters into 512×512 chunks, then convert pixels into
     # canopy fraction in [0, 1] (`tile`) and valid-pixel counts according to
     # `product` (height / mask / fraction).
     # In Sedona / GeoTools:
     # - Finite file-declared nodata tags (e.g. -9999, 255) are preserved by
-    #   RS_BandNoDataValue and skipped by RS_ZonalStats(raw_tile, ..., 'count').
+    #   RS_BandNoDataValue and skipped by RS_ZonalStats(raw_tile, ..., 'count'),
+    #   but Jiffle's `isnull(rast[0])` does NOT treat finite file nodata as null.
+    #   Grouping tiles by their effective finite nodata ensures RS_MapAlgebra
+    #   always maps declared nodata to 0.0 even when low_threshold <= nodata <= high_threshold.
     # - Float32 tiles tagged with nodata=NaN (such as `resolve_overlap`, Meta v2,
     #   and GEE binary masks) report RS_BandNoDataValue IS NULL, and
     #   RS_ZonalStats(..., 'count') counts NaN as valid; Jiffle's `isnull(rast[0])`
     #   catches those NaN pixels (and must wrap all comparisons via ternary since
     #   Jiffle does not short-circuit &&/|| over null).
-    # - Config-declared `canopy_nodata` applies to untagged tiles (RS_BandNoDataValue
-    #   IS NULL) and is excluded by `valid_tile` and `tile`.
     if already_binary:
         inner_tree = "rast[0]"
     elif product == "height":
@@ -158,32 +166,37 @@ def get_canopy_cover_buildings_raster(
     else:
         raise ValueError(f"Unknown canopy_product {product!r}, expected 'height', 'mask', or 'fraction'")
 
-    if nodata is not None:
-        nd = float(nodata)
-        tree_script = f"out = isnull(rast[0]) ? 0.0 : (rast[0] == {nd} ? 0.0 : ({inner_tree}));"
-        valid_script = f"out = isnull(rast[0]) ? 0.0 : (rast[0] == {nd} ? 0.0 : 1.0);"
-    else:
-        tree_script = f"out = isnull(rast[0]) ? 0.0 : ({inner_tree});"
-        valid_script = "out = isnull(rast[0]) ? 0.0 : 1.0;"
+    group_dfs = []
+    for nd_val, group_paths in paths_by_nd.items():
+        if nd_val is not None:
+            tree_script = f"out = isnull(rast[0]) ? 0.0 : (rast[0] == {nd_val} ? 0.0 : ({inner_tree}));"
+            valid_script = f"out = isnull(rast[0]) ? 0.0 : (rast[0] == {nd_val} ? 0.0 : 1.0);"
+        else:
+            tree_script = f"out = isnull(rast[0]) ? 0.0 : ({inner_tree});"
+            valid_script = "out = isnull(rast[0]) ? 0.0 : 1.0;"
 
-    tile_expr = (
-        f"CASE WHEN RS_BandNoDataValue(tile, 1) IS NOT NULL THEN tile "
-        f"ELSE RS_MapAlgebra(tile, 'D', '{tree_script}') END"
-        if already_binary
-        else f"RS_MapAlgebra(tile, 'D', '{tree_script}')"
-    )
-    valid_tile_expr = f"RS_MapAlgebra(tile, 'D', '{valid_script}')"
-    binary_sdf = sedona.sql(f"""
-        SELECT
-            {tile_expr} AS tile,
-            tile AS raw_tile,
-            {valid_tile_expr} AS valid_tile,
-            (RS_BandNoDataValue(tile, 1) IS NOT NULL) AS has_file_nd
-        FROM (
-            SELECT RS_TileExplode(raster, 512, 512) AS (x_idx, y_idx, tile)
-            FROM raw_tiles_{sfx}
+        tile_expr = (
+            f"CASE WHEN RS_BandNoDataValue(tile, 1) IS NOT NULL THEN tile "
+            f"ELSE RS_MapAlgebra(tile, 'D', '{tree_script}') END"
+            if already_binary
+            else f"RS_MapAlgebra(tile, 'D', '{tree_script}')"
         )
-    """)
+        valid_tile_expr = f"RS_MapAlgebra(tile, 'D', '{valid_script}')"
+        group_raw = (
+            sedona.read.format("binaryFile")
+            .load(group_paths)
+            .selectExpr("RS_FromGeoTiff(content) AS raster")
+        )
+        group_exploded = group_raw.selectExpr("RS_TileExplode(raster, 512, 512) AS (x_idx, y_idx, tile)")
+        group_dfs.append(
+            group_exploded.selectExpr(
+                f"{tile_expr} AS tile",
+                "tile AS raw_tile",
+                f"{valid_tile_expr} AS valid_tile",
+                "(RS_BandNoDataValue(tile, 1) IS NOT NULL) AS has_file_nd",
+            )
+        )
+    binary_sdf = functools.reduce(lambda a, b: a.unionAll(b), group_dfs)
     binary_sdf.createOrReplaceTempView(f"binary_tiles_{sfx}")
 
     buildings_sdf = sedona.sql(
@@ -391,10 +404,10 @@ def process_geo_code(
 
     out_path = output_dir / f"T30_buildings_{_code_str(geo_code)}_{buffer}m.csv"
 
-    if out_path.exists() and not overwrite:
-        return pd.read_csv(out_path)
-
     try:
+        if out_path.exists() and not overwrite:
+            return pd.read_csv(out_path)
+
         epsg = CRS.from_user_input(cfg.crs).to_epsg()
         if epsg is None:
             raise ValueError(
@@ -420,17 +433,28 @@ def process_geo_code(
                     f"No CHM tiles in {cfg.data.chm_tiles_dir} (pattern {cfg.data.chm_pattern!r}) overlap {geo_code}"
                 )
             # Validate tile CRS and declared nodata before compositing so
-            # mismatches fail loudly instead of silently mixing pixels.
+            # mismatches fail loudly instead of silently mixing pixels, while
+            # unreadable/corrupt tiles are skipped with a warning.
             expected_crs = CRS.from_epsg(epsg)
+            valid_chm_paths = []
             for p in chm_paths:
-                with rxr.open_rasterio(p, masked=True) as r:
-                    tile_crs = CRS.from_user_input(r.rio.crs) if r.rio.crs is not None else None
-                    if tile_crs != expected_crs:
-                        raise ValueError(
-                            f"Tile {p} is in {tile_crs} but the config CRS is "
-                            f"EPSG:{epsg} — reproject the tiles or fix cfg.crs"
-                        )
-                    _check_declared_nodata(r, cfg.data.canopy_nodata, str(p))
+                try:
+                    with rxr.open_rasterio(p, masked=True) as r:
+                        tile_crs = CRS.from_user_input(r.rio.crs) if r.rio.crs is not None else None
+                        if tile_crs != expected_crs:
+                            raise ValueError(
+                                f"Tile {p} is in {tile_crs} but the config CRS is "
+                                f"EPSG:{epsg} — reproject the tiles or fix cfg.crs"
+                            )
+                        _check_declared_nodata(r, cfg.data.canopy_nodata, str(p))
+                    valid_chm_paths.append(p)
+                except ValueError:
+                    raise
+                except Exception as e:
+                    logger.warning(f"Skipping unreadable tile {Path(p).name}: {e}")
+            if not valid_chm_paths:
+                raise FileNotFoundError(f"No valid CHM tiles found for {geo_code}")
+            chm_paths = valid_chm_paths
             # pixel counts are summed per tile, so overlapping tiles (e.g. survey
             # years) are first composited into non-overlapping chunks
             from .optional.chm_sources import resolve_overlap

@@ -28,6 +28,7 @@ CLOUD_SCORE_COLLECTION = "GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED"
 
 #: Sentinel-2 L2A scene classification band, and the classes screened out of it.
 SCL_BAND = "SCL"
+SCL_DEFECTIVE_CLASSES = (1,)  # saturated or defective pixels
 SCL_CLOUD_CLASSES = (8, 9, 10)  # cloud medium probability, cloud high probability, thin cirrus
 SCL_SHADOW_CLASSES = (3,)  # cloud shadow
 
@@ -105,7 +106,10 @@ def date_windows(
     """The date ranges to query: the configured season per year, or the plain range.
 
     The seasonal window wins where one is configured, because it is the more
-    specific statement of the same thing.
+    specific statement of the same thing. Note that `season_end` is inclusive
+    (extended by one day for Earth Engine's half-open `filterDate`), whereas
+    a plain `(start_date, end_date)` range is passed directly to Earth Engine
+    with `end_date` exclusive.
     """
     if season_start and season_end:
         return season_windows(season_start, season_end, list(years))
@@ -186,9 +190,29 @@ def screen_clouds(
         if mask_shadows and has_scl:
             collection = collection.map(_scl_masker(SCL_SHADOW_CLASSES))
     else:
-        classes = SCL_CLOUD_CLASSES + (SCL_SHADOW_CLASSES if mask_shadows else ())
+        classes = SCL_DEFECTIVE_CLASSES + SCL_CLOUD_CLASSES + (SCL_SHADOW_CLASSES if mask_shadows else ())
         collection = collection.map(_scl_masker(classes))
     return collection
+
+
+def _cloud_cover_property(collection: "ee.ImageCollection", imagery_ee_path: str) -> str | None:
+    """Scene-level cloud percentage property for `imagery_ee_path`, or None if absent."""
+    upper = imagery_ee_path.upper()
+    if "S2" in upper:
+        return "CLOUDY_PIXEL_PERCENTAGE"
+    if "LANDSAT" in upper:
+        return "CLOUD_COVER"
+    try:
+        first = collection.first()
+        if hasattr(first, "propertyNames"):
+            props = set(first.propertyNames().getInfo() or [])
+            for candidate in ("CLOUDY_PIXEL_PERCENTAGE", "CLOUD_COVER"):
+                if candidate in props:
+                    return candidate
+            return None
+    except Exception:
+        pass
+    return "CLOUDY_PIXEL_PERCENTAGE"
 
 
 def build_collection(
@@ -207,12 +231,11 @@ def build_collection(
 
     union_geom = geo_level_filt_fc.union().geometry()
     base_collection = ee.ImageCollection(imagery_ee_path)
-    collection = (
-        base_collection
-        .filter(_window_filter(windows))
-        .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", cloud_coverage))
-        .filterBounds(union_geom)
-    )
+    collection = base_collection.filter(_window_filter(windows))
+    cloud_prop = _cloud_cover_property(base_collection, imagery_ee_path)
+    if cloud_prop is not None:
+        collection = collection.filter(ee.Filter.lt(cloud_prop, cloud_coverage))
+    collection = collection.filterBounds(union_geom)
     # Check SCL band availability on the unfiltered dataset collection rather
     # than the filtered region collection: when 0 scenes pass filters for one
     # region on S2_SR_HARMONIZED, `collection.first()` is null and must not
@@ -399,10 +422,10 @@ def process_geo_code(
     logger.info(f"Spectral: processing {code_key}")
 
     out_path = output_dir / f"Spectral_{code_key}.csv"
-    if out_path.exists() and not overwrite:
-        return pd.read_csv(out_path)
-
     try:
+        if out_path.exists() and not overwrite:
+            return pd.read_csv(out_path)
+
         import ee
 
         ee_code = geo_code.item() if hasattr(geo_code, "item") else geo_code
@@ -425,7 +448,13 @@ def process_geo_code(
             return ee.Feature(geom).set(sub_geo_level, sub_code)
 
         sub_boundaries_fc = ee.FeatureCollection(sub_values.map(dissolve_by_code))
-        results = calculate_median_index(imagery_ic, sub_boundaries_fc).getInfo()["features"]
+        reduced = calculate_median_index(imagery_ic, sub_boundaries_fc)
+        if hasattr(reduced, "select"):
+            reduced = reduced.select(
+                [sub_geo_level, *spectral_indexes, OBSERVATIONS_COLUMN],
+                retainGeometry=False,
+            )
+        results = reduced.getInfo()["features"]
         geo_spectral_df = pd.DataFrame([f["properties"] for f in results])
         missing_idx = [idx for idx in spectral_indexes if idx not in geo_spectral_df.columns]
         if missing_idx:

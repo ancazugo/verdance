@@ -59,7 +59,8 @@ def meta_binary_canopy(
     """
     if cache_path is not None and cache_path.exists() and not overwrite:
         logger.debug(f"Using cached Meta canopy raster {cache_path}")
-        return rxr.open_rasterio(cache_path, masked=True)
+        with rxr.open_rasterio(cache_path, masked=True) as src:
+            return src.load()
 
     from ..utils.cache import cache_dir_for
 
@@ -72,16 +73,51 @@ def meta_binary_canopy(
     if dates:
         logger.info(f"Meta CHM {version} imagery dates for this area: {dates[0]} to {dates[1]}")
 
-    key = hashlib.sha1("|".join(sorted(Path(p).stem for p in paths)).encode()).hexdigest()[:12]
-    vrt = build_vrt(paths, cache_dir / "vrt" / f"meta_{version}_{key}.vrt")
-    # pad by a few native pixels so reprojection has no empty edge
-    bounds = boundary_bounds_in(vrt, geo_boundary_gdf, pad=5.0)
-    with rxr.open_rasterio(vrt, masked=True) as src:
-        heights = src.rio.clip_box(*bounds).load()
+    import rasterio
+    from shapely.geometry import box
 
-    binary = ((heights >= low_threshold) & (heights <= high_threshold)).astype("float32")
-    binary = binary.where(heights.notnull()).rio.write_nodata(np.nan)
-    da = binary.rio.reproject(cfg.crs, resampling=Resampling.nearest, nodata=np.nan)
+    def _tile_center_x(p: str) -> float:
+        with rasterio.open(p) as src:
+            b = src.bounds
+            return 0.5 * (b.left + b.right)
+
+    centers = [(_tile_center_x(p), p) for p in paths]
+    xs = [c for c, _ in centers]
+    with rasterio.open(paths[0]) as src:
+        is_geographic = bool(src.crs is not None and src.crs.is_geographic)
+    split_thresh = 100.0 if is_geographic else 1e7
+    if min(xs) < -split_thresh and max(xs) > split_thresh:
+        tile_groups = [g for g in ([p for c, p in centers if c < 0], [p for c, p in centers if c >= 0]) if g]
+    else:
+        tile_groups = [paths]
+
+    reprojected_parts: list[xr.DataArray] = []
+    for group in tile_groups:
+        key = hashlib.sha1("|".join(sorted(Path(p).stem for p in group)).encode()).hexdigest()[:12]
+        vrt = build_vrt(group, cache_dir / "vrt" / f"meta_{version}_{key}.vrt")
+        target_gdf = geo_boundary_gdf
+        if len(tile_groups) > 1:
+            with rasterio.open(vrt) as vsrc:
+                vrt_box = gpd.GeoDataFrame(geometry=[box(*vsrc.bounds)], crs=vsrc.crs).to_crs(geo_boundary_gdf.crs)
+            clipped = gpd.clip(geo_boundary_gdf, vrt_box)
+            if clipped.empty:
+                continue
+            target_gdf = clipped
+        # pad by a few native pixels so reprojection has no empty edge
+        bounds = boundary_bounds_in(vrt, target_gdf, pad=5.0)
+        with rxr.open_rasterio(vrt, masked=True) as src:
+            heights = src.rio.clip_box(*bounds).load()
+
+        binary = ((heights >= low_threshold) & (heights <= high_threshold)).astype("float32")
+        binary = binary.where(heights.notnull()).rio.write_nodata(np.nan)
+        reprojected_parts.append(binary.rio.reproject(cfg.crs, resampling=Resampling.nearest, nodata=np.nan))
+
+    if len(reprojected_parts) == 1:
+        da = reprojected_parts[0]
+    else:
+        from rioxarray.merge import merge_arrays
+
+        da = merge_arrays(reprojected_parts, nodata=np.nan)
 
     if cache_path is not None:
         cache_path.parent.mkdir(parents=True, exist_ok=True)

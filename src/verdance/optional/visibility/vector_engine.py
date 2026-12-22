@@ -43,7 +43,15 @@ _NO_OBSTACLE = -1e30
 
 
 def _inputs(cfg: VerdanceConfig, overlay_path: Path | None) -> VisibilityInputs:
-    key = (cfg.output.base_dir, str(overlay_path))
+    from ...heights.enrich import buildings_fingerprint, heights_cache_path
+
+    db = Path(cfg.output.base_dir) / "database"
+    ov = Path(overlay_path) if overlay_path is not None else db / "census_buildings_overlay.parquet"
+    ov_stat = (ov.stat().st_mtime_ns, ov.stat().st_size) if ov.exists() else None
+    hp = heights_cache_path(cfg) if hasattr(cfg, "heights") else None
+    hp_stat = (hp.stat().st_mtime_ns, hp.stat().st_size) if (hp is not None and hp.exists()) else None
+    bldg_fp = buildings_fingerprint(cfg) if (db / "buildings.parquet").exists() else None
+    key = (cfg.output.base_dir, str(ov), ov_stat, str(hp), hp_stat, bldg_fp)
     with _INPUTS_LOCK:
         if key not in _INPUTS:
             _INPUTS.clear()  # evict the previous config's inputs before loading a new one
@@ -143,14 +151,14 @@ def process_geo_code(
 
     start = time.time()
     out_path = Path(output_dir) / f"Visibility_{_code_str(geo_code)}_{buffer}m.csv"
-    if out_path.exists() and not overwrite:
-        return pd.read_csv(out_path)
     sfx = view_suffix(geo_code)
     params = VisibilityParams.from_cfg(cfg, buffer, tree_area, tree_height)
     if cfg.terrain.source is not None:
         logger.warning(f"Visibility (vector): terrain ({cfg.terrain.source}) is modelled by the raster engine only — "
                        "the vector engine assumes flat ground")
     try:
+        if out_path.exists() and not overwrite:
+            return pd.read_csv(out_path)
         inputs = _inputs(cfg, overlay_path)
         idx = inputs.owned(geo_level, geo_code)
         if len(idx) == 0:

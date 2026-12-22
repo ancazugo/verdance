@@ -5,6 +5,7 @@ verdance CLI — measure the 3-30-300 rule of urban greening.
 
 import inspect
 import concurrent.futures
+import math
 import time
 from datetime import date
 from pathlib import Path
@@ -43,13 +44,15 @@ def _load_config_or_exit(config: Path):
 
 @app.callback()
 def _callback(
-    version: bool = typer.Option(False, "--version", is_flag=True, callback=_print_version, is_eager=True, help="Show the version and exit"),
+    version: bool = typer.Option(False, "--version", callback=_print_version, is_eager=True, help="Show the version and exit"),
 ):
     """verdance: 3-30-300 urban greening metrics."""
 
 
 # Flags that tune a per-geo-code module; warned about when the chosen process ignores them
 _TUNABLE_FLAGS = {"buffer", "tree_area", "tree_height", "low_threshold", "high_threshold", "gee_scale", "query_method", "max_snap_distance"}
+# Flags forwarded via cfg rather than as direct process_geo_code kwargs
+_EXTRA_ACCEPTED_FLAGS: dict[str, set[str]] = {"T300": {"max_snap_distance"}}
 
 
 def _warn_ignored_flags(process: str, process_fns: dict) -> None:
@@ -59,7 +62,7 @@ def _warn_ignored_flags(process: str, process_fns: dict) -> None:
     if process not in process_fns:
         return
     passed = {arg[2:].split("=")[0].replace("-", "_") for arg in sys.argv if arg.startswith("--")}
-    accepted = set(inspect.signature(process_fns[process]).parameters)
+    accepted = set(inspect.signature(process_fns[process]).parameters) | _EXTRA_ACCEPTED_FLAGS.get(process, set())
     ignored = (passed & _TUNABLE_FLAGS) - accepted
     if ignored:
         logger.warning(f"{process} ignores these flags you set: {sorted('--' + f for f in ignored)}")
@@ -97,8 +100,8 @@ def run(
     rule_t3_metric: str = typer.Option("proximity", "--rule_t3_metric", help="Merge: the rule's '3' counts T3 trees within --rule_t3_buffer (proximity) or trees visible from some floor (visibility, needs Visibility at that buffer); both flags are reported"),
     fail_on_partial: bool = typer.Option(False, "--fail_on_partial", help="Merge: exit 2 if any criterion has unmeasured buildings, for callers that must not publish a partial run (the merged table and database/merge_outcome.json are written either way)"),
     max_snap_distance: Optional[float] = typer.Option(None, "--max_snap_distance", help="T300: how far (m) a footprint or park entrance may be from the pedestrian network and still be attached to it; beyond it the walk is refused and the reason recorded (0 = no limit); overrides max_snap_distance"),
-    rebuild_cache: bool = typer.Option(False, "--rebuild_cache", is_flag=True, help="Rebuild database/ from the current inputs instead of reusing the cache; also the way past an inputs-changed refusal (every module then has to be re-run)"),
-    parallel: bool = typer.Option(False, "--parallel", is_flag=True, help="Run geo codes in parallel"),
+    rebuild_cache: bool = typer.Option(False, "--rebuild_cache", help="Rebuild database/ from the current inputs instead of reusing the cache; also the way past an inputs-changed refusal (every module then has to be re-run)"),
+    parallel: bool = typer.Option(False, "--parallel", help="Run geo codes in parallel"),
     n_workers: int = typer.Option(2, "--n_workers", help="Number of parallel workers"),
     log_level: str = typer.Option("INFO", "--log_level", help="Logging level"),
     overwrite: bool = typer.Option(True, "--overwrite/--no-overwrite", help="Overwrite existing output files (--no-overwrite resumes, returning cached CSVs)"),
@@ -152,11 +155,42 @@ def run(
         typer.echo(f"Error: --n_workers must be >= 1, got {n_workers}", err=True)
         raise typer.Exit(1)
 
+    if buffer < 0:
+        typer.echo(f"Error: --buffer must be >= 0, got {buffer}", err=True)
+        raise typer.Exit(1)
+
+    if low_threshold > high_threshold:
+        typer.echo(
+            f"Error: --low_threshold ({low_threshold}) must be <= --high_threshold ({high_threshold})",
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    if not math.isfinite(gee_scale) or gee_scale <= 0:
+        typer.echo(f"Error: --gee_scale must be a finite number > 0, got {gee_scale}", err=True)
+        raise typer.Exit(1)
+
+    if not math.isfinite(cloud_coverage) or not (0.0 <= cloud_coverage <= 100.0):
+        typer.echo(f"Error: --cloud_coverage must be a finite number in [0, 100], got {cloud_coverage}", err=True)
+        raise typer.Exit(1)
+
+    if any(b < 0 for b in t3_buffers):
+        typer.echo(f"Error: --t3_buffers must all be >= 0, got {list(t3_buffers)}", err=True)
+        raise typer.Exit(1)
+
+    if rule_t3_buffer < 0:
+        typer.echo(f"Error: --rule_t3_buffer must be >= 0, got {rule_t3_buffer}", err=True)
+        raise typer.Exit(1)
+
+    if rule_t30_buffer is not None and rule_t30_buffer < 0:
+        typer.echo(f"Error: --rule_t30_buffer must be >= 0, got {rule_t30_buffer}", err=True)
+        raise typer.Exit(1)
+
     if observer_mode is not None:
         logger.warning("--observer_mode is deprecated and ignored: observers are facade points at every floor")
     if max_snap_distance is not None:
-        if max_snap_distance < 0:
-            typer.echo(f"Error: --max_snap_distance must be >= 0, got {max_snap_distance}", err=True)
+        if not math.isfinite(max_snap_distance) or max_snap_distance < 0:
+            typer.echo(f"Error: --max_snap_distance must be a finite number >= 0, got {max_snap_distance}", err=True)
             raise typer.Exit(1)
         cfg.max_snap_distance = max_snap_distance
     vis_engine = vis_engine or cfg.visibility.engine
@@ -435,6 +469,8 @@ def _run_heights(cfg, overwrite: bool, rebuild_cache: bool = False) -> None:
 
     db_dir = setup_output_dirs(cfg)["database"]
     if not (db_dir / "buildings.parquet").exists():
+        if (db_dir / "census_boundaries.parquet").exists() and not rebuild_cache:
+            check_input_cache(cfg, db_dir, rebuild=False)
         _setup_parquet_files(cfg, db_dir)
     else:
         check_input_cache(cfg, db_dir, rebuild=rebuild_cache)
@@ -470,6 +506,8 @@ def _run_visibility_raster(
     dirs = setup_output_dirs(cfg)
     db_dir = dirs["database"]
     if not (db_dir / "buildings.parquet").exists():
+        if (db_dir / "census_boundaries.parquet").exists() and not rebuild_cache:
+            check_input_cache(cfg, db_dir, rebuild=False)
         _setup_parquet_files(cfg, db_dir)
     else:
         check_input_cache(cfg, db_dir, rebuild=rebuild_cache)
@@ -561,9 +599,9 @@ def viz(
     config: Path = typer.Option(..., "--config", "-c", exists=True, dir_okay=False, readable=True, help="Path to study-area YAML config file"),
     port: int = typer.Option(8765, "--port", help="Port to serve the map on (0 = pick a free port)"),
     host: str = typer.Option("127.0.0.1", "--host", help="Interface to bind (default: this machine only)"),
-    rebuild: bool = typer.Option(False, "--rebuild", is_flag=True, help="Rebuild the map store even if outputs are unchanged"),
-    no_browser: bool = typer.Option(False, "--no-browser", is_flag=True, help="Don't open a browser tab"),
-    no_trees: bool = typer.Option(False, "--no-trees", is_flag=True, help="Skip loading trees (faster first build)"),
+    rebuild: bool = typer.Option(False, "--rebuild", help="Rebuild the map store even if outputs are unchanged"),
+    no_browser: bool = typer.Option(False, "--no-browser", help="Don't open a browser tab"),
+    no_trees: bool = typer.Option(False, "--no-trees", help="Skip loading trees (faster first build)"),
     log_level: str = typer.Option("INFO", "--log_level", help="Logging level"),
 ):
     """Open an interactive map of the results in <output.base_dir>.
@@ -843,18 +881,35 @@ def assess(
     import pandas as pd
 
     from .assess.report import EvidenceRule, assess_run, write_report
-    from .assess.sampling import read_protocol
+    from .assess.sampling import frame_fingerprint, read_protocol, split_holdout
     from .merge import local_target_record
     from .pipeline import WEIGHT_COLUMN
 
-    table_path = Path(table) if table else Path(cfg.output.base_dir) / "database" / "T3_30_300_buildings.parquet"
-    frame = _published_table(cfg, table, id_column=id_column)
+    table_path = Path(table) if table else _default_published_table_path(cfg)
+    frame = _published_table(cfg, table_path, id_column=id_column)
     if table is None and id_column == "building_id" and id_column in frame.columns:
         frame = _enrich_assessment_settings(frame, Path(cfg.output.base_dir) / "database")
     design = None
+    protocol_fp = None
     if protocol is not None:
-        design, _ = read_protocol(protocol)
+        design, protocol_fp = read_protocol(protocol)
+        if protocol_fp and id_column in frame.columns:
+            fp_frame = (
+                split_holdout(frame, design)[1]
+                if (design is not None and design.holdout and design.city_column and design.city_column in frame.columns)
+                else frame
+            )
+            current_fp = frame_fingerprint(fp_frame, id_column)
+            if protocol_fp.get("digest") and current_fp.get("digest") != protocol_fp.get("digest"):
+                msg = (
+                    f"Published table fingerprint ({current_fp.get('digest')}, {current_fp.get('units')} units) "
+                    f"differs from protocol ({protocol_fp.get('digest')}, {protocol_fp.get('units')} units) — "
+                    "the run may have been re-executed since the sample was drawn"
+                )
+                logger.warning(msg)
+                typer.echo(f"  ! {msg}", err=True)
     sample = frame.iloc[:0].copy()
+    raw_examined_ids = None
     if reference is not None:
         observations = (
             pd.read_parquet(reference) if reference.suffix.lower() in (".parquet", ".geoparquet")
@@ -863,6 +918,7 @@ def assess(
         if id_column not in observations.columns:
             typer.echo(f"Error: the reference file has no column '{id_column}'", err=True)
             raise typer.Exit(1)
+        raw_examined_ids = observations[id_column].astype("string")
         keep = [c for c in observations.columns if c not in frame.columns or c == id_column]
         merged = frame.assign(**{id_column: frame[id_column].astype("string")}).merge(
             observations[keep].assign(**{id_column: observations[id_column].astype("string")}),
@@ -879,6 +935,7 @@ def assess(
         value_columns=_assessment_value_columns(frame.columns, table_path),
         rule=EvidenceRule(min_examined=min_examined, max_half_width=max_half_width / 100),
         local_target=local_target_record(cfg),
+        examined_ids=raw_examined_ids,
     )
     paths = write_report(Path(out_dir) if out_dir else Path(cfg.output.base_dir) / "assessment", report)
     span = report["sensitivity"]["span"]
@@ -898,11 +955,29 @@ def assess(
     typer.echo(f"Report: {paths['markdown']}")
 
 
+def _default_published_table_path(cfg) -> Path:
+    """Resolve the default per-building published table, falling back to DGGS merges when present."""
+    from .pipeline import unit_output_name
+
+    db = Path(cfg.output.base_dir) / "database"
+    if cfg.dggs and cfg.dggs_resolution is not None:
+        dggs_path = db / f"{unit_output_name('T3_30_300_buildings', cfg.dggs, cfg.dggs_resolution)}.parquet"
+        if dggs_path.exists():
+            return dggs_path
+    census_path = db / "T3_30_300_buildings.parquet"
+    if census_path.exists():
+        return census_path
+    dggs_candidates = sorted(db.glob("T3_30_300_buildings_*.parquet"))
+    if dggs_candidates:
+        return dggs_candidates[0]
+    return census_path
+
+
 def _published_table(cfg, table: Optional[Path], *, id_column: str = "building_id"):
     """The run's published per-building table, or whichever table was named."""
     import pandas as pd
 
-    path = Path(table) if table else Path(cfg.output.base_dir) / "database" / "T3_30_300_buildings.parquet"
+    path = Path(table) if table else _default_published_table_path(cfg)
     if not path.exists():
         typer.echo(f"Error: no published table at {path} — run Merge first, or pass --table", err=True)
         raise typer.Exit(1)

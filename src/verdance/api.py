@@ -10,7 +10,9 @@ and vector Visibility) and Merge are covered here. Trees, Heights, Spectral and
 the raster Visibility engine have bespoke setup and remain CLI-only for now.
 """
 
+import copy
 import inspect
+import math
 import time
 
 from loguru import logger
@@ -100,10 +102,27 @@ def run(
             f"Spectral and raster Visibility. Programmatic processes: {sorted(PROCESS_FNS) + ['Merge']}."
         )
 
-    cfg = config if isinstance(config, VerdanceConfig) else load_config(config)
+    cfg = copy.deepcopy(config) if isinstance(config, VerdanceConfig) else load_config(config)
+    if process == "Visibility" and cfg.visibility.engine == "raster":
+        raise NotImplementedError(
+            "verdance.run supports only vector Visibility; set visibility.engine: vector or use the `verdance` CLI "
+            "for the raster engine"
+        )
+    if buffer < 0:
+        raise ValueError(f"buffer must be >= 0, got {buffer}")
+    if low_threshold > high_threshold:
+        raise ValueError(f"low_threshold ({low_threshold}) must be <= high_threshold ({high_threshold})")
+    if not math.isfinite(gee_scale) or gee_scale <= 0:
+        raise ValueError(f"gee_scale must be a finite number > 0, got {gee_scale}")
+    if any(b < 0 for b in t3_buffers):
+        raise ValueError(f"t3_buffers must all be >= 0, got {list(t3_buffers)}")
+    if rule_t3_buffer < 0:
+        raise ValueError(f"rule_t3_buffer must be >= 0, got {rule_t3_buffer}")
+    if rule_t30_buffer is not None and rule_t30_buffer < 0:
+        raise ValueError(f"rule_t30_buffer must be >= 0, got {rule_t30_buffer}")
     if max_snap_distance is not None:
-        if max_snap_distance < 0:
-            raise ValueError(f"max_snap_distance must be >= 0, got {max_snap_distance}")
+        if not math.isfinite(max_snap_distance) or max_snap_distance < 0:
+            raise ValueError(f"max_snap_distance must be a finite number >= 0, got {max_snap_distance}")
         cfg.max_snap_distance = max_snap_distance
     # Named before Spark starts: a missing layer is a config fault, and reading
     # it as a FileNotFoundError three modules deep says nothing about which

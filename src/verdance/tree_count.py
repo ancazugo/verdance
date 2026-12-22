@@ -76,10 +76,10 @@ def process_geo_code(
 
     out_path = output_dir / f"Tree_count_{_code_str(geo_code)}.csv"
 
-    if out_path.exists() and not overwrite:
-        return pd.read_csv(out_path)
-
     try:
+        if out_path.exists() and not overwrite:
+            return pd.read_csv(out_path)
+
         sub_geo_sdf = sedona.sql(
             f"""SELECT {sub_geo_level}, geometry FROM boundaries WHERE {geo_level} = {sql_str(geo_code)}"""
         )

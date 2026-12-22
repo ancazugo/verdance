@@ -316,6 +316,10 @@ def load_tables(
     if load_roads_parks:
         required += [parks_sites_parquet, parks_access_parquet, roads_edges_parquet, roads_nodes_parquet]
     if not all(p.exists() for p in required):
+        if census_parquet.exists() and not rebuild_cache:
+            # An existing cache is present even though a newly requested layer is
+            # absent; verify inputs have not changed incompatibly before rewriting.
+            check_input_cache(cfg, db_dir, rebuild=False)
         _setup_parquet_files(cfg, db_dir)
     else:
         # Reusing a cache is the point at which two runs' observations can be
@@ -459,15 +463,29 @@ def _setup_parquet_files(cfg: VerdanceConfig, db_dir: Path) -> None:
         }
         node_renames = {col.road_node_id: "road_node_id"}
 
-        road_edges_gdf = _read_vector(cfg.data.roads, layer=col.road_edge_layer).to_crs(cfg.crs)
+        roads_path = Path(cfg.data.roads)
+        edge_layer = col.road_edge_layer
+        node_layer = col.road_node_layer
+        if roads_path.suffix.lower() not in (".parquet", ".geoparquet"):
+            import pyogrio
+            try:
+                available_layers = [name for name, _ in pyogrio.list_layers(roads_path)]
+            except Exception:
+                available_layers = []
+            if len(available_layers) == 1:
+                if edge_layer and edge_layer not in available_layers:
+                    edge_layer = available_layers[0]
+                if not cfg.data.road_nodes and node_layer and node_layer not in available_layers:
+                    node_layer = None
+
+        road_edges_gdf = _read_vector(cfg.data.roads, layer=edge_layer).to_crs(cfg.crs)
         road_edges_gdf = _rename_columns(road_edges_gdf, edge_renames)
 
-        roads_path = Path(cfg.data.roads)
         if cfg.data.road_nodes:
             road_nodes_gdf = _read_vector(cfg.data.road_nodes).to_crs(cfg.crs)
             road_nodes_gdf = _rename_columns(road_nodes_gdf, node_renames)
-        elif roads_path.suffix.lower() not in (".parquet", ".geoparquet") and col.road_node_layer:
-            road_nodes_gdf = _read_vector(cfg.data.roads, layer=col.road_node_layer).to_crs(cfg.crs)
+        elif roads_path.suffix.lower() not in (".parquet", ".geoparquet") and node_layer:
+            road_nodes_gdf = _read_vector(cfg.data.roads, layer=node_layer).to_crs(cfg.crs)
             road_nodes_gdf = _rename_columns(road_nodes_gdf, node_renames)
         else:
             logger.info("No road nodes file — deriving nodes from edge endpoints")
@@ -483,6 +501,15 @@ def _setup_parquet_files(cfg: VerdanceConfig, db_dir: Path) -> None:
     if not cfg.data.parks_access:
         logger.info("No data.parks_access configured — the cache will hold no park entrances")
     elif is_osm(cfg.data.parks_access):
+        if parks_sites_gdf is None or road_edges_gdf is None:
+            missing = [
+                name for name, gdf in (("data.parks_sites", parks_sites_gdf), ("data.roads", road_edges_gdf))
+                if gdf is None
+            ]
+            raise ValueError(
+                "data.parks_access: 'osm' derives park entrances from parks and roads, "
+                f"but {', '.join(missing)} is not configured"
+            )
         parks_access_gdf = osm.derive_park_access_points(parks_sites_gdf, road_edges_gdf, query_polygon, cfg.crs)
     else:
         parks_access_gdf = _read_vector(cfg.data.parks_access).to_crs(cfg.crs)
@@ -1006,8 +1033,12 @@ def observer_definition(cfg: VerdanceConfig) -> str:
     if col.building_use_col and col.building_use_value is not None:
         values = col.building_use_value if isinstance(col.building_use_value, list) else [col.building_use_value]
         return f"buildings with {col.building_use_col} in {values}"
-    if is_osm(cfg.data.buildings) and cfg.osm.building_types:
-        return f"OSM buildings tagged building in {cfg.osm.building_types}"
+    if is_osm(cfg.data.buildings):
+        if cfg.osm.building_types is None:
+            from .osm import DEFAULT_BUILDING_TYPES
+            return f"OSM residential buildings (default tags: {DEFAULT_BUILDING_TYPES})"
+        if "all" not in cfg.osm.building_types:
+            return f"OSM buildings tagged building in {cfg.osm.building_types}"
     return "every building in the footprint layer"
 
 
@@ -1128,7 +1159,7 @@ def canopy_provenance(
         "release": release,
         "height_band_m": band if any(v is not None for v in band) else None,
         "pixel_size_m": params.get("gee_scale") if source == "gee_asset" else None,
-        "imagery_dates": _canopy_imagery_dates(cfg),
+        "imagery_dates": _canopy_imagery_dates(cfg) if source == "meta_chm" else None,
         "neighbourhood": (
             {"definition": "building buffer", "buffer_m": buffer}
             if buffer is not None
@@ -1154,9 +1185,13 @@ def _canopy_imagery_dates(cfg: VerdanceConfig) -> list[str] | None:
     dates: list[str] = []
     for sidecar in sorted(cache.glob("*.provenance.json")):
         try:
-            recorded = json.loads(sidecar.read_text()).get("imagery_dates")
+            doc = json.loads(sidecar.read_text())
         except (OSError, ValueError):
             continue
+        # Ignore sidecars belonging to a different Meta release when release is recorded
+        if cfg.data.meta_chm and doc.get("release") and doc.get("release") != cfg.data.meta_chm:
+            continue
+        recorded = doc.get("imagery_dates")
         if recorded:
             dates += [d for d in recorded if d]
     return [min(dates), max(dates)] if dates else None

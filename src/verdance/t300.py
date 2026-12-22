@@ -350,15 +350,14 @@ def get_closest_park_manhattan(
             f"{unattachable_access} of {len(geo_park_access_gdf)} park access points are further than "
             f"{max_snap_distance:g} m from the network and were not attached to it"
         )
-    evidence_of = dict(zip(valid_access["park_id"], valid_access.get("access_evidence", pd.Series(dtype=object))))
+    has_evidence = "access_evidence" in valid_access.columns
     best_access: dict[object, tuple[float, object, float, object]] = {}
     for access in valid_access.itertuples():
+        ev = access.access_evidence if has_evidence else None
         for node, cost in _attachments(access):
             current = best_access.get(node)
             if current is None or cost < current[0]:
-                best_access[node] = (
-                    cost, access.park_id, float(access.snap_offset), evidence_of.get(access.park_id)
-                )
+                best_access[node] = (cost, access.park_id, float(access.snap_offset), ev)
 
     source = object()  # virtual node, cannot collide with road node ids
     graph = nx.Graph()
@@ -376,10 +375,11 @@ def get_closest_park_manhattan(
     # that street can walk straight to one instead of out via an endpoint
     access_by_street: dict[tuple, list[tuple[float, float, object, object]]] = defaultdict(list)
     for access in valid_access.itertuples():
+        ev = access.access_evidence if has_evidence else None
         street = _street(access)
         access_by_street[street].append((
             _position_from_low_node(access, street[0]), float(access.snap_offset),
-            access.park_id, evidence_of.get(access.park_id),
+            access.park_id, ev,
         ))
 
     columns = ["building_id", "closest_park_access_id", "distance_manhattan", *ROUTE_COLUMNS]
@@ -432,7 +432,7 @@ def get_closest_park_manhattan(
                     best_distance, best_park = candidate, park_id
                     best_access_offset, best_evidence = access_offset, evidence
 
-        if best_park is not None:
+        if np.isfinite(best_distance):
             status = ROUTED
             distance = round(best_distance, 1)
         else:
@@ -542,10 +542,10 @@ def process_geo_code(
 
     out_path = output_dir / f"T300_{_code_str(geo_code)}.csv"
 
-    if out_path.exists() and not overwrite:
-        return pd.read_csv(out_path)
-
     try:
+        if out_path.exists() and not overwrite:
+            return pd.read_csv(out_path)
+
         geo_boundary_sdf = get_geometries(sedona, geo_level, geo_code, dissolve=True)
         geo_boundary_gdf = gpd.GeoDataFrame(geo_boundary_sdf.toPandas(), geometry="geometry", crs=cfg.crs)
 

@@ -131,7 +131,13 @@ def stratified_proportion(
         share = hits.get(stratum, 0) / n_h
         estimate += weight * share
         examined += n_h
-        variance += weight**2 * share * (1 - share) / (n_h - 1) if n_h > 1 else float("nan")
+        if n_h > 1:
+            variance += weight**2 * share * (1 - share) / (n_h - 1)
+        elif n_h == 1 and size == 1:
+            # Entire single-unit stratum was censused: zero sampling variance.
+            variance += 0.0
+        else:
+            variance += float("nan")
     se = math.sqrt(variance) if variance == variance else float("nan")
     if se != se:
         return Estimate(estimate, float("nan"), float("nan"), float("nan"), examined)
@@ -171,6 +177,8 @@ def producers_accuracy(
     # N̂_·j: the population of the reference class, estimated class by class.
     estimated = 0.0
     for mapped, size in population.items():
+        if size <= 0:
+            continue
         n_i = sum(counts.get(mapped, {}).values())
         if n_i <= 0:
             return _NO_ESTIMATE
@@ -182,10 +190,12 @@ def producers_accuracy(
     u_j = n_jj / n_target
     variance = population[target] ** 2 * (1 - value) ** 2 * u_j * (1 - u_j) / (n_target - 1)
     for mapped, size in population.items():
-        if mapped == target:
+        if mapped == target or size <= 0:
             continue
         n_i = sum(counts.get(mapped, {}).values())
         if n_i <= 1:
+            if n_i == 1 and size == 1:
+                continue
             return Estimate(min(1.0, value), float("nan"), float("nan"), float("nan"), n_target)
         share = counts.get(mapped, {}).get(target, 0) / n_i
         variance += value**2 * size**2 * share * (1 - share) / (n_i - 1)

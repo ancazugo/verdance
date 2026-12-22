@@ -31,9 +31,14 @@ def _warn_on_incomplete_obstacles(cfg: VerdanceConfig, db: Path, n_buildings: in
                 "and a tree will not block the view. Rebuild the input cache (`--rebuild_cache`) to record "
                 "them as obstacles."
             )
-    if is_osm(cfg.data.buildings) and cfg.osm.building_types and "all" not in cfg.osm.building_types:
+    if is_osm(cfg.data.buildings) and (cfg.osm.building_types is None or "all" not in cfg.osm.building_types):
+        which = (
+            "the default residential building tags (osm.building_types is unset)"
+            if cfg.osm.building_types is None
+            else f"osm.building_types={cfg.osm.building_types}"
+        )
         logger.warning(
-            f"Visibility: osm.building_types={cfg.osm.building_types} decided which buildings were fetched, "
+            f"Visibility: {which} decided which buildings were fetched, "
             "so nothing outside those tags can obstruct a sightline. Set `osm: {building_types: [all]}` and "
             "rebuild the cache for a complete obstacle set."
         )

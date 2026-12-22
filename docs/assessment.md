@@ -119,10 +119,13 @@ is an artefact of the design: a study that examines every published pass and
 one failure in eighteen might see 56.7 % of its sample pass where the city's
 rate is 17.0 % ± 7.6.
 
-Intervals are Wilson score intervals, not `p ± z·√(p(1−p)/n)`: the textbook
-interval runs past 0 and 1, and collapses to zero width exactly where an
-assessment most needs one — a sample in which every unit agreed. "No errors in
-40 units" is 84–100 %, not certainty.
+User's accuracy uses Wilson score intervals rather than `p ± z·√(p(1−p)/n)`:
+the textbook interval runs past 0 and 1, and collapses to zero width exactly
+where an assessment most needs one — a sample in which every unit agreed. "No
+errors in 40 units" gives a 95 % Wilson interval of 91.2–100 %, not certainty.
+Stratified population estimates (the corrected pass rate, overall accuracy, and
+producer's accuracy) use Olofsson et al.'s stratified normal intervals clamped
+to [0, 1].
 
 The report also separates the disagreements that are **threshold effects**: a
 building the run puts at 29 % canopy and the surveyor at 31 % is the threshold

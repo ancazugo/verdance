@@ -62,6 +62,10 @@ def read_trees_unique(
         geo_trees_gdf = geo_trees_gdf[pd.to_numeric(geo_trees_gdf["tree_height"], errors="coerce") > tree_height]
     if "tree_area" in geo_trees_gdf.columns:
         geo_trees_gdf = geo_trees_gdf[pd.to_numeric(geo_trees_gdf["tree_area"], errors="coerce") > tree_area]
+    elif tree_area > 0 and not geo_trees_gdf.empty:
+        is_poly = geo_trees_gdf.geometry.geom_type.isin(["Polygon", "MultiPolygon"])
+        if is_poly.any():
+            geo_trees_gdf = geo_trees_gdf[~is_poly | (geo_trees_gdf.geometry.area > tree_area)]
 
     if geo_trees_gdf.empty:
         geo_trees_sdf = sedona.sql(
@@ -155,10 +159,10 @@ def process_geo_code(
 
     out_path = output_dir / f"T3_{_code_str(geo_code)}_{buffer}m.csv"
 
-    if out_path.exists() and not overwrite:
-        return pd.read_csv(out_path)
-
     try:
+        if out_path.exists() and not overwrite:
+            return pd.read_csv(out_path)
+
         geo_boundary_sdf = get_geometries(sedona, geo_level, geo_code, dissolve=True)
         geo_buildings_buffer_sdf = filter_buffer_geometries(
             sedona, geo_level, geo_code, "buildings", buffer, id_col="building_id"

@@ -390,6 +390,11 @@ def find_overlapping_rasters(boundary_gdf: gpd.GeoDataFrame, files_dir: Path, pa
     return result
 
 
+def sql_ident(name: str) -> str:
+    """Backtick-quote a Spark SQL column or table identifier."""
+    return "`" + str(name).replace("`", "``") + "`"
+
+
 def filter_buffer_geometries(
     sedona: SparkSession,
     geo_level: str,
@@ -410,15 +415,18 @@ def filter_buffer_geometries(
     `buffer` metres plus id_col).
     """
     sfx = view_suffix(geo_code)
+    q_geo = sql_ident(geo_level)
+    q_table = sql_ident(table_name)
+    q_id = sql_ident(id_col)
     if table_name == "buildings":
         query = f"""
         SELECT b.* FROM buildings b
         JOIN boundaries_buildings_overlay o ON b.building_id = o.building_id
-        WHERE o.{geo_level} = {sql_str(geo_code)}
+        WHERE o.{q_geo} = {sql_str(geo_code)}
         """
     else:
         query = f"""
-        SELECT b.* FROM {table_name} b, geo_boundary_{sfx} g
+        SELECT b.* FROM {q_table} b, geo_boundary_{sfx} g
         WHERE ST_Intersects(b.geometry, g.geometry)
         """
     geo_sdf = sedona.sql(query)
@@ -428,7 +436,7 @@ def filter_buffer_geometries(
         geom_expr = f"ST_Buffer(b.geometry, {buffer})" if buffer else "b.geometry"
         geo_buffer_sdf = sedona.sql(
             f"""
-            SELECT {geom_expr} AS geometry, b.{id_col}
+            SELECT {geom_expr} AS geometry, b.{q_id}
             FROM geo_{table_name}_{sfx} b
             """
         )
@@ -449,7 +457,7 @@ def get_geometries(sedona: SparkSession, geo_level: str, geo_code: str, dissolve
         f"""
         SELECT {query}
         FROM boundaries
-        WHERE {geo_level} = {sql_str(geo_code)}
+        WHERE {sql_ident(geo_level)} = {sql_str(geo_code)}
         """
     )
     geo_boundary_sdf.createOrReplaceTempView(f"geo_boundary_{view_suffix(geo_code)}")
@@ -465,12 +473,14 @@ def get_sub_geo_boundaries(
     dissolve) so that filter_buffer_geometries() continues to work correctly.
     """
     sfx = view_suffix(geo_code)
+    q_geo = sql_ident(geo_level)
+    q_sub = sql_ident(sub_geo_level)
     sdf = sedona.sql(
         f"""
-        SELECT {sub_geo_level}, ST_Union_Aggr(geometry) AS geometry
+        SELECT {q_sub}, ST_Union_Aggr(geometry) AS geometry
         FROM boundaries
-        WHERE {geo_level} = {sql_str(geo_code)}
-        GROUP BY {sub_geo_level}
+        WHERE {q_geo} = {sql_str(geo_code)}
+        GROUP BY {q_sub}
         """
     )
     sdf.createOrReplaceTempView(f"geo_sub_boundaries_{sfx}")
@@ -479,7 +489,7 @@ def get_sub_geo_boundaries(
         f"""
         SELECT ST_Union_Aggr(geometry) AS geometry
         FROM boundaries
-        WHERE {geo_level} = {sql_str(geo_code)}
+        WHERE {q_geo} = {sql_str(geo_code)}
         """
     ).createOrReplaceTempView(f"geo_boundary_{sfx}")
 
@@ -523,13 +533,30 @@ def canonical_building_id(value) -> str | None:
       identifier cannot be reported, and saying so is better than inventing the
       id `"nan"` or `""` and joining every such building to every other.
     """
-    if value is None or (isinstance(value, float) and pd.isna(value)) or value is pd.NA or value is pd.NaT:
+    from decimal import Decimal
+    import math
+    import numpy as np
+
+    if value is None or value is pd.NA or value is pd.NaT:
         return None
-    if isinstance(value, bool):
+    if isinstance(value, (bool, np.bool_)):
         # bool is an int subclass; True would canonicalise to "1" and collide
         # with a real id. Nothing sane produces it, so it is not a valid id.
         return None
-    if isinstance(value, float) and value.is_integer():
+    if isinstance(value, (float, np.floating)):
+        f = float(value)
+        if not math.isfinite(f):
+            return None
+        if f.is_integer():
+            return str(int(f))
+        return str(f)
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return None
+        if value == value.to_integral_value():
+            return str(int(value))
+        return format(value.normalize(), "f")
+    if isinstance(value, np.integer):
         return str(int(value))
     text = str(value).strip()
     return text or None

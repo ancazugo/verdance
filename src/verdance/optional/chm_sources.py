@@ -304,7 +304,7 @@ def footprint_dates(paths: list[str]) -> tuple[str, str] | None:
     for p in paths:
         fp = Path(p).with_suffix(".geojson")
         if fp.exists():
-            dates += [f["properties"].get("acq_date") for f in json.loads(fp.read_text()).get("features", [])]
+            dates += [(f.get("properties") or {}).get("acq_date") for f in json.loads(fp.read_text()).get("features", [])]
     dates = sorted(d for d in dates if d)
     return (dates[0], dates[-1]) if dates else None
 
