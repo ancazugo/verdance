@@ -79,7 +79,7 @@ def flag_under(
     criterion: str,
     column: str,
     *,
-    apply_canopy_bounds: bool = True,
+    bounds_column: str | None = None,
 ) -> pd.Series:
     """The criterion's verdict read from one column, as a nullable boolean.
 
@@ -87,7 +87,10 @@ def flag_under(
     - Criterion 300: a null distance with `t300_status == 'unreachable'` is `False`
       rather than unknown (T300 searched >= 300 m and found no park).
     - Criterion 30: when `canopy_cover_min`/`canopy_cover_max` belong to `column`
-      and straddle 30 %, the verdict is left unknown (`pd.NA`).
+      and straddle 30 %, the verdict is left unknown (`pd.NA`). The table holds one
+      pair of bounds, for the canopy column the rule was read from, which
+      `bounds_column` names. Unnamed, they are applied only where the table has a
+      single canopy column for them to belong to.
     """
     threshold, comparison = _TESTS[criterion]
     values = pd.to_numeric(frame[column], errors="coerce")
@@ -96,21 +99,17 @@ def flag_under(
     if criterion == "300" and "t300_status" in frame.columns:
         unreachable = values.isna() & (frame["t300_status"] == "unreachable")
         flag = flag.mask(unreachable, False)
-    if (
-        criterion == "30"
-        and apply_canopy_bounds
-        and {"canopy_cover_min", "canopy_cover_max"} <= set(frame.columns)
-    ):
-        lo = pd.to_numeric(frame["canopy_cover_min"], errors="coerce")
-        hi = pd.to_numeric(frame["canopy_cover_max"], errors="coerce")
-        has_bounds = lo.notna() & hi.notna()
-        # Only apply the bounds to rows whose observed column matches the
-        # bounded interval (preventing unit bounds from masking a separate
-        # building-buffer column, or vice versa).
-        compatible = has_bounds & values.notna() & (lo <= values + 0.05) & (values <= hi + 0.05)
-        straddles = compatible & (lo < threshold) & (hi >= threshold)
-        bounded = (lo >= threshold).astype("boolean").mask(straddles)
-        flag = flag.where(~compatible, bounded)
+    if criterion == "30" and {"canopy_cover_min", "canopy_cover_max"} <= set(frame.columns):
+        owner = bounds_column
+        if owner is None:
+            canopy_columns = list(available_settings(frame.columns).get("30", {}).values())
+            owner = canopy_columns[0] if len(canopy_columns) == 1 else None
+        if column == owner:
+            lo = pd.to_numeric(frame["canopy_cover_min"], errors="coerce")
+            hi = pd.to_numeric(frame["canopy_cover_max"], errors="coerce")
+            has_bounds = lo.notna() & hi.notna() & values.notna()
+            straddles = has_bounds & (lo < threshold) & (hi >= threshold)
+            flag = flag.where(~has_bounds, (lo >= threshold).astype("boolean").mask(straddles))
     return flag
 
 
@@ -124,14 +123,19 @@ def _weighted_rate(flags: pd.Series, weights: pd.Series) -> tuple[float, float |
     return total, float(100.0 * passed / total)
 
 
-def rate_under(frame: pd.DataFrame, choice: dict[str, str], weight_col: str | None = None) -> dict:
+def rate_under(
+    frame: pd.DataFrame, choice: dict[str, str], weight_col: str | None = None, bounds_column: str | None = None,
+) -> dict:
     """The combined pass rate when the rule is read under one choice of settings.
 
     The denominator is the buildings where all three criteria are known, which
     is `summarise_rule`'s convention — so a rate here and a rate in the unit
     table mean the same thing. `unknown` counts the rest.
     """
-    flags = pd.DataFrame({criterion: flag_under(frame, criterion, column) for criterion, column in choice.items()})
+    flags = pd.DataFrame({
+        criterion: flag_under(frame, criterion, column, bounds_column=bounds_column)
+        for criterion, column in choice.items()
+    })
     known = flags.notna().all(axis=1)
     passes = known & flags.fillna(False).all(axis=1)
     out = {
@@ -158,6 +162,7 @@ def sensitivity(
     settings: dict[str, dict[str, str]] | None = None,
     weight_col: str | None = None,
     labels: dict[str, str] | None = None,
+    bounds_column: str | None = None,
 ) -> dict:
     """Every pass rate this table supports, per criterion and combined.
 
@@ -166,6 +171,7 @@ def sensitivity(
     — the part of a published figure that is the analyst's choice rather than
     the city's greenery. Criteria the table can only read one way are named in
     `not_varied`, because a span computed over one option is not a span.
+    `bounds_column` names the canopy column the coverage bounds describe.
     """
     settings = settings if settings is not None else available_settings(frame.columns)
     labels = labels or {}
@@ -178,7 +184,7 @@ def sensitivity(
     for criterion, options in settings.items():
         rows_c = []
         for label, column in options.items():
-            flags = flag_under(frame, criterion, column)
+            flags = flag_under(frame, criterion, column, bounds_column=bounds_column)
             entry: dict = {
                 "setting": label,
                 "column": column,
@@ -199,7 +205,7 @@ def sensitivity(
         for choice in itertools.product(*(settings[name].items() for name in names)):
             labelled = {name: label for name, (label, _) in zip(names, choice)}
             columns = {name: column for name, (_, column) in zip(names, choice)}
-            row = rate_under(frame, columns, weight_col)
+            row = rate_under(frame, columns, weight_col, bounds_column)
             row["labels"] = labelled
             combinations.append(row)
 

@@ -363,7 +363,9 @@ def test_h8_h9_h10_vector_geom_name_renames_and_park_filters(tmp_path):
 def test_h11_h12_h13_validation_file_discovery_and_requirements(tmp_path):
     from verdance.config.requirements import missing_inputs
     from verdance.config.schema import ColumnMapping, DataPaths, OutputPaths, TreeSegmentationConfig, VerdanceConfig
-    from verdance.utils.data_processing import find_overlapping_files, load_trees_gdf, rename_tree_columns
+    from verdance.utils.data_processing import (
+        find_overlapping_files, load_trees_gdf, rename_tree_columns, stamp_searched_area,
+    )
     from verdance.validation import check_park_access_references, check_projection, check_tree_inventory
 
     # H11: GeoParquet census + 2-tile trees dir (tile 2 overlaps) + 2500-park access ref at end
@@ -419,6 +421,7 @@ def test_h11_h12_h13_validation_file_discovery_and_requirements(tmp_path):
     empty_dir.mkdir()
     gpd.GeoDataFrame({"treeID": pd.Series(dtype="int64"), "height": pd.Series(dtype="float64"), "area": pd.Series(dtype="float64")},
                      geometry=gpd.GeoSeries([], crs=CRS), crs=CRS).to_parquet(empty_dir / "trees_D1.parquet")
+    stamp_searched_area(empty_dir / "trees_D1.parquet", box(0, 0, 100, 100), CRS)
     loaded_empty = load_trees_gdf(empty_dir, bound, cfg)
     assert loaded_empty.empty
 

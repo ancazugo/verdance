@@ -106,6 +106,8 @@ def assess_run(
     """
     rule = rule or EvidenceRule()
     value_columns = value_columns or {}
+    # The table's one pair of coverage bounds describes the canopy column its rule was read from
+    bounds_column = value_columns.get("meets_30")
     report: dict = {
         "generated": date.today().isoformat(),
         "frame": frame_fingerprint(frame, id_column) if id_column in frame.columns else {"units": int(len(frame))},
@@ -202,10 +204,10 @@ def assess_run(
                 "units": int(len(in_city)),
                 "examined": int(len(sampled)),
                 "criteria": _one(in_city, sampled),
-                "sensitivity": sensitivity(in_city, weight_col=weight_col),
+                "sensitivity": sensitivity(in_city, weight_col=weight_col, bounds_column=bounds_column),
             }
         report["cities"] = cities
-    report["sensitivity"] = sensitivity(frame, weight_col=weight_col)
+    report["sensitivity"] = sensitivity(frame, weight_col=weight_col, bounds_column=bounds_column)
     if detection:
         report["detection"] = detection
     if local_target:

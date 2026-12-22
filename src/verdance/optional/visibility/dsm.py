@@ -171,10 +171,15 @@ def build_dsm(
     layers = crown_layers(np.asarray(target_crowns))
     crown_id = np.zeros((max(1, len(layers)), *shape), np.int32)
     for k, members in enumerate(layers):
-        rasterio.features.rasterize(
-            ((target_crowns[i], i + 1) for i in members),
-            out=crown_id[k], transform=transform, dtype="int32", all_touched=True,
-        )
+        # Touched cells first, so a crown smaller than a cell is still marked, then
+        # cell centres on top. Segmented crowns share edges: with touched cells
+        # alone the later neighbour took cells the vegetation surface gives to the
+        # earlier one, and that tree then hid itself.
+        for all_touched in (True, False):
+            rasterio.features.rasterize(
+                ((target_crowns[i], i + 1) for i in members),
+                out=crown_id[k], transform=transform, dtype="int32", all_touched=all_touched,
+            )
     return DSM(dsm, bldg, crown_id, x0, y0, res, ground)
 
 

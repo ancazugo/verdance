@@ -146,7 +146,11 @@ def zonal_heights(
                 if nodata is not None and not np.isnan(nodata):
                     # Compare in the band's native dtype before widening to float64 so
                     # float32 nodata values (e.g. -3.4028235e+38 or -9999.9) match exactly.
-                    nd_mask = raw == np.asarray(nodata, dtype=raw.dtype)
+                    # Integer bands are compared as they are: a nodata tag outside
+                    # the band's range (-9999 on uint8) matches nothing, and casting
+                    # it raises.
+                    is_float = np.issubdtype(raw.dtype, np.floating)
+                    nd_mask = raw == (np.asarray(nodata, dtype=raw.dtype) if is_float else nodata)
                 values = raw.astype(np.float64)
                 if nd_mask is not None:
                     values[nd_mask] = np.nan

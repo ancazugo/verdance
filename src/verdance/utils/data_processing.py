@@ -182,6 +182,52 @@ def convert_tree_units(gdf: gpd.GeoDataFrame, cfg) -> gpd.GeoDataFrame:
     return out
 
 
+_SEARCHED_AREA_KEY = b"verdance_searched_area"
+
+
+def stamp_searched_area(path: Path, area, crs: str) -> None:
+    """Record in a parquet file's metadata the ground that was searched for trees."""
+    import json
+    import pyarrow.parquet as pq
+
+    table = pq.read_table(path)
+    record = json.dumps({"wkt": area.wkt, "crs": str(crs)}).encode()
+    tmp = path.with_name(f".{path.name}.stamp.part")
+    try:
+        pq.write_table(table.replace_schema_metadata({**(table.schema.metadata or {}), _SEARCHED_AREA_KEY: record}), tmp)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _empty_file_searching(geo_boundary_gdf: gpd.GeoDataFrame, trees_dir: Path) -> Path | None:
+    """The tree file with no rows whose recorded search area holds the boundary, if any.
+
+    Tested at a point inside the boundary rather than by containment, because
+    callers pass it buffered by the distance they look beyond it.
+    """
+    import json
+    import pyarrow.parquet as pq
+    import shapely
+
+    boundary = shapely.union_all(geo_boundary_gdf.geometry.values)
+    if boundary is None or boundary.is_empty:
+        return None
+    inside = gpd.GeoSeries([boundary.representative_point()], crs=geo_boundary_gdf.crs)
+    for path in sorted(p for pattern in ("*.parquet", "*.geoparquet") for p in trees_dir.glob(pattern)):
+        try:
+            meta = pq.read_metadata(path)
+            record = (meta.metadata or {}).get(_SEARCHED_AREA_KEY)
+            if meta.num_rows or not record:
+                continue
+            searched = json.loads(record)
+            if shapely.from_wkt(searched["wkt"]).intersects(inside.to_crs(searched["crs"]).iloc[0]):
+                return path
+        except Exception as e:
+            logger.warning(f"Could not read what {path.name} covers: {e}")
+    return None
+
+
 def load_trees_gdf(
     trees_dir: Path,
     geo_boundary_gdf: gpd.GeoDataFrame,
@@ -203,8 +249,6 @@ def load_trees_gdf(
     elif not trees_dir.exists():
         raise FileNotFoundError(f"Tree path does not exist: {trees_dir}")
     else:
-        import math
-
         layer = cfg.columns.tree_layer
         fallback_crs = cfg.data.trees_crs
         paths = find_overlapping_files(
@@ -218,24 +262,13 @@ def load_trees_gdf(
         )
         logger.debug(f"Found {len(paths)} tree vector files")
         if not paths:
-            # A treeless region segmented by `-p Trees` writes a valid 0-row parquet
-            # whose bbox is NaN and is skipped by `find_overlapping_files`. If the
-            # directory holds any 0-row tree file, return that empty frame rather
-            # than failing the region with FileNotFoundError.
-            all_files = sorted(
-                p for pat in ("*.gpkg", "*.parquet", "*.geoparquet") for p in trees_dir.glob(pat)
-            )
-            empty_template = None
-            for p in all_files:
-                try:
-                    bbox, _ = _vector_bounds_and_crs(p, layer=layer)
-                    if all(math.isnan(v) for v in bbox):
-                        empty_template = _with_tree_crs(read_tree_file(p, cfg), cfg, p)
-                        break
-                except Exception:
-                    continue
-            if empty_template is not None:
-                trees_gdf = empty_template
+            # A treeless region segmented by `-p Trees` is a file with no rows, and
+            # so with no extent to overlap anything. It counts as an answer only for
+            # the ground it records having searched: taking any empty file in the
+            # directory published 0 trees for regions whose own file was missing.
+            searched = _empty_file_searching(geo_boundary_gdf, trees_dir)
+            if searched is not None:
+                trees_gdf = _with_tree_crs(read_tree_file(searched, cfg), cfg, searched)
             else:
                 raise FileNotFoundError(f"No tree .gpkg/.parquet files in {trees_dir} overlap the boundary")
         else:
