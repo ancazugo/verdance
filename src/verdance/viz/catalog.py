@@ -12,7 +12,7 @@ from pathlib import Path
 
 from ..config.schema import WEIGHT_UNITS, VerdanceConfig
 from ..dggs import SYSTEM_NAMES
-from ..merge import RULE_MAX_DISTANCE, RULE_MIN_CANOPY, RULE_MIN_TREES, _buffers_in
+from ..merge import RULE_MAX_DISTANCE, RULE_MIN_CANOPY, RULE_MIN_TREES, _buffers_in, spectral_record
 from ..utils.manifest import read_module_status
 from ..utils.run_status import region_evidence, regions_with_output
 
@@ -132,6 +132,8 @@ class Catalog:
     rule_gradients: dict[str, str] = field(default_factory=dict)
     t3_metric: str | None = None
     """Which metric the run's `meets_3` followed, from Merge's `verdance_rule` record."""
+    spectral: dict | None = None
+    """How the satellite indices were measured, from the Spectral run's own record."""
 
     def fingerprint_paths(self) -> list[Path]:
         """Every input file the viz store is built from, for staleness checks."""
@@ -232,6 +234,11 @@ def describe(name: str, module: str = "", t3_metric: str | None = None) -> Metri
         return Metric(name, "Buildings in unit", module or "Other", "count")
     if base in ("total_trees", "tree_count"):
         return Metric(name, "Trees in unit", module or "Tree_count", "count", better="high")
+    if base == "NDVI":
+        return Metric(name, "Greenness (NDVI)", module or "Spectral", "index", better="high")
+    if base in ("NDWI", "NDBI"):
+        what = "Open water" if base == "NDWI" else "Built-up ground"
+        return Metric(name, f"{what} ({base})", module or "Spectral", "index")
     return Metric(name, label, module or "Other", "index" if module == "Spectral" else "value")
 
 
@@ -632,4 +639,5 @@ def build_catalog(cfg: VerdanceConfig) -> Catalog:
         parks=_park_source(cfg, db),
         rule_gradients=_rule_gradients(db),
         t3_metric=_t3_metric(db),
+        spectral=spectral_record(cfg),
     )

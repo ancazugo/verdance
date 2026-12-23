@@ -1,0 +1,114 @@
+"""What each dashboard metric is, how it was measured, and which ones stay out of the list."""
+
+import pytest
+
+pytest.importorskip("duckdb")
+
+from verdance.viz.catalog import build_catalog, describe
+from verdance.viz.explain import explain, is_bookkeeping, metric_basis, metric_group
+from verdance.viz.store import connect, ensure_store, read_meta
+from viz_fixtures import make_config, make_outputs
+
+KEYS = ("what", "how", "source", "read")
+
+
+@pytest.mark.parametrize("name,basis", [
+    ("canopy_cover", "area"), ("total_trees", "area"), ("NDVI", "area"), ("n_buildings", "area"),
+    ("clear_observations", "area"),
+    ("tree_count_50m", "building_mean"), ("mean_tree_count_50m", "building_mean"),
+    ("visible_trees_ground_50m", "building_mean"), ("building_canopy_cover_100m", "building_mean"),
+    ("park_distance_euclidean", "building_mean"), ("share_visible_100m", "building_mean"),
+    ("water_distance", "building_mean"), ("mean_criteria_met", "building_mean"),
+    ("pct_meets_3_30_300", "building_share"), ("pct_dwellings_meets_30", "building_share"),
+])
+def test_basis_of_area_metrics(name, basis):
+    assert metric_basis(name, "LSOA21CD") == basis
+
+
+def test_basis_of_buildings_and_pixels():
+    assert metric_basis("tree_count_50m", "buildings") == "building"
+    assert metric_basis("NDVI", "satellite") == "pixel"
+
+
+def test_groups_name_how_the_number_came_about():
+    assert metric_group("canopy_cover", "area") == "Measured across the area"
+    assert metric_group("tree_count_50m", "building_mean") == "Average of its buildings"
+    assert metric_group("pct_meets_3", "building_share") == "Share of its buildings"
+    assert metric_group("meets_3_30_300", "building") == "The rule"
+    assert metric_group("criteria_met", "building") == "The rule"
+    assert metric_group("tree_count_50m", "building") == "3 · Trees"
+    assert metric_group("visible_trees_50m", "building") == "3 · Trees"
+    assert metric_group("building_canopy_cover_100m", "building") == "30 · Canopy"
+    assert metric_group("distance_euclidean", "building") == "300 · Parks"
+    assert metric_group("building_height", "building") == "The building"
+
+
+def test_bookkeeping_is_hidden_and_results_are_not():
+    for n in ("evaluated_meets_3", "pass_meets_30", "fail_meets_300", "unknown_meets_3_30_300",
+              "evaluated_dwellings_meets_3", "eligible_dwellings", "unweighted_buildings",
+              "eligible_buildings", "canopy_cover_min", "canopy_cover_max", "heightless_crown_pct",
+              "mean_unit_canopy_cover", "pct_meets_3_proximity", "meets_3_30_300_proximity",
+              "pct_dwellings_meets_3_proximity", "criteria_met_proximity", "mean_criteria_met_proximity"):
+        assert is_bookkeeping(n, "proximity"), n
+    for n in ("canopy_cover", "pct_meets_3", "pct_meets_3_visibility", "clear_observations", "criteria_met",
+              "tree_count_50m", "total_trees"):
+        assert not is_bookkeeping(n, "proximity"), n
+
+
+def test_no_rule_reading_is_hidden_when_the_run_does_not_say_which_it_used():
+    assert not is_bookkeeping("meets_3_proximity", None)
+    assert not is_bookkeeping("meets_3_visibility", None)
+
+
+def test_an_average_says_it_was_measured_at_each_building():
+    e = explain("tree_count_50m", "Merge", "building_mean")
+    assert "each building" in e["how"] and "average" in e["how"].lower()
+
+
+def test_the_view_share_is_not_described_as_an_average_of_buildings_in_merge():
+    # Merge takes it over all building-tree pairs, so a building with many trees counts for more
+    assert "pairs" in explain("share_visible_50m", "Merge", "building_mean")["how"]
+
+
+def test_satellite_explanation_names_the_runs_dates_and_composite():
+    e = explain("NDVI", "Spectral", "pixel", {"windows": [["2024-01-01", "2024-12-31"]], "composite": "max"})
+    assert "2024-01-01" in e["how"] and "highest" in e["how"]
+    assert "greenest" in e["read"]
+    median = explain("NDVI", "Spectral", "pixel", {"windows": [["2024-01-01", "2024-12-31"]], "composite": "median"})
+    assert "highest" not in median["how"] and "greenest" not in median["read"]
+
+
+def test_satellite_explanation_without_a_record_claims_no_dates():
+    e = explain("NDVI", "Spectral", "area")
+    assert "None" not in " ".join(e.values()) and "20" not in e["how"]
+
+
+def test_the_rules_three_says_which_trees_were_counted():
+    assert "in view" in explain("meets_3", "Rule", "building", t3_metric="visibility")["what"]
+    assert "in view" not in explain("meets_3", "Rule", "building", t3_metric="proximity")["what"]
+
+
+def test_every_metric_in_a_store_is_explained(tmp_path):
+    make_outputs(tmp_path, merged=True)
+    con = connect(ensure_store(build_catalog(make_config(tmp_path))), read_only=True)
+    try:
+        meta = read_meta(con)
+    finally:
+        con.close()
+    metrics = [m for layer in meta["layers"].values() for m in layer["metrics"]]
+    assert metrics
+    for m in metrics:
+        assert all(m["explain"][k] for k in KEYS), m["name"]
+        assert m["group"] and m["basis"] and m["hidden"] in (True, False)
+    dist = {m["name"]: m for m in meta["layers"]["DIST"]["metrics"]}
+    assert (dist["canopy_cover"]["basis"], dist["tree_count_50m"]["basis"]) == ("area", "building_mean")
+    assert all(m["explain"]["what"] for m in meta["summary"]["medians"])
+
+
+def test_an_unknown_column_still_gets_an_honest_explanation():
+    e = explain("my_column", "Other", "area")
+    assert "my column" in e["what"] and e["read"]
+
+
+def test_greener_ndvi_is_the_good_end():
+    assert describe("NDVI", "Spectral").better == "high"

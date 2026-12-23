@@ -19,8 +19,9 @@ import duckdb
 from loguru import logger
 
 from .catalog import BUILDING_KEY, CRITERIA_MET, RULE_FLAGS, T3_METRICS, Catalog, Source, UnitLayer, describe
+from .explain import explain, is_bookkeeping, metric_basis, metric_group
 
-STORE_VERSION = 12  # 12: scoped/normalised zero-fill, park function filter, tree layer/CRS/units; 11: unit key & observed_area canopy
+STORE_VERSION = 13  # 13: explanations and groups; 12: scoped/normalised zero-fill, park function filter, tree layer/CRS/units; 11: unit key & observed_area canopy
 # building columns holding a census unit's name, e.g. "name:ADM3_code"
 NAME_PREFIX = "name:"
 N_CLASSES = 7
@@ -552,7 +553,7 @@ def study_summary(con: duckdb.DuckDBPyConnection, catalog: Catalog, layers: dict
                 f"SELECT median({col}) FILTER (WHERE {col} IS NOT NULL AND isfinite(CAST({col} AS DOUBLE))) FROM buildings"
             ).fetchone()[0]
             summary["medians"].append(
-                asdict(describe(metric, t3_metric=catalog.t3_metric)) | {"value": _sanitize_json(median)}
+                _metric_meta(metric, "", catalog, "buildings", building_metrics) | {"value": _sanitize_json(median)}
             )
 
     summary["canopy_cover"] = _study_canopy(con, catalog)
@@ -695,7 +696,13 @@ def build_store(catalog: Catalog, path: Path, include_trees: bool = True) -> Non
 
 
 def _metric_meta(metric: str, module: str, catalog: Catalog, layer: str, layer_metrics: list[str]) -> dict:
-    meta = asdict(describe(metric, module, catalog.t3_metric))
+    basis = metric_basis(metric, layer)
+    meta = asdict(describe(metric, module, catalog.t3_metric)) | {
+        "basis": basis,
+        "group": metric_group(metric, basis),
+        "hidden": is_bookkeeping(metric, catalog.t3_metric),
+        "explain": explain(metric, module, basis, catalog.spectral, catalog.t3_metric),
+    }
     if layer == "buildings" and catalog.rule_gradients.get(metric) in layer_metrics:
         meta["gradient"] = catalog.rule_gradients[metric]
     return meta
