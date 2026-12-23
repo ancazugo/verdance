@@ -13,41 +13,35 @@
     <h1><span class="wordmark">verdance</span> <span id="area-name"></span></h1>
   </header>
 
-  <section class="sec" id="sec-map">
-    <h2 class="sec-title">Map</h2>
-    <label class="label" for="basemap">Basemap</label>
-    <select id="basemap"></select>
-    <h3 class="label">Overlays</h3>
-    <label class="row" id="parks-row"><input type="checkbox" id="show-parks"> Parks <span class="muted" id="parks-note"></span></label>
-    <label class="row" id="trees-row"><input type="checkbox" id="show-trees"> Trees <span class="muted" id="trees-note"></span></label>
-    <div id="parks-legend"></div>
-    <div id="outlines-controls">
-      <h3 class="label">Boundary lines</h3>
-      <div id="outlines"></div>
+  <section class="sec" id="sec-show">
+    <h2 class="label" id="show-label">Show</h2>
+    <div class="seg" id="show" role="group" aria-labelledby="show-label">
+      <button type="button" data-value="buildings">Buildings</button><button type="button" data-value="areas">Areas</button><button type="button" data-value="satellite">Satellite</button>
     </div>
+    <p class="hint" id="show-note"></p>
+    <div id="level-row">
+      <label class="label" for="unit-layer">Level</label>
+      <select id="unit-layer"></select>
+    </div>
+    <span class="label" id="metric-label">Colour by</span>
+    <div id="metric-picker"></div>
+    <div id="panel"></div>
   </section>
 
-  <section class="sec" id="sec-buildings">
-    <h2 class="sec-title">Buildings <label class="show"><input type="checkbox" id="show-buildings" checked> show</label></h2>
-    <p class="hint">One value per building footprint.</p>
-    <label class="label" for="building-metric">Metric</label>
-    <select id="building-metric"></select>
-    <div id="buildings-panel"></div>
-  </section>
-
-  <section class="sec" id="sec-units">
-    <h2 class="sec-title">Areas <label class="show"><input type="checkbox" id="show-units"> show</label></h2>
-    <p class="hint">Census units or grid cells: values measured per area, or averaged over the buildings inside.</p>
-    <label class="label" for="unit-layer">Level</label>
-    <select id="unit-layer"></select>
-    <div class="seg" id="unit-style" role="group" aria-label="How areas are drawn">
-      <button type="button" data-value="outline" class="on">Outline only</button><button type="button" data-value="fill">Fill by metric</button>
-    </div>
-    <div id="unit-fill" hidden>
-      <label class="label" for="unit-metric">Metric</label>
-      <select id="unit-metric"></select>
-      <div id="units-panel"></div>
-    </div>
+  <section class="sec">
+    <details id="map-layers">
+      <summary>Map layers</summary>
+      <label class="label" for="basemap">Basemap</label>
+      <select id="basemap"></select>
+      <h3 class="label">Overlays</h3>
+      <label class="row" id="parks-row"><input type="checkbox" id="show-parks"> Parks <span class="muted" id="parks-note"></span></label>
+      <label class="row" id="trees-row"><input type="checkbox" id="show-trees"> Trees <span class="muted" id="trees-note"></span></label>
+      <div id="parks-legend"></div>
+      <div id="outlines-controls">
+        <h3 class="label">Boundary lines</h3>
+        <div id="outlines"></div>
+      </div>
+    </details>
   </section>
 </aside>
 
@@ -63,6 +57,7 @@
 </section>
 
 <script src="/static/vendor/maplibre-gl.js"></script>
+<script src="/static/metric-picker.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

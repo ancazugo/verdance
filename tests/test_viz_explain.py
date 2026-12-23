@@ -5,7 +5,7 @@ import pytest
 pytest.importorskip("duckdb")
 
 from verdance.viz.catalog import build_catalog, describe
-from verdance.viz.explain import explain, is_bookkeeping, metric_basis, metric_group
+from verdance.viz.explain import GROUPS, explain, explain_study_canopy, is_bookkeeping, metric_basis, metric_group
 from verdance.viz.store import connect, ensure_store, read_meta
 from viz_fixtures import make_config, make_outputs
 
@@ -120,3 +120,17 @@ def test_an_unknown_column_still_gets_an_honest_explanation():
 
 def test_greener_ndvi_is_the_good_end():
     assert describe("NDVI", "Spectral").better == "high"
+
+
+def test_every_group_has_a_place_in_the_list():
+    """The page lists groups in this order; one it does not know would be lost."""
+    names = ["meets_3", "tree_count_50m", "building_canopy_cover_50m", "distance_euclidean", "building_height"]
+    groups = [metric_group(n, "building") for n in names]
+    groups += [metric_group("x", b) for b in ("area", "building_mean", "building_share", "pixel")]
+    assert groups == list(GROUPS)
+
+
+def test_the_study_wide_canopy_figure_says_what_it_divides():
+    e = explain_study_canopy(1200, "LSOA")
+    assert "1,200 LSOA" in e["how"] and "total" in e["how"]
+    assert all(e[k] for k in ("what", "how", "source", "read"))

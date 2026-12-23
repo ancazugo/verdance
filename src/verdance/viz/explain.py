@@ -19,6 +19,9 @@ AREA_GROUPS = {
     "building_share": "Share of its buildings",
 }
 
+GROUPS = ("The rule", "3 · Trees", "30 · Canopy", "300 · Parks", "The building", *AREA_GROUPS.values(), "Satellite")
+"""Every heading metrics are listed under, in the order the page shows them."""
+
 _UNITS = "|".join(WEIGHT_UNITS)
 _PER_BUILDING = re.compile(
     r"mean_\w+|tree_count_\d+m|visible_trees(_ground)?_\d+m|share_visible_\d+m|building_canopy_cover_\d+m"
@@ -250,3 +253,13 @@ def explain(
     elif basis == "area" and (_COUNTS.fullmatch(name) or name == "n_buildings"):
         basis_text = "Counted over the area's buildings."
     return {"what": what, "how": " ".join(filter(None, [how, basis_text])), "source": source, "read": read}
+
+
+def explain_study_canopy(units: int, level: str) -> dict[str, str]:
+    """`explain`, for the one canopy figure of the whole study area."""
+    return {
+        "what": "The share of the study area that lies under tree crowns.",
+        "how": f"The total canopy divided by the total measured area of its {units:,} {level} units, so large units count for more.",
+        "source": "The study's canopy data",
+        "read": "It describes the whole area. Individual neighbourhoods can be far above or below it.",
+    }

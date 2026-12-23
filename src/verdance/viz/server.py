@@ -21,6 +21,7 @@ from urllib.parse import unquote
 
 from loguru import logger
 
+from .explain import GROUPS
 from .raster_tiles import parse_ramp
 from .store import _dumps_json
 from .tiles import MIN_ZOOM, TileStore
@@ -46,6 +47,7 @@ def _catalog_payload(store: TileStore) -> dict:
         "trees": meta.get("trees"),
         "parks": meta.get("parks"),
         "satellite": {k: satellite[k] for k in ("metrics", "bounds")} if satellite else None,
+        "groups": GROUPS,
         "summary": meta.get("summary"),
         "min_zoom": MIN_ZOOM,
     }

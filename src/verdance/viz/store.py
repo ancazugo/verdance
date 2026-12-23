@@ -19,7 +19,7 @@ import duckdb
 from loguru import logger
 
 from .catalog import BUILDING_KEY, CRITERIA_MET, RULE_FLAGS, T3_METRICS, Catalog, Source, UnitLayer, describe
-from .explain import SATELLITE, explain, is_bookkeeping, metric_basis, metric_group
+from .explain import SATELLITE, explain, explain_study_canopy, is_bookkeeping, metric_basis, metric_group
 
 STORE_VERSION = 13  # 13: explanations, groups and the satellite layer; 12: scoped/normalised zero-fill, park function filter, tree layer/CRS/units; 11: unit key & observed_area canopy
 # building columns holding a census unit's name, e.g. "name:ADM3_code"
@@ -654,7 +654,10 @@ def _study_canopy(con: duckdb.DuckDBPyConnection, catalog: Catalog) -> dict | No
                 WHERE cc IS NOT NULL AND isfinite(CAST(cc AS DOUBLE)) AND w > 0 AND isfinite(CAST(w AS DOUBLE))
             """).fetchone()
             if row[0] is not None and math.isfinite(row[0]):
-                return {"value": float(row[0]), "units": row[1], "layer": layer.label}
+                return {
+                    "value": float(row[0]), "units": row[1], "layer": layer.label, "label": "Canopy cover",
+                    "explain": explain_study_canopy(row[1], layer.label),
+                }
     return None
 
 
