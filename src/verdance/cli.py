@@ -220,13 +220,8 @@ def run(
     if (dggs is None) != (dggs_resolution is None):
         typer.echo("Error: --dggs and --dggs_resolution must be provided together (or via config)", err=True)
         raise typer.Exit(1)
-    if dggs is not None and process == "Spectral":
-        # Spectral aggregates server-side on a GEE boundaries asset, so grid cells don't apply
-        if dggs_from_cli:
-            typer.echo("Error: Spectral uses a GEE boundaries asset and does not support --dggs", err=True)
-            raise typer.Exit(1)
-        logger.warning("Spectral does not support DGGS aggregation — ignoring dggs from config")
-        dggs = dggs_resolution = None
+    # A grid set in the config adds cells to a Spectral run, which measures the census units first
+    adds_cells = process == "Spectral" and not dggs_from_cli
     if dggs is not None:
         if dggs not in SYSTEM_NAMES:
             typer.echo(f"Error: --dggs must be one of {SYSTEM_NAMES}, got '{dggs}'", err=True)
@@ -235,11 +230,12 @@ def run(
         if not lo <= dggs_resolution <= hi:
             typer.echo(f"Error: --dggs_resolution for {dggs} must be between {lo} and {hi}, got {dggs_resolution}", err=True)
             raise typer.Exit(1)
-        if sub_geo_level:
+        if sub_geo_level and not adds_cells:
             typer.echo("Error: --sub_geo_level cannot be combined with --dggs (grid cells replace the sub-geography)", err=True)
             raise typer.Exit(1)
-        sub_geo_level = get_system(dggs).column_name(dggs_resolution)
-    elif sub_geo_level and sub_geo_level not in geo_levels:
+        if not adds_cells:
+            sub_geo_level = get_system(dggs).column_name(dggs_resolution)
+    if (dggs is None or adds_cells) and sub_geo_level and sub_geo_level not in geo_levels:
         typer.echo(f"Error: --sub_geo_level '{sub_geo_level}' not in config.columns.geo_levels: {geo_levels}", err=True)
         raise typer.Exit(1)
 
@@ -296,6 +292,12 @@ def run(
         return
 
     if process == "Spectral":
+        if dggs is not None and not adds_cells:
+            if problem := _run_spectral_cells(cfg, dggs, dggs_resolution, geo_level or geo_levels[0], geo_code):
+                typer.echo(f"Error: {problem}", err=True)
+                raise typer.Exit(1)
+            return
+
         import pandas as pd
 
         from .optional.spectral import date_windows, process_geo_code as process_spectral, setup_gee
@@ -372,6 +374,9 @@ def run(
             logger.info("Spectral: the satellite raster covers the whole study area, so a --geo_code run leaves it as it is")
         elif spectral_raster:
             _save_spectral_raster(cfg, dirs["database"], params, overwrite)
+        if dggs is not None:
+            if problem := _run_spectral_cells(cfg, dggs, dggs_resolution, spectral_geo_level, geo_code):
+                logger.warning(f"Spectral: no values for the config's {dggs} cells: {problem}")
         return
 
     from .api import PROCESS_FNS as _PROCESS_FNS, run_process_code as _run_process
@@ -486,6 +491,60 @@ def _save_spectral_raster(cfg, db_dir: Path, params: dict, overwrite: bool) -> N
         )
         raise typer.Exit(1)
     logger.info(f"Spectral: satellite raster written to {path}")
+
+
+def _run_spectral_cells(cfg, dggs: str, dggs_resolution: int, geo_level: str, geo_code: str | None) -> str | None:
+    """Measure grid cells from the satellite raster, one CSV per region as for census units.
+
+    Needs no Earth Engine. Returns what is missing when the cells cannot be
+    measured, else None.
+    """
+    import geopandas as gpd
+
+    from .optional.spectral_raster import RASTER_NAME, aggregate_to_cells, raster_params
+    from .pipeline import ensure_dggs_files, setup_output_dirs, unit_output_name
+    from .utils.data_processing import with_parent_code, write_csv_atomic
+    from .utils.manifest import _code_str
+    from .utils.sedona_config import get_spark
+
+    dirs = setup_output_dirs(cfg)
+    db_dir, raster = dirs["database"], dirs["database"] / RASTER_NAME
+    params = raster_params(raster)
+    if params is None:
+        return f"grid cells are measured from database/{RASTER_NAME}, which does not exist yet. Run Spectral without --dggs first"
+    system = get_system(dggs)
+    cells_path = db_dir / f"{system.name}_boundaries_res{dggs_resolution}.parquet"
+    if not cells_path.exists():
+        if not (db_dir / "census_boundaries.parquet").exists():
+            return "the grid is built from database/census_boundaries.parquet, which any other process writes. Run one first"
+        cells_path, _ = ensure_dggs_files(get_spark(), db_dir, cfg, dggs, dggs_resolution, build_overlay=False)
+
+    start, id_col = time.time(), system.column_name(dggs_resolution)
+    cells = gpd.read_parquet(cells_path)
+    codes = [geo_code] if geo_code is not None else list(cells[geo_level].dropna().unique())
+    out_dir = dirs["base"] / unit_output_name("Spectral", dggs, dggs_resolution)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    succeeded, failed = [], []
+    for code in tqdm(codes, desc="Regions"):
+        try:
+            key = _code_str(code)
+            inside = cells[cells[geo_level].map(_code_str) == key]
+            if inside.empty:
+                raise ValueError(f"no {id_col} cell has its centre in {code}")
+            df = aggregate_to_cells(raster, inside, id_col, params.get("min_observations", 1))
+            write_csv_atomic(with_parent_code(df, geo_level, code, id_col), out_dir / f"Spectral_{key}.csv")
+            succeeded.append(code)
+        except Exception:
+            logger.exception(f"Spectral: error processing the {id_col} cells of {code}")
+            failed.append(code)
+    write_run_manifest(
+        out_dir, "Spectral", codes, succeeded, failed, cfg=cfg, duration_s=time.time() - start,
+        # the raster's own settings, not this command's: they are what the cells were measured with
+        extra={"geo_level": geo_level, "sub_geo_level": id_col, "inputs_key": provenance.inputs_key(cfg), "params": params},
+        merge_existing=(geo_code is not None),
+    )
+    logger.info(f"Spectral: {id_col} cells measured in {len(succeeded)}/{len(codes)} regions")
+    return None
 
 
 def _run_heights(cfg, overwrite: bool, rebuild_cache: bool = False) -> None:

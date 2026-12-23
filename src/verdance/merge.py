@@ -63,9 +63,8 @@ def module_output_dirs(
         "T3": base_dir / "T3",
         "T30_buildings": base_dir / "T30_buildings",
         "Visibility": base_dir / "Visibility",
-        "Spectral": base_dir / "Spectral",
     }
-    for module in ("T30", "T300", "Tree_count"):
+    for module in ("T30", "T300", "Tree_count", "Spectral"):
         dirs[module] = base_dir / unit_output_name(module, dggs, dggs_resolution)
     return dirs
 
@@ -157,8 +156,8 @@ def merge_output_csv(
     """Consolidate the per-geo CSV files of each module into one parquet per module.
 
     Modules with no CSV output (e.g. Spectral when it was never run) are
-    skipped with a warning instead of failing. With a DGGS, T30 and Tree_count
-    are read from (and written to) their grid-suffixed names, e.g. T30_h3_9.
+    skipped with a warning instead of failing. With a DGGS, T30, Tree_count and
+    Spectral are read from (and written to) their grid-suffixed names, e.g. T30_h3_9.
 
     A region its module's manifest records as failed contributes nothing, even
     where an earlier run left a CSV for it (see `_region_csvs`).
@@ -254,13 +253,13 @@ def read_parquet_files(
             f"Missing consolidated outputs for: {missing}. Run those modules before Merge."
         )
 
-    spectral_parquet = db_dir / "Spectral.parquet"
-    # Spectral is always keyed by census sub_geo_level, never DGGS cells
-    has_spectral = dggs is None and spectral_parquet.exists()
+    spectral_name = unit_output_name("Spectral", dggs, dggs_resolution)
+    spectral_parquet = db_dir / f"{spectral_name}.parquet"
+    has_spectral = spectral_parquet.exists()
     if has_spectral:
         sedona.read.format("parquet").load(str(spectral_parquet)).createOrReplaceTempView("spectral")
-    elif dggs is None:
-        logger.warning("No Spectral output found — merged table will omit spectral indices")
+    else:
+        logger.warning(f"No {spectral_name} output found — merged table will omit spectral indices")
 
     t30_buildings_buffers = _buffers_in(db_dir, "T30_buildings", "parquet")
     for buffer in t30_buildings_buffers:

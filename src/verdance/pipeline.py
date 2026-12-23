@@ -783,7 +783,7 @@ def build_buildings_overlay(db_dir: Path, cfg: VerdanceConfig) -> None:
 
 # Modules whose outputs are keyed by the sub-geo unit; in DGGS mode they are
 # written under grid-suffixed names so grid and census-unit results coexist
-UNIT_LEVEL_OUTPUTS = ("T30", "Tree_count", "T3_30_300_spectral", "T3_30_300_buildings", "merge_outcome")
+UNIT_LEVEL_OUTPUTS = ("T30", "Tree_count", "Spectral", "T3_30_300_spectral", "T3_30_300_buildings", "merge_outcome")
 
 
 def unit_output_name(name: str, dggs: str | None = None, dggs_resolution: int | None = None) -> str:

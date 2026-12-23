@@ -15,14 +15,22 @@ from typing import TYPE_CHECKING
 
 import geopandas as gpd
 import numpy as np
+import pandas as pd
 import rasterio
 from affine import Affine
 from loguru import logger
 from rasterio.enums import Resampling
+from rasterio.features import geometry_mask
 from rasterio.windows import Window
 from shapely.geometry import box
 
-from .spectral import OBSERVATIONS_COLUMN, build_collection, composite_indices, over_memory_limit
+from .spectral import (
+    OBSERVATIONS_COLUMN,
+    build_collection,
+    composite_indices,
+    mark_sparse_observations,
+    over_memory_limit,
+)
 
 if TYPE_CHECKING:
     import ee
@@ -205,3 +213,53 @@ def download_spectral_raster(
         pool.shutdown(wait=True, cancel_futures=True)
         tmp.unlink(missing_ok=True)
     return path
+
+
+def _cell_pixels(src: rasterio.DatasetReader, cell) -> np.ndarray:
+    """`(bands, n)` values of the pixels centred in a cell, or of the one under it if it holds none."""
+    left, bottom, right, top = cell.bounds
+    inverse = ~src.transform
+    (col0, row0), (col1, row1) = inverse * (left, top), inverse * (right, bottom)
+    col0, row0 = max(math.floor(col0), 0), max(math.floor(row0), 0)
+    col1, row1 = min(math.ceil(col1), src.width), min(math.ceil(row1), src.height)
+    if col1 <= col0 or row1 <= row0:
+        return np.empty((src.count, 0), dtype="float32")
+    window = Window(col0, row0, col1 - col0, row1 - row0)
+    pixels = src.read(window=window)
+    inside = geometry_mask([cell], pixels.shape[1:], src.window_transform(window), invert=True)
+    if not inside.any():
+        point = cell.representative_point()
+        col, row = (math.floor(v) for v in inverse * (point.x, point.y))
+        inside[min(max(row - row0, 0), inside.shape[0] - 1), min(max(col - col0, 0), inside.shape[1] - 1)] = True
+    return pixels[:, inside]
+
+
+def aggregate_to_cells(raster: Path, cells: gpd.GeoDataFrame, id_col: str, min_observations: int = 1) -> pd.DataFrame:
+    """Median satellite values of each grid cell: `id_col`, one column per index and `clear_observations`.
+
+    The median over pixels is the reduction Earth Engine applies to census
+    units. A cell is measured whole, past the edge of the study area where it
+    crosses it. A cell seen clear fewer than `min_observations` times is unknown.
+    """
+    rows, cut_off = [], 0
+    with rasterio.open(raster) as src:
+        names = list(src.descriptions)
+        clear = names.index(OBSERVATIONS_COLUMN)
+        for cell in cells.to_crs(src.crs).geometry:
+            values = _cell_pixels(src, cell)
+            fetched = values[:, values[clear] != src.nodata]
+            expected = cell.area / PIXEL_M**2
+            cut_off += expected > 4 and fetched.shape[1] < 0.9 * expected
+            medians = []
+            for band in fetched:
+                valid = band[(band != src.nodata) & np.isfinite(band)]
+                medians.append(float(np.median(valid)) if valid.size else math.nan)
+            rows.append(medians)
+    if cut_off:
+        logger.warning(
+            f"Spectral: {cut_off}/{len(cells)} cells reach more than 1 km past the study area and are measured "
+            "on the part inside that distance"
+        )
+    out = pd.DataFrame(rows, columns=names)
+    out.insert(0, id_col, cells[id_col].to_numpy())
+    return mark_sparse_observations(out, [n for n in names if n != OBSERVATIONS_COLUMN], min_observations)

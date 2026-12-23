@@ -454,7 +454,7 @@ def _rule_parquet(db: Path) -> Path | None:
 def _unit_sources(base: Path, db: Path, census_levels: list[str] | None = None) -> list[Source]:
     """Native unit-level outputs keyed on the finest geography column they carry.
 
-    Census-unit runs use the plain names; DGGS runs of T30, Tree_count and
+    Census-unit runs use the plain names; DGGS runs of T30, Tree_count, Spectral and
     Merge use grid-suffixed ones (T30_h3_9/, T3_30_300_spectral_h3_9.parquet).
     T30, Tree_count and Spectral record the parent `geo_level` beside
     `sub_geo_level` via `with_parent_code()` (and Spectral's GEE properties
@@ -487,8 +487,6 @@ def _unit_sources(base: Path, db: Path, census_levels: list[str] | None = None) 
                 exclude = _SKIP_COLUMNS | {key} | all_geo_cols
                 sources.append(Source(str(merged), "parquet", key, {c: c for c in cols if c not in exclude}, "Merge"))
         for module in ("T30", "Tree_count", "Spectral"):
-            if grid_col and module == "Spectral":
-                continue  # Spectral has no DGGS mode
             name = f"{module}{suffix}"
             src = _source(db, base / name, f"{name}.parquet", "*.csv", "", {}, module)
             if not src:
