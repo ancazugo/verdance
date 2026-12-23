@@ -4,7 +4,7 @@
 
 - **0.5.0 is released** (2026-12-22). `master` also has the `T30_buildings` fix (PR #38), which is not in a release yet.
 - **Branch `feature/viz-simplify`** (pull request to open): one coloured layer at a time with hover explanations, 10 m satellite maps, `Spectral` on grids, and `verdance run-all`. Design and plan: `docs/superpowers/{specs,plans}/2026-12-22-viz-simplify*`.
-- Cambridge and Bogotá have run end to end on live data (Meta CHM v2, Overture, Earth Engine), so the Overture and Earth Engine readers are no longer untested.
+- Cambridge and Bogotá have run end to end on live data (Meta CHM v2, Overture, Earth Engine), so the Overture and Earth Engine readers are no longer untested. Both now have satellite maps and H3 8 and 9 results; `run-all` itself was run in full on Cambridge (21 steps, 35 minutes), not on Bogotá.
 - All nine sections of the [review plan](docs/superpowers/plans/2026-11-28-global-3-30-300-review.md) are merged. Section 7's boxes stay open: the apparatus is built, the field observations are not collected.
 
 ## What's broken / watch out for
