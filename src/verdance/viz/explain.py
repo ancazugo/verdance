@@ -129,7 +129,7 @@ _THREE = {
 }
 
 
-_THIRTY = "at least 30% canopy cover over its area, or close around it if the study chose that"
+_THIRTY = "at least 30% canopy cover over its area (or close around it, if the study chose that)"
 _TREE_SIZE = "Only trees over 3 m tall with a crown over 10 m² count, unless the study set other sizes."
 
 
@@ -139,7 +139,7 @@ def _rule_text(flag: str, t3_metric: str | None) -> tuple[str, str]:
         return "the vegetation target the study's own city adopted, which is not part of 3-30-300", "The study's settings"
     three = _THREE.get(next((m for m in T3_METRICS if flag.endswith(f"_{m}")), t3_metric or ""), "at least 3 trees")
     if flag.startswith("meets_3_30_300"):
-        return f"all three parts of the rule: {three}, {_THIRTY} and a park within 300 m", \
+        return f"all three parts of the rule: {three}, {_THIRTY}, and a park within 300 m", \
             "The study's tree, canopy and park layers"
     if flag == "meets_30":
         return _THIRTY, "The study's canopy data"
