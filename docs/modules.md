@@ -10,13 +10,28 @@
 | `Tree_count` | Total tree count per sub-geo unit, each tree counted once in the unit containing its centroid (no size filter, unlike T3) | sub-geo code, `tree_count` |
 | `Heights` | A height for every building footprint from an ordered chain of sources (footprint attributes, GlobalBuildingAtlas, UT-GLOBUS, Open Buildings 2.5D Temporal, GHS-BUILT-H, local files) | `database/building_heights_<key>.parquet`: `building_id`, `building_height`, `height_source`, `height_quality`, `height_res_m` |
 | `Visibility` *(optional)* | Trees within `--buffer` metres that can be seen from some window of each building, with buildings and trees blocking the view | `building_id`, `visible_trees`, `visible_trees_ground`, `candidate_trees`, `n_floors`, `building_height`, `height_source`, sub-geo code |
-| `Spectral` *(optional)* | Spectral indices (NDVI, NDWI, …) per sub-geo unit via Google Earth Engine: a per-pixel temporal composite of the observations screened clear of cloud and shadow (`--composite max`, the default, or `median`), then the spatial median over each unit | sub-geo code, one column per index, `clear_observations` |
+| `Spectral` *(optional)* | Spectral indices (NDVI, NDWI, …) per sub-geo unit via Google Earth Engine: a per-pixel temporal composite of the observations screened clear of cloud and shadow (`--composite max`, the default, or `median`), then the spatial median over each unit | sub-geo code, one column per index, `clear_observations`; the composite itself as `database/spectral_raster.tif` |
 | `Merge` | Evaluates the 3-30-300 rule per building and consolidates all module outputs into `database/T3_30_300_buildings.parquet` and `database/T3_30_300_spectral.parquet` | one row per building and one row per geo unit (see [Merge](#merge-and-the-3-30-300-rule)) |
 
 
 ## Usage
 
-Run one module at a time; `Merge` last. `verdance run --help` lists every option.
+`verdance run-all` runs every step the config supports, for the census units and then for each grid:
+
+```bash
+verdance run-all -c config.yaml --dry_run   # list the steps, run nothing
+verdance run-all -c config.yaml
+verdance viz -c config.yaml
+```
+
+It measures T3, T30_buildings and Visibility at 50 m and 100 m (`--buffers`), decides the "3" at 50 m (`--rule_t3_buffer`), and repeats T30, Tree_count, Spectral and Merge for every grid in the config's `grids` (H3 resolutions 8 and 9 unless set; `--grids h3_9` or `--grids none` for one run). The per-building steps are not repeated for a grid, since a building's own values do not depend on it.
+
+- A step the config cannot support is skipped, with the reason. A step that fails does not stop the others, and the command then exits 1. The summary at the end names each step's outcome, and each step's log is in `logs/run_all/`.
+- Running it again picks up where it left off. A step is measured again only if it did not finish, or if its settings, its inputs or a step before it changed. `--force` measures everything again.
+- If the inputs changed, `database/` is rebuilt without asking.
+- `--geo_level` splits the work by a finer level when a region is too large for memory. The satellite options are those of `Spectral`: `--start_date`, `--end_date`, `--cloud_coverage`.
+
+To run one module at a time instead, run `Merge` last. `verdance run --help` lists every option.
 
 ```bash
 verdance run -c config.yaml -p Trees      # optional: segment trees from a CHM into trees_dir
@@ -37,7 +52,7 @@ See [Visualising results](visualising.md) for the map controls and output layout
 Useful options:
 
 - `--geo_level` / `--sub_geo_level` — which levels of `columns.geo_levels` to iterate over / aggregate to (defaults: coarsest / finest); Merge's `--geo_level` defaults to the second-finest level instead
-- `--dggs h3|s2|geohash|a5|rhealpix --dggs_resolution N` — aggregate to grid cells instead of the finest census level (also settable as `dggs`/`dggs_resolution` in the config). Grid runs sit beside census-unit runs: T30, Tree_count and Merge write grid-suffixed outputs (`T30_h3_9/`, `database/T3_30_300_spectral_h3_9.parquet`), and the per-building modules (T3, T300, …) need not be re-run — Merge aggregates them through the grid's buildings overlay. With a grid, the rule's "30" uses each building's cell canopy. To add H3 res 9 to an existing run: `-p T30`, `-p Tree_count` and `-p Merge`, each with `--dggs h3 --dggs_resolution 9`
+- `--dggs h3|s2|geohash|a5|rhealpix --dggs_resolution N` — aggregate to grid cells instead of the finest census level (also settable as `dggs`/`dggs_resolution` in the config). Grid runs sit beside census-unit runs: T30, Tree_count, Spectral and Merge write grid-suffixed outputs (`T30_h3_9/`, `database/T3_30_300_spectral_h3_9.parquet`), and the per-building modules (T3, T300, …) need not be re-run — Merge aggregates them through the grid's buildings overlay. With a grid, the rule's "30" uses each building's cell canopy. To add H3 res 9 to an existing run: `-p T30`, `-p Tree_count`, `-p Spectral` (after a census `Spectral` run, whose raster it reads) and `-p Merge`, each with `--dggs h3 --dggs_resolution 9`; `verdance run-all` does this for you
 - `--geo_code CODE` — process a single geography instead of all
 - `--parallel --n_workers 4` — process geo codes concurrently (per-geo Spark views are isolated, so results match sequential runs)
 - `--no-overwrite` — skip geo codes whose output CSV already exists (resume an interrupted run)
@@ -559,6 +574,14 @@ is. It never enters `meets_30` or `meets_3_30_300`: folding the two together
 would make two cities' "30" mean different things under the same name. See
 [Assessing a run](assessment.md#a-locally-adopted-target-beside-the-rule).
 
+### The 10 m raster
+
+A `Spectral` run also saves the composite its averages are taken from, as `database/spectral_raster.tif`: one band per index plus `clear_observations`, at 10 m, in the study's own projection. The map shows it under **Satellite**. A run with the same settings and boundary reuses the file; `--no-spectral_raster` skips it.
+
+The census averages still come from Earth Engine, so saving the raster does not change them. Grid cells are averaged from the raster instead, because sending tens of thousands of cells to Earth Engine is slow. Over Bogotá's 112 UPZ units the two ways differ by 0.001 NDVI at the median and 0.004 at most.
+
+When a region is too large for Earth Engine to average in one request, its units are sent in smaller groups. The values are the same.
+
 ### How far the settings move the answer
 
 The rule fixes three numbers and leaves open what each is measured over. On a
@@ -583,7 +606,7 @@ A run that failed on one district writes the same full table as a clean one, wit
 
 When the modules being merged disagree about what they measured, a `provenance` key records that too (see [Which results are comparable](#which-results-are-comparable)) — a complete run over incomparable inputs is worse than a partial one over consistent ones.
 
-`outcome` is `complete` only when no criterion has an unknown anywhere. `units_with_unknowns` is there because one unmeasured building and half the city are both "partial" and a caller usually needs to tell them apart. A partial run still exits 0, since failing on one district of forty is ordinary and the rest of the table is worth having; `verdance run -c config.yaml -p Merge --fail_on_partial` exits 2 instead, for callers that must not publish a half-measured city.
+`outcome` is `complete` only when no criterion has an unknown anywhere. `units_with_unknowns` is there because one unmeasured building and half the city are both "partial" and a caller usually needs to tell them apart. A partial run still exits 0, since failing on one district of forty is ordinary and the rest of the table is worth having; `verdance run -c config.yaml -p Merge --fail_on_partial` exits 2 instead, for callers that must not publish a half-measured city. A module in which *every* region failed exits 1: it has nothing to show for the run.
 
 ### Status and evidence columns
 

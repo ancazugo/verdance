@@ -6,14 +6,48 @@
 verdance viz -c config.yaml            # opens http://localhost:8765
 ```
 
-All controls sit in a sidebar on the left, split into **Map** (basemap, parks, trees, boundary lines), **Buildings** (one value per footprint) and **Areas** (one value per census unit or grid cell); a card in the top-right corner summarises the whole study area — buildings, trees, parks counted, canopy cover of the whole study area (total canopy ÷ total measured area, from T30), medians of the rule's inputs and the share of buildings meeting 3, 30, 300 and all three. When Merge kept both "3" metrics, the card shows the rule with 3 = trees nearby and with 3 = trees in view, the one `--rule_t3_metric` chose first.
+The map opens on OpenStreetMap with one coloured layer. The **Show** switch at the top of the sidebar decides which:
 
-- **Buildings** are coloured by any per-building metric (T3 tree counts, park distances, T30_buildings canopy, Visibility's trees in view — from any floor, from the ground floor, and the share of nearby trees in view — building heights and, after Merge, the `meets_*` rule flags, including the rule under each "3" metric). Each coloured layer has its own palette (ColorBrewer, viridis, magma, cividis; reversible) and classes: quantile, equal interval, natural breaks (Jenks), logarithmic, continuous rank-stretched colour (every part of a skewed distribution gets contrast) or **rule threshold**, with 3–9 classes. The rule threshold uses diverging colours centred on the 3-30-300 threshold (3 trees, 30 %, 300 m). A rule flag is drawn as a **gradient of the value it tests** — trees within the rule buffer, the canopy the rule used, the park distance, or for the combined rule the number of criteria met (0–3, counting the "3" of that rule) — with its pass/fail counts in the legend; switch to plain pass/fail there.
-- **Areas** (every census level, plus any DGGS grid already built, e.g. "H3 res 9") can be filled with a unit metric — Merge's table at its level, T30/Tree_count/Spectral at the sub-geo level, and averages of the building metrics at every level — or outlined. **Boundary lines** toggles outlines of any number of levels at once, e.g. ward borders over an H3 fill. Set `columns.geo_level_labels` / `geo_level_names` to show levels and units by name.
-- **Parks** shows the green spaces T300 counts (solid; at least `park_min_area_ha`) and the smaller ignored ones (dashed); click one for its name and area.
-- **Trees** from `data.trees_dir` are drawn to scale (crown radius from the area column or polygon area) or as dots when only points are available. Green is reserved for trees and purple for parks; the default metric ramps are blues, red–blue and orange–brown.
-- Drag across the legend histogram to show only a value range; click a feature for all of its values.
-- Basemaps (no API keys): none, OpenFreeMap Positron or Liberty, OpenStreetMap, Esri World Imagery (sub-metre in most cities; Esri attribution, and Esri's terms expect an ArcGIS account beyond light non-commercial use), or Sentinel-2 imagery (EOX, 10 m, non-commercial).
+| Show | What gets a colour | Where the values come from |
+|---|---|---|
+| **Buildings** | Every building footprint | Measured at that building |
+| **Areas** | Every census area or grid cell; **Level** picks which | Measured across the area, or averaged from its buildings |
+| **Satellite** | Every 10 m square of ground | The satellite composite itself, before any averaging |
+
+Satellite is greyed out until a `Spectral` run has saved `database/spectral_raster.tif` (see [Modules](modules.md#the-10-m-raster)). The grids are listed under Level once their results exist, which `verdance run-all` takes care of.
+
+### Choosing and understanding a metric
+
+**Colour by** lists the metrics of the layer being shown. Hover over a name, tap it or reach it with the keyboard to read what it is, how it was measured, which data it came from and how to read it.
+
+For Areas, the list is split by how the number came about, because an area's canopy and the average canopy around its buildings are different things:
+
+- **Measured across the area**: one measurement of the whole area, such as its canopy cover, number of trees or greenness. Ground far from any building counts too.
+- **Average of its buildings**: measured at each building, then averaged, such as the trees within 50 m or the distance to a park.
+- **Share of its buildings**: tested at each building, then counted, such as the percentage meeting 3-30-300.
+
+For Buildings, the list follows the rule: The rule, 3 · Trees, 30 · Canopy, 300 · Parks, The building.
+
+The counts behind a percentage (tested, passed, failed, unknown) and the bounds of a canopy figure are not in the list. Click an area or a building and open **More figures** to see them. Clicking the map under Satellite shows every index at that spot.
+
+### Colours
+
+The legend shows the classes and a histogram; drag across it to show only part of the range. Rule results are drawn as a gradient of the value they test (trees nearby, canopy, distance to a park, or how many of the three parts are met) with the pass and fail counts beside it; switch to **Pass / fail** for two colours.
+
+**Colours and classes** holds the palette (ColorBrewer, viridis, magma, cividis; reversible) and the classes: quantile, equal interval, natural breaks, logarithmic, continuous by rank, or **rule threshold**, which splits the colours at 3 trees, 30 % or 300 m.
+
+### Map layers
+
+- **Basemap** (no keys needed): OpenStreetMap, OpenFreeMap Positron or Liberty, Esri World Imagery (Esri's terms expect an ArcGIS account beyond light non-commercial use), Sentinel-2 imagery (EOX, non-commercial), or none.
+- **Parks**: those counted for the 300 m are solid, smaller ones (under `park_min_area_ha`) dashed. Click one for its name and area.
+- **Trees** from `data.trees_dir`, drawn to scale, or as dots when only points are available.
+- **Boundary lines** of any number of levels at once, for example ward borders over an H3 grid.
+
+The card in the top-right corner sums up the study area: buildings, trees, parks counted, canopy cover (total canopy ÷ total measured area), medians, and the share of buildings meeting 3, 30, 300 and all three. When Merge kept both ways of counting the 3, it shows the rule for trees nearby and for trees in view.
+
+The browser remembers your choices for each study area. Set `columns.geo_level_labels` and `columns.geo_level_names` to show levels and areas by name.
+
+## The map store
 
 Merge is optional: module CSVs are read directly when its parquets are missing. The first start builds `database/viz.duckdb` (geometry reprojected and indexed, statistics precomputed), and later starts reuse it until an output changes; `--rebuild` forces a rebuild and `--no-trees` skips the tree layer. Buildings and trees appear from zoom 14 (a view about 3.5 km across), which keeps whole-city datasets responsive; zoomed further out, show units instead.
 
@@ -31,12 +65,15 @@ The server listens on `127.0.0.1:8765` by default (`--host`, `--port` and `--log
 ├── Visibility/    Visibility_<code>_<buffer>m.csv, _manifest.json (Visibility_vector/ with --vis_engine vector)
 ├── Spectral/      Spectral_<code>.csv, _manifest.json
 ├── logs/          <module>_processing.log, viz.log
-├── T30_h3_9/, Tree_count_h3_9/   same, per grid cell (runs with --dggs h3 --dggs_resolution 9)
+│   ├── run_all.json   ← what `verdance run-all` finished, and with which settings
+│   └── run_all/       ← one log per step
+├── T30_h3_9/, Tree_count_h3_9/, Spectral_h3_9/   same, per grid cell (runs with --dggs h3 --dggs_resolution 9)
 └── database/      parquet cache + consolidated outputs
     ├── chm_cache/                   ← download cache (unless data.chm_cache_dir or VERDANCE_CACHE_DIR is set)
     ├── meta_canopy/, gee_canopy/    ← cached binary canopy masks for Meta / GEE canopy runs
     ├── building_heights_<key>.parquet ← one height per building (Heights; per-source caches in heights/)
     ├── context_buildings.parquet    ← footprints in the context_buffer ring (remote building sources)
+    ├── spectral_raster.tif          ← satellite indices at 10 m (Spectral)
     ├── T3_30_300_buildings.parquet  ← per-building 3-30-300 evaluation
     ├── T3_30_300_spectral.parquet   ← final merged table
     ├── h3_boundaries_res9.parquet   ← grid cells (+ T3_30_300_*_h3_9.parquet from a grid Merge)

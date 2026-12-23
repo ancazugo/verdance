@@ -39,7 +39,18 @@ Check it before committing to a long run:
 verdance validate -c mycity.yaml
 ```
 
-Then run the modules one at a time, `Merge` last, and open the map:
+Then run every step and open the map:
+
+```bash
+verdance run-all -c mycity.yaml --dry_run   # list the steps first, if you like
+verdance run-all -c mycity.yaml             # every step, per ward and per H3 cell
+verdance viz -c mycity.yaml                 # interactive map at http://localhost:8765
+```
+
+`run-all` skips what the config cannot support and says why. If a step fails or you stop
+it, run the same command again: finished steps are not repeated.
+
+Each module can also be run on its own, `Merge` last:
 
 ```bash
 verdance run -c mycity.yaml -p Trees                  # segment tree crowns from the canopy height model
@@ -49,7 +60,6 @@ verdance run -c mycity.yaml -p T300                   # distance to the nearest 
 verdance run -c mycity.yaml -p Tree_count
 verdance run -c mycity.yaml -p Visibility --buffer 50 # optional: trees in view from the windows
 verdance run -c mycity.yaml -p Merge --t3_buffers 50  # the rule per building and per unit
-verdance viz -c mycity.yaml                           # interactive map at http://localhost:8765
 ```
 
 The first run fetches the buildings, parks and roads once and caches them as parquet
