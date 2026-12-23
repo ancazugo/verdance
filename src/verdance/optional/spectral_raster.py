@@ -1,0 +1,207 @@
+"""The Spectral composite saved as one 10 m GeoTIFF of the study area.
+
+Spectral averages a cloud-screened composite over each census unit inside Earth
+Engine. This module downloads that same composite as pixels, which is what the
+dashboard's satellite maps draw and what grid cells are measured from.
+"""
+
+import json
+import math
+import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import geopandas as gpd
+import numpy as np
+import rasterio
+from affine import Affine
+from loguru import logger
+from rasterio.enums import Resampling
+from rasterio.windows import Window
+from shapely.geometry import box
+
+from .spectral import OBSERVATIONS_COLUMN, build_collection, composite_indices, over_memory_limit
+
+if TYPE_CHECKING:
+    import ee
+
+RASTER_NAME = "spectral_raster.tif"
+NODATA = -9999.0
+PIXEL_M = 10
+PARAMS_TAG = "verdance_spectral"
+"""GeoTIFF tag holding the settings the raster was made with, as JSON."""
+
+
+@dataclass(frozen=True)
+class RasterGrid:
+    """The pixel grid of a study area's satellite raster."""
+
+    crs: str
+    transform: Affine
+    width: int
+    height: int
+
+
+def raster_grid(boundary: gpd.GeoDataFrame, pad_m: float = 1000) -> RasterGrid:
+    """10 m grid over the study area and `pad_m` around it, in its UTM zone.
+
+    UTM on multiples of 10 m is the grid Sentinel-2 is delivered on, so pixels
+    are copied rather than resampled. The margin keeps grid cells on the edge
+    of the study area whole.
+    """
+    utm = boundary.estimate_utm_crs()
+    minx, miny, maxx, maxy = boundary.to_crs(utm).total_bounds
+    left, top = math.floor((minx - pad_m) / PIXEL_M) * PIXEL_M, math.ceil((maxy + pad_m) / PIXEL_M) * PIXEL_M
+    width = math.ceil((maxx + pad_m - left) / PIXEL_M)
+    height = math.ceil((top - (miny - pad_m)) / PIXEL_M)
+    return RasterGrid(f"EPSG:{utm.to_epsg()}", Affine(PIXEL_M, 0, left, 0, -PIXEL_M, top), width, height)
+
+
+def grid_windows(grid: RasterGrid, boundary: gpd.GeoDataFrame, tile_px: int = 512, pad_m: float = 1000) -> list[Window]:
+    """Windows of the grid that come within `pad_m` of the study area.
+
+    A study area can be scattered (islands, separate towns), and the ground
+    between its parts is never shown or measured.
+    """
+    units = boundary.to_crs(grid.crs)
+    windows = []
+    for row in range(0, grid.height, tile_px):
+        for col in range(0, grid.width, tile_px):
+            window = Window(col, row, min(tile_px, grid.width - col), min(tile_px, grid.height - row))
+            left, top = grid.transform * (col, row)
+            right, bottom = grid.transform * (col + window.width, row + window.height)
+            if len(units.sindex.query(box(left, bottom, right, top).buffer(pad_m), predicate="intersects")):
+                windows.append(window)
+    return windows
+
+
+def fetch_window(image: "ee.Image", grid: RasterGrid, window: Window, min_px: int = 64) -> np.ndarray:
+    """One window of the image as `(bands, height, width)` float32.
+
+    Earth Engine limits the memory of one request, and how much a composite
+    needs depends on how many scenes cover the spot. A window over the limit is
+    fetched in quarters, down to `min_px` a side.
+    """
+    import ee
+
+    col, row, width, height = (int(v) for v in (window.col_off, window.row_off, window.width, window.height))
+    left, top = grid.transform * (col, row)
+    try:
+        pixels = ee.data.computePixels({
+            "expression": image,
+            "fileFormat": "NUMPY_NDARRAY",
+            "grid": {
+                "dimensions": {"width": width, "height": height},
+                "affineTransform": {
+                    "scaleX": PIXEL_M, "shearX": 0, "translateX": left,
+                    "shearY": 0, "scaleY": -PIXEL_M, "translateY": top,
+                },
+                "crsCode": grid.crs,
+            },
+        })
+    except Exception as exc:
+        if not over_memory_limit(exc) or max(width, height) <= min_px:
+            raise
+        half_w, half_h = math.ceil(width / 2), math.ceil(height / 2)
+        rows = []
+        for y, h in ((0, half_h), (half_h, height - half_h)):
+            parts = [
+                fetch_window(image, grid, Window(col + x, row + y, w, h), min_px)
+                for x, w in ((0, half_w), (half_w, width - half_w)) if w and h
+            ]
+            if parts:
+                rows.append(np.concatenate(parts, axis=2))
+        return np.concatenate(rows, axis=1)
+    return np.stack([pixels[name] for name in pixels.dtype.names]).astype("float32")
+
+
+def raster_params(path: Path) -> dict | None:
+    """The settings a satellite raster was made with, or None if it is not one."""
+    path = Path(path)
+    if not path.exists():
+        return None
+    try:
+        with rasterio.open(path) as src:
+            return json.loads(src.tags()[PARAMS_TAG])
+    except (rasterio.errors.RasterioError, KeyError, ValueError):
+        return None
+
+
+def _matches(path: Path, params: dict, grid: RasterGrid) -> bool:
+    """Whether the raster at `path` was made with these settings over this grid."""
+    if raster_params(path) != json.loads(json.dumps(params, default=str)):
+        return False
+    with rasterio.open(path) as src:
+        return (src.transform, src.width, src.height) == (grid.transform, grid.width, grid.height) \
+            and src.crs == rasterio.crs.CRS.from_string(grid.crs)
+
+
+def _composite(boundary: gpd.GeoDataFrame, params: dict, pad_m: float) -> "ee.Image":
+    """The composite Spectral averages, over the padded study area, with nodata filled in."""
+    import ee
+
+    # A polygon with Earth Engine's default geodesic edges: a planar rectangle
+    # fails with "Please specify a non-zero error margin" once it is unioned.
+    padded = boundary.to_crs(boundary.estimate_utm_crs()).total_bounds + np.array([-1, -1, 1, 1]) * 2 * pad_m
+    west, south, east, north = (
+        float(v) for v in gpd.GeoSeries([box(*padded)], crs=boundary.estimate_utm_crs()).to_crs(4326).total_bounds
+    )
+    outline = ee.Geometry.Polygon([[west, south], [east, south], [east, north], [west, north], [west, south]])
+    collection = build_collection(
+        ee.FeatureCollection([ee.Feature(outline)]), params["imagery_ee_path"],
+        [tuple(w) for w in params["windows"]], params["cloud_coverage"],
+        cloud_mask=params["cloud_mask"], cloud_score_band=params["cloud_score_band"],
+        cloud_score_threshold=params["cloud_score_threshold"], mask_shadows=params["mask_shadows"],
+    )
+    return composite_indices(collection, params["spectral_indexes"], params["composite"]).toFloat().unmask(NODATA)
+
+
+def download_spectral_raster(
+    boundary: gpd.GeoDataFrame, path: Path, params: dict, n_workers: int = 4, overwrite: bool = True
+) -> Path:
+    """Download the composite over the study area to a GeoTIFF: one band per index, then clear observations.
+
+    `params` are the Spectral run's own settings (`provenance.module_params`),
+    stored in the file. A pixel never seen clear has no index value and a count
+    of 0; ground outside the study area has no value in any band. With
+    `overwrite=False` a raster of the same settings and area is kept. If the
+    download fails, an existing raster stays only when it matches the settings.
+    """
+    path = Path(path)
+    pad_m = 1000
+    grid = raster_grid(boundary, pad_m)
+    if not overwrite and _matches(path, params, grid):
+        logger.info(f"Spectral: keeping {path.name}, already made with these settings")
+        return path
+    bands = [*params["spectral_indexes"], OBSERVATIONS_COLUMN]
+    windows = grid_windows(grid, boundary, pad_m=pad_m)
+    logger.info(f"Spectral: downloading {grid.width} x {grid.height} pixels of 10 m in {len(windows)} tiles")
+    tmp = path.with_name(f".{path.stem}.{os.getpid()}.tif")
+    pool = ThreadPoolExecutor(max_workers=n_workers)
+    try:
+        image = _composite(boundary, params, pad_m)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with rasterio.open(
+            tmp, "w", driver="GTiff", width=grid.width, height=grid.height, count=len(bands), dtype="float32",
+            crs=grid.crs, transform=grid.transform, nodata=NODATA, tiled=True, blockxsize=256, blockysize=256,
+            compress="deflate", predictor=3, BIGTIFF="IF_SAFER",
+        ) as dst:
+            dst.descriptions = bands
+            dst.update_tags(**{PARAMS_TAG: json.dumps(params, default=str)})
+            pending = {pool.submit(fetch_window, image, grid, w): w for w in windows}
+            for done in as_completed(pending):
+                dst.write(done.result(), window=pending[done])
+        with rasterio.open(tmp, "r+") as dst:
+            dst.build_overviews([2, 4, 8, 16], Resampling.nearest)
+        tmp.replace(path)
+    except BaseException:
+        if path.exists() and not _matches(path, params, grid):
+            path.unlink()
+            logger.warning(f"Spectral: removed {path.name}, which was made with other settings")
+        raise
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+        tmp.unlink(missing_ok=True)
+    return path

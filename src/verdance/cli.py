@@ -93,6 +93,7 @@ def run(
     cloud_coverage: float = typer.Option(10.0, "--cloud_coverage", help="Max cloud coverage percentage"),
     spectral_indexes: list[str] = typer.Option(["NDVI", "NDWI", "NDBI"], "--spectral_indexes", help="Spectral indices to compute"),
     composite: str = typer.Option("max", "--composite", help="Spectral temporal composite over the date range: max (default) or median"),
+    spectral_raster: bool = typer.Option(True, "--spectral_raster/--no-spectral_raster", help="Spectral: also save the composite as a 10 m raster (database/spectral_raster.tif) for the dashboard's satellite maps and the grid cells"),
     t3_buffers: list[int] = typer.Option([10, 25, 50, 75, 100], "--t3_buffers", help="T3 buffer sizes for Merge step"),
     rule_t3_buffer: int = typer.Option(50, "--rule_t3_buffer", help="Merge: T3 buffer (m) whose count must be >= 3 for the rule's '3'"),
     rule_t30_buffer: Optional[int] = typer.Option(None, "--rule_t30_buffer", help="Merge: use T30_buildings canopy within this buffer (m) for the rule's '30' instead of the building's sub-geo unit canopy"),
@@ -346,6 +347,14 @@ def run(
             except Exception:
                 logger.exception(f"Spectral: error processing {code}")
                 failed.append(code)
+        params = provenance.module_params(cfg, "Spectral", {
+            "windows": [list(w) for w in windows], "imagery_ee_path": imagery_ee_path,
+            "cloud_coverage": cloud_coverage, "spectral_indexes": list(spectral_indexes),
+            "composite": composite, "cloud_mask": spec.cloud_mask,
+            "cloud_score_band": spec.cloud_score_band,
+            "cloud_score_threshold": spec.cloud_score_threshold,
+            "mask_shadows": spec.mask_shadows, "min_observations": spec.min_observations,
+        })
         write_run_manifest(
             dirs["spectral"], "Spectral", codes, succeeded, failed, cfg=cfg, duration_s=time.time() - start,
             extra={
@@ -353,19 +362,16 @@ def run(
                 "inputs_key": provenance.inputs_key(cfg),
                 # The sensor, the windows and the compositing method, so a
                 # published index can say what it was measured from (plan item 9).
-                "params": provenance.module_params(cfg, "Spectral", {
-                    "windows": [list(w) for w in windows], "imagery_ee_path": imagery_ee_path,
-                    "cloud_coverage": cloud_coverage, "spectral_indexes": list(spectral_indexes),
-                    "composite": composite, "cloud_mask": spec.cloud_mask,
-                    "cloud_score_band": spec.cloud_score_band,
-                    "cloud_score_threshold": spec.cloud_score_threshold,
-                    "mask_shadows": spec.mask_shadows, "min_observations": spec.min_observations,
-                }),
+                "params": params,
                 # What came back, as opposed to what was asked for.
                 "observed_dates": observed,
             },
             merge_existing=(geo_code is not None),
         )
+        if geo_code is not None:
+            logger.info("Spectral: the satellite raster covers the whole study area, so a --geo_code run leaves it as it is")
+        elif spectral_raster:
+            _save_spectral_raster(cfg, dirs["database"], params, overwrite)
         return
 
     from .api import PROCESS_FNS as _PROCESS_FNS, run_process_code as _run_process
@@ -460,6 +466,26 @@ def run(
         merge_existing=(geo_code is not None),
     )
     logger.info(f"{process} completed: {len(succeeded)}/{len(codes)} regions")
+
+
+def _save_spectral_raster(cfg, db_dir: Path, params: dict, overwrite: bool) -> None:
+    """Save the Spectral composite as pixels, exiting 1 if it fails; the census averages are already written."""
+    import geopandas as gpd
+
+    from .optional.spectral_raster import RASTER_NAME, download_spectral_raster
+    from .pipeline import _read_vector
+
+    census = db_dir / "census_boundaries.parquet"
+    boundary = gpd.read_parquet(census) if census.exists() else _read_vector(cfg.data.census_boundaries)
+    try:
+        path = download_spectral_raster(boundary, db_dir / RASTER_NAME, params, overwrite=overwrite)
+    except Exception:
+        logger.exception(
+            "Spectral: the 10 m satellite raster could not be downloaded. The area averages are kept; run Spectral "
+            "again for the satellite maps and grid cells, or pass --no-spectral_raster to do without them"
+        )
+        raise typer.Exit(1)
+    logger.info(f"Spectral: satellite raster written to {path}")
 
 
 def _run_heights(cfg, overwrite: bool, rebuild_cache: bool = False) -> None:
