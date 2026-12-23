@@ -74,7 +74,7 @@ def run(
     process: str = typer.Option(..., "--process", "-p", help="Module to run: Trees, Heights, T3, T30, T30_buildings, T300, Tree_count, Visibility, Spectral, Merge"),
     geo_level: str = typer.Option(None, "--geo_level", help="Geography column to process (must be in config.columns.geo_levels)"),
     sub_geo_level: str = typer.Option(None, "--sub_geo_level", help="Sub-geography column results are reported at (default: finest level in config.columns.geo_levels)"),
-    dggs: Optional[str] = typer.Option(None, "--dggs", help="Aggregate to DGGS cells instead of the finest census level: h3, s2, geohash, a5 or rhealpix; overrides config"),
+    dggs: Optional[str] = typer.Option(None, "--dggs", help="Aggregate to DGGS cells instead of the finest census level: h3, s2, geohash, a5 or rhealpix; overrides config, and none ignores the grid it names"),
     dggs_resolution: Optional[int] = typer.Option(None, "--dggs_resolution", help="Cell resolution for --dggs (h3 0-15, s2 0-30, geohash 1-12, a5 0-30, rhealpix 0-15)"),
     h3_resolution: Optional[int] = typer.Option(None, "--h3_resolution", help="[deprecated] Alias for --dggs h3 --dggs_resolution N"),
     geo_code: Optional[str] = typer.Option(None, "--geo_code", help="Single geography code to process; omit to process all"),
@@ -211,7 +211,9 @@ def run(
         dggs, dggs_resolution = "h3", h3_resolution
 
     dggs_from_cli = dggs is not None or dggs_resolution is not None
-    if dggs is None:
+    if dggs == "none":
+        dggs = None
+    elif dggs is None:
         dggs = cfg.dggs
         if dggs_resolution is None:
             dggs_resolution = cfg.dggs_resolution
@@ -293,7 +295,7 @@ def run(
 
     if process == "Spectral":
         if dggs is not None and not adds_cells:
-            if problem := _run_spectral_cells(cfg, dggs, dggs_resolution, geo_level or geo_levels[0], geo_code):
+            if problem := _run_spectral_cells(cfg, dggs, dggs_resolution, geo_level or geo_levels[0], geo_code, rebuild_cache):
                 typer.echo(f"Error: {problem}", err=True)
                 raise typer.Exit(1)
             return
@@ -375,8 +377,9 @@ def run(
         elif spectral_raster:
             _save_spectral_raster(cfg, dirs["database"], params, overwrite)
         if dggs is not None:
-            if problem := _run_spectral_cells(cfg, dggs, dggs_resolution, spectral_geo_level, geo_code):
+            if problem := _run_spectral_cells(cfg, dggs, dggs_resolution, spectral_geo_level, geo_code, rebuild_cache):
                 logger.warning(f"Spectral: no values for the config's {dggs} cells: {problem}")
+        _exit_if_all_failed(process, succeeded, failed)
         return
 
     from .api import PROCESS_FNS as _PROCESS_FNS, run_process_code as _run_process
@@ -471,6 +474,14 @@ def run(
         merge_existing=(geo_code is not None),
     )
     logger.info(f"{process} completed: {len(succeeded)}/{len(codes)} regions")
+    _exit_if_all_failed(process, succeeded, failed)
+
+
+def _exit_if_all_failed(process: str, succeeded: list, failed: list) -> None:
+    """Exit 1 when no region worked. Some failing is a partial result, which the manifest records."""
+    if failed and not succeeded:
+        typer.echo(f"Error: {process} failed for every region ({len(failed)}); the reasons are in the log above", err=True)
+        raise typer.Exit(1)
 
 
 def _save_spectral_raster(cfg, db_dir: Path, params: dict, overwrite: bool) -> None:
@@ -493,7 +504,9 @@ def _save_spectral_raster(cfg, db_dir: Path, params: dict, overwrite: bool) -> N
     logger.info(f"Spectral: satellite raster written to {path}")
 
 
-def _run_spectral_cells(cfg, dggs: str, dggs_resolution: int, geo_level: str, geo_code: str | None) -> str | None:
+def _run_spectral_cells(
+    cfg, dggs: str, dggs_resolution: int, geo_level: str, geo_code: str | None, rebuild_cache: bool = False
+) -> str | None:
     """Measure grid cells from the satellite raster, one CSV per region as for census units.
 
     Needs no Earth Engine. Returns what is missing when the cells cannot be
@@ -502,7 +515,7 @@ def _run_spectral_cells(cfg, dggs: str, dggs_resolution: int, geo_level: str, ge
     import geopandas as gpd
 
     from .optional.spectral_raster import RASTER_NAME, aggregate_to_cells, raster_params
-    from .pipeline import ensure_dggs_files, setup_output_dirs, unit_output_name
+    from .pipeline import _setup_parquet_files, check_input_cache, ensure_dggs_files, setup_output_dirs, unit_output_name
     from .utils.data_processing import with_parent_code, write_csv_atomic
     from .utils.manifest import _code_str
     from .utils.sedona_config import get_spark
@@ -513,10 +526,12 @@ def _run_spectral_cells(cfg, dggs: str, dggs_resolution: int, geo_level: str, ge
     if params is None:
         return f"grid cells are measured from database/{RASTER_NAME}, which does not exist yet. Run Spectral without --dggs first"
     system = get_system(dggs)
+    if (db_dir / "census_boundaries.parquet").exists():
+        check_input_cache(cfg, db_dir, rebuild=rebuild_cache)
+    else:
+        _setup_parquet_files(cfg, db_dir)
     cells_path = db_dir / f"{system.name}_boundaries_res{dggs_resolution}.parquet"
     if not cells_path.exists():
-        if not (db_dir / "census_boundaries.parquet").exists():
-            return "the grid is built from database/census_boundaries.parquet, which any other process writes. Run one first"
         cells_path, _ = ensure_dggs_files(get_spark(), db_dir, cfg, dggs, dggs_resolution, build_overlay=False)
 
     start, id_col = time.time(), system.column_name(dggs_resolution)
@@ -544,7 +559,7 @@ def _run_spectral_cells(cfg, dggs: str, dggs_resolution: int, geo_level: str, ge
         merge_existing=(geo_code is not None),
     )
     logger.info(f"Spectral: {id_col} cells measured in {len(succeeded)}/{len(codes)} regions")
-    return None
+    return f"no region's {id_col} cells could be measured; the reasons are in the log above" if failed and not succeeded else None
 
 
 def _run_heights(cfg, overwrite: bool, rebuild_cache: bool = False) -> None:
@@ -633,6 +648,7 @@ def _run_visibility_raster(
         },
         merge_existing=(geo_code is not None),
     )
+    _exit_if_all_failed("Visibility", succeeded, failed)
 
 
 def _run_trees(cfg, geo_level: str, geo_code: str | None, n_workers: int, overwrite: bool) -> None:
@@ -677,6 +693,58 @@ def _run_trees(cfg, geo_level: str, geo_code: str | None, n_workers: int, overwr
         cfg=cfg, duration_s=time.time() - start, extra={"geo_level": geo_level},
         merge_existing=(geo_code is not None),
     )
+    # the ring outside the study area is not a region of it, unless it is all that was asked for
+    inside = [c for c in succeeded if c != "context" or geo_code == "context"]
+    _exit_if_all_failed("Trees", inside, failed)
+
+
+@app.command("run-all")
+def run_all(
+    config: Path = typer.Option(..., "--config", "-c", exists=True, dir_okay=False, readable=True, help="Path to study-area YAML config file"),
+    buffers: list[int] = typer.Option([50, 100], "--buffers", help="Distances (m) around each building for T3, T30_buildings and Visibility; repeat per distance"),
+    rule_t3_buffer: int = typer.Option(50, "--rule_t3_buffer", help="Distance (m) whose tree count decides the rule's '3'; one of --buffers"),
+    rule_t30_buffer: Optional[int] = typer.Option(None, "--rule_t30_buffer", help="Decide the rule's '30' by canopy within this distance (m) of each building, one of --buffers, instead of its area's canopy"),
+    grids: list[str] = typer.Option([], "--grids", help="Grids to add to the census results, e.g. h3_8; repeat per grid, or none for no grids (default: grids in the config, else h3_8 and h3_9)"),
+    geo_level: Optional[str] = typer.Option(None, "--geo_level", help="Geography column the work is split by (default: the coarsest); choose a finer one when a region is too large for memory"),
+    n_workers: int = typer.Option(1, "--n_workers", help="Parallel workers for tree segmentation"),
+    start_date: str = typer.Option("2024-01-01", "--start_date", help="Satellite images from this date"),
+    end_date: str = typer.Option("2024-12-31", "--end_date", help="Satellite images up to this date"),
+    cloud_coverage: float = typer.Option(10.0, "--cloud_coverage", help="Skip satellite scenes with more than this percentage of cloud"),
+    force: bool = typer.Option(False, "--force", help="Run every step again, finished or not"),
+    dry_run: bool = typer.Option(False, "--dry_run", help="List the steps and what would happen to each, and run nothing"),
+):
+    """Run every step this config supports, then the grids, then Merge for each.
+
+    Steps the config cannot support are skipped, with the reason. A step that
+    fails does not stop the rest, and the command then exits 1. Running it again
+    picks up where it left off: only steps that did not finish, or whose
+    settings, inputs or earlier steps changed, are measured again.
+    Each step's log is in <output.base_dir>/logs/run_all/.
+    """
+    from .optional.spectral import date_windows
+    from .run_all import plan_steps, preview, run_steps
+
+    cfg = _load_config_or_exit(config)
+    try:
+        if not 0 <= cloud_coverage <= 100:
+            raise ValueError(f"--cloud_coverage must be between 0 and 100, got {cloud_coverage}")
+        if n_workers < 1:
+            raise ValueError(f"--n_workers must be at least 1, got {n_workers}")
+        date_windows(start_date, end_date, season_start=cfg.spectral.season_start,
+                     season_end=cfg.spectral.season_end, years=cfg.spectral.years)
+        steps = plan_steps(
+            cfg, buffers=tuple(buffers), rule_t3_buffer=rule_t3_buffer, rule_t30_buffer=rule_t30_buffer,
+            grids=[g for g in grids if g != "none"] if grids else None, geo_level=geo_level, n_workers=n_workers,
+            spectral_args=("--start_date", start_date, "--end_date", end_date, "--cloud_coverage", str(cloud_coverage)),
+        )
+    except ValueError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(1)
+    if dry_run:
+        for name, text in preview(steps, cfg, force=force):
+            typer.echo(f"  {name:<20}  {text}")
+        return
+    raise typer.Exit(run_steps(steps, cfg, config, force=force))
 
 
 @app.command()

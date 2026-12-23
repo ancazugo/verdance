@@ -499,6 +499,9 @@ class VerdanceConfig:
     `h3`, `s2`, `geohash`, `a5` or `rhealpix`."""
     dggs_resolution: int | None = None
     """Resolution of the `dggs` grid; its meaning depends on the system chosen."""
+    grids: list[str] = field(default_factory=lambda: ["h3_8", "h3_9"])
+    """Grids `verdance run-all` adds to the census-unit results, each a system and
+    a resolution (`h3_8`). Empty for none. Other commands ignore it."""
     h3_resolution: int | None = None
     """Deprecated: use `dggs: h3` with `dggs_resolution`. The loader normalises it there."""
     tile_system: TileSystemConfig = field(default_factory=TileSystemConfig)

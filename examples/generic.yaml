@@ -228,6 +228,10 @@ gee_boundaries_asset: null
 # dggs_resolution: 9
 # h3_resolution: 9  # deprecated alias for dggs: h3 + dggs_resolution
 
+# Grids `verdance run-all` adds to the census results, each a system and a
+# resolution. [] for none; other commands ignore it.
+grids: [h3_8, h3_9]
+
 # Trees process (`-p Trees`): segments individual crowns from a canopy height
 # model into data.trees_dir (trees_<geo_code>.parquet), ready for T3,
 # Tree_count and Visibility. Runs per --geo_level code; --parallel

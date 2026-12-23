@@ -31,6 +31,17 @@ _CLASS_NAMES = {
 }
 
 
+def parse_grid(name) -> tuple[str, int]:
+    """`h3_8` as (`h3`, 8), or a ValueError saying what a grid name looks like."""
+    system, _, resolution = str(name).rpartition("_")
+    if not isinstance(name, str) or system not in SYSTEM_NAMES or not resolution.isdecimal():
+        raise ValueError(f"grids: each is a system and a resolution, such as h3_8, with a system from {SYSTEM_NAMES}; got {name!r}")
+    lo, hi = RESOLUTION_RANGES[system]
+    if not lo <= int(resolution) <= hi:
+        raise ValueError(f"grids: the resolution of {system} must be between {lo} and {hi}, got {name!r}")
+    return system, int(resolution)
+
+
 def get_system(name: str):
     """Return the DGGS implementation for a system name (h3, s2, geohash, a5, rhealpix)."""
     if name not in SYSTEM_NAMES:

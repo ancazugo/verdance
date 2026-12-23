@@ -127,7 +127,7 @@ def _raster(path):
     return _write(path, np.full((100, 100), 0.7), left=left, top=top)
 
 
-def _run(base, *args, extra=""):
+def _run(base, *args, extra="", census=None):
     from loguru import logger
 
     from verdance import cli
@@ -135,7 +135,7 @@ def _run(base, *args, extra=""):
     cfg = base / "cfg.yaml"
     cfg.write_text(
         f"study_area_name: T\ncrs: EPSG:27700\ngee_boundaries_asset: a/b\n"
-        f"data: {{census_boundaries: {base / 'database' / 'census_boundaries.parquet'}}}\n"
+        f"data: {{census_boundaries: {census or base / 'database' / 'census_boundaries.parquet'}}}\n"
         f"columns: {{geo_levels: [DIST, TRACT]}}\noutput: {{base_dir: {base}}}\n{extra}"
     )
     try:
@@ -163,6 +163,27 @@ def test_grid_spectral_without_a_raster_says_to_run_spectral_first(study):
     res = _run(base, "--dggs", "h3", "--dggs_resolution", "9")
     assert res.exit_code == 1
     assert "Spectral" in res.output and "without --dggs" in res.output
+
+
+def test_grid_spectral_prepares_the_boundaries_itself(study, monkeypatch):
+    """A study with satellite images and nothing else has no other step to prepare them."""
+    base, _ = study
+    _raster(base / "database" / RASTER_NAME)
+    census = base / "tracts.parquet"
+    (base / "database" / "census_boundaries.parquet").rename(census)
+    for cells in (base / "database").glob("h3_boundaries_res*.parquet"):
+        cells.rename(base / cells.name)
+    built = []
+
+    def grid(spark, db, *_, **__):
+        built.append((db / "census_boundaries.parquet").exists())
+        return (base / "h3_boundaries_res9.parquet"), None
+
+    monkeypatch.setattr("verdance.pipeline.ensure_dggs_files", grid)
+    monkeypatch.setattr("verdance.utils.sedona_config.get_spark", lambda: None)
+    res = _run(base, "--dggs", "h3", "--dggs_resolution", "9", census=census)
+    assert res.exit_code == 0, res.output
+    assert built == [True] and (base / "Spectral_h3_9" / "Spectral_D0.csv").exists()
 
 
 def test_config_dggs_runs_census_then_cells(study):
