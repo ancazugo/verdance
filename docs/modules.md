@@ -24,12 +24,13 @@ verdance run-all -c config.yaml
 verdance viz -c config.yaml
 ```
 
-It measures T3, T30_buildings and Visibility at 50 m and 100 m (`--buffers`), decides the "3" at 50 m (`--rule_t3_buffer`), and repeats T30, Tree_count, Spectral and Merge for every grid in the config's `grids` (H3 resolutions 8 and 9 unless set; `--grids h3_9` or `--grids none` for one run). The per-building steps are not repeated for a grid, since a building's own values do not depend on it.
+It measures T3, T30_buildings and Visibility at 50 m and 100 m (`--buffers`), decides the "3" at 50 m (`--rule_t3_buffer`; the other rule options are `--rule_t30_buffer`, `--rule_t3_metric` and `--rule_distance`), and repeats T30, Tree_count, Spectral and Merge for every grid in the config's `grids` (H3 resolutions 8 and 9 unless set; `--grids h3_9` or `--grids none` for one run). The per-building steps are not repeated for a grid, since a building's own values do not depend on it.
 
 - A step the config cannot support is skipped, with the reason. A step that fails does not stop the others, and the command then exits 1. The summary at the end names each step's outcome, and each step's log is in `logs/run_all/`.
 - Running it again picks up where it left off. A step is measured again only if it did not finish, or if its settings, its inputs or a step before it changed. `--force` measures everything again.
+- The first full run on a study made step by step with `verdance run` measures everything again, trees included, and replaces those results, because the settings that made them are only partly recorded. To only add grids to such a study, run `T30`, `Tree_count`, `Spectral` and `Merge` with `--dggs` instead (see below).
 - If the inputs changed, `database/` is rebuilt without asking.
-- Region files left by an earlier run, for example one split by another `--geo_level`, are moved to an `earlier` folder inside the module's own, so that they are not counted twice.
+- Files of regions that are no longer measured, for example from a run split by another `--geo_level`, are moved to an `earlier` folder inside the module's own, so that they are not counted twice.
 - `--geo_level` splits the work by a finer level when a region is too large for memory. The satellite options are those of `Spectral`: `--start_date`, `--end_date`, `--cloud_coverage`.
 
 To run one module at a time instead, run `Merge` last. `verdance run --help` lists every option.
@@ -577,9 +578,9 @@ would make two cities' "30" mean different things under the same name. See
 
 ### The 10 m raster
 
-A `Spectral` run also saves the composite its averages are taken from, as `database/spectral_raster.tif`: one band per index plus `clear_observations`, at 10 m, in the study's own projection. The map shows it under **Satellite**. A run with the same settings and boundary reuses the file; `--no-spectral_raster` skips it.
+A `Spectral` run also saves the composite its averages are taken from, as `database/spectral_raster.tif`: one band per index plus `clear_observations`, at 10 m, in the UTM zone of the study area. The map shows it under **Satellite**. `--no-overwrite` keeps a file made with the same settings and boundary, and `--no-spectral_raster` skips the download.
 
-The census averages still come from Earth Engine, so saving the raster does not change them. Grid cells are averaged from the raster instead, because sending tens of thousands of cells to Earth Engine is slow. Over Bogotá's 112 UPZ units the two ways differ by 0.001 NDVI at the median and 0.004 at most.
+The census averages still come from Earth Engine, so saving the raster does not change them. Grid cells get the median of the raster's pixels instead, the same measure Earth Engine applies to census units, because sending tens of thousands of cells to Earth Engine is slow. The two ways give nearly the same value: over Bogotá's 112 UPZ units they differ by 0.001 at the median and 0.004 at most, and over Cambridge's 426 much smaller output areas by 0.005 NDVI at the median and 0.03 at most.
 
 When a region is too large for Earth Engine to average in one request, its units are sent in smaller groups. The values are the same.
 

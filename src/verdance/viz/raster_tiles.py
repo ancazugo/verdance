@@ -26,6 +26,7 @@ from .tiles import tile_bounds
 
 TILE_PX = 256
 MAX_COLORS = 256
+EARTH_RADIUS = 6378137.0
 FADED = (0xE4, 0xDF, 0xD3)
 """Colour of values outside the legend's selected range; `FILTERED` in app.js."""
 
@@ -105,6 +106,13 @@ class RasterTiles:
     def __init__(self, path: Path, cache_size: int = 256):
         self._src = rasterio.open(path)
         self.bands = list(self._src.descriptions)
+        self._nodata, self._crs, self._transform = self._src.nodata, self._src.crs, self._src.transform
+        self._size = self._src.width, self._src.height
+        self._extent = transform_bounds(self._crs, "EPSG:3857", *self._src.bounds)
+        # smaller copies saved in the file, by how many pixels each of theirs stands for
+        self._levels = [(1, self._src)]
+        for i, factor in enumerate(self._src.overviews(1)):
+            self._levels.append((factor, rasterio.open(path, OVERVIEW_LEVEL=i)))
         # one reader at a time: a rasterio dataset is not safe to share between threads
         self._lock = threading.Lock()
         self._cache: OrderedDict = OrderedDict()
@@ -113,19 +121,22 @@ class RasterTiles:
     def _read(self, band: int, bounds: tuple[float, float, float, float]) -> np.ndarray | None:
         """A tile's values, or None where the raster holds nothing."""
         minx, miny, maxx, maxy = bounds
-        left, bottom, right, top = transform_bounds(self._src.crs, "EPSG:3857", *self._src.bounds)
+        left, bottom, right, top = self._extent
         if minx >= right or maxx <= left or miny >= top or maxy <= bottom:
             return None
         size = (maxx - minx) / TILE_PX
+        # Web Mercator stretches with latitude; without the correction the copy chosen would be too coarse
+        ground = size / math.cosh((miny + maxy) / 2 / EARTH_RADIUS)
+        source = [src for factor, src in self._levels if factor == 1 or factor * self._transform.a <= ground][-1]
         # UNIFIED_SRC_NODATA=NO: each band has its own missing pixels. Ground never seen clear
         # has a count but no index, and GDAL would otherwise paint its nodata as a value.
         with WarpedVRT(
-            self._src, crs="EPSG:3857", transform=Affine(size, 0, minx, 0, -size, maxy),
-            width=TILE_PX, height=TILE_PX, resampling=Resampling.nearest, nodata=self._src.nodata,
+            source, crs="EPSG:3857", transform=Affine(size, 0, minx, 0, -size, maxy),
+            width=TILE_PX, height=TILE_PX, resampling=Resampling.nearest, nodata=self._nodata,
             UNIFIED_SRC_NODATA="NO",
         ) as warped:
             values = warped.read(band)
-        return values if (values != self._src.nodata).any() else None
+        return values if (values != self._nodata).any() else None
 
     def tile(self, band: str, z: int, x: int, y: int, ramp: Ramp) -> bytes | None:
         """One coloured 256-pixel PNG tile, or None where there is nothing to draw. KeyError for an unknown band."""
@@ -143,23 +154,24 @@ class RasterTiles:
             values = self._cache[key]
         if values is None:
             return None
-        return _png(_paint(values, values != self._src.nodata, ramp))
+        return _png(_paint(values, values != self._nodata, ramp))
 
     def pixel(self, lon: float, lat: float) -> dict | None:
         """Every band's value at a place (None where it has none), or None where nothing was downloaded."""
-        xs, ys = transform("EPSG:4326", self._src.crs, [lon], [lat])
+        xs, ys = transform("EPSG:4326", self._crs, [lon], [lat])
         if not (math.isfinite(xs[0]) and math.isfinite(ys[0])):
             return None
-        col, row = (math.floor(v) for v in ~self._src.transform * (xs[0], ys[0]))
-        if not (0 <= col < self._src.width and 0 <= row < self._src.height):
+        col, row = (math.floor(v) for v in ~self._transform * (xs[0], ys[0]))
+        if not (0 <= col < self._size[0] and 0 <= row < self._size[1]):
             return None
         with self._lock:
             values = self._src.read(window=Window(col, row, 1, 1))[:, 0, 0]
-        if (values == self._src.nodata).all():
+        if (values == self._nodata).all():
             return None
-        return {n: None if v == self._src.nodata else round(float(v), 4) for n, v in zip(self.bands, values)}
+        return {n: None if v == self._nodata else round(float(v), 4) for n, v in zip(self.bands, values)}
 
     def close(self) -> None:
         """Close the raster."""
         with self._lock:
-            self._src.close()
+            for _, src in self._levels:
+                src.close()

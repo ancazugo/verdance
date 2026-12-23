@@ -129,16 +129,20 @@ _THREE = {
 }
 
 
+_THIRTY = "at least 30% canopy cover over its area, or close around it if the study chose that"
+_TREE_SIZE = "Only trees over 3 m tall with a crown over 10 m² count, unless the study set other sizes."
+
+
 def _rule_text(flag: str, t3_metric: str | None) -> tuple[str, str]:
     """(what the building must have, where it comes from) for one rule flag."""
     if flag == "meets_local_target":
         return "the vegetation target the study's own city adopted, which is not part of 3-30-300", "The study's settings"
     three = _THREE.get(next((m for m in T3_METRICS if flag.endswith(f"_{m}")), t3_metric or ""), "at least 3 trees")
     if flag.startswith("meets_3_30_300"):
-        return f"all three parts of the rule: {three}, at least 30% canopy cover around it and a park within 300 m", \
+        return f"all three parts of the rule: {three}, {_THIRTY} and a park within 300 m", \
             "The study's tree, canopy and park layers"
     if flag == "meets_30":
-        return "at least 30% canopy cover around it", "The study's canopy data"
+        return _THIRTY, "The study's canopy data"
     if flag == "meets_300":
         return "a park within 300 m", _PARKS
     return three, _TREES
@@ -161,11 +165,11 @@ def _own_text(name: str, module: str, basis: str, spectral: dict | None, t3_metr
         return "How many of the rule's three parts are met.", f"The 3 is {need}.", \
             "The study's tree, canopy and park layers", "From 0 to 3. Only 3 meets the whole rule."
     if m := re.fullmatch(r"tree_count_(\d+)m", name):
-        return f"The number of trees within {m.group(1)} m of a building, in view or not.", "", _TREES, "The rule asks for at least 3."
+        return f"The number of trees within {m.group(1)} m of a building, in view or not.", _TREE_SIZE, _TREES, "The rule asks for at least 3."
     if m := re.fullmatch(r"visible_trees(_ground)?_(\d+)m", name):
         where = "a ground-floor window" if m.group(1) else "a window on some floor"
         return f"The number of trees within {m.group(2)} m that can be seen from {where}.", \
-            "A tree counts if nothing blocks the line of sight: buildings, other trees or terrain.", \
+            "A tree counts if nothing blocks the line of sight: buildings, other trees or terrain. " + _TREE_SIZE, \
             "The study's tree layer, building footprints and building heights", \
             "The rule asks for at least 3. Building heights are often estimates, so treat small differences with care."
     if m := re.fullmatch(r"share_visible_(\d+)m", name):

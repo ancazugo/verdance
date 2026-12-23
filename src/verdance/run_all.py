@@ -21,8 +21,13 @@ from .config.schema import VerdanceConfig, is_open_buildings
 from .dggs import parse_grid
 from .utils import provenance
 from .utils.manifest import BUFFERED_PROCESSES, manifest_path, read_module_status
+from .utils.run_status import region_output_path
 
 RECORD = "run_all.json"
+UNRECORDED = (
+    "There are results here but no record of a full run, so everything is measured again and replaces them, "
+    "including segmented trees and a Merge made with other rule options."
+)
 GEE_HEIGHT_SOURCES = frozenset({"gba", "utglobus", "open_buildings_temporal", "ghs_built_h"})
 # Settings that no census-unit result depends on: labels, and grids, which each grid step names itself
 _COSMETIC = ("study_area_name", "grids", "dggs", "dggs_resolution", "h3_resolution")
@@ -123,6 +128,8 @@ def plan_steps(
     buffers: tuple[int, ...] = (50, 100),
     rule_t3_buffer: int = 50,
     rule_t30_buffer: int | None = None,
+    rule_t3_metric: str = "proximity",
+    rule_distance: str = "euclidean",
     grids: list[str] | None = None,
     spectral_args: tuple[str, ...] = (),
     geo_level: str | None = None,
@@ -130,8 +137,8 @@ def plan_steps(
 ) -> list[Step]:
     """The steps of a full run in order, census units first and then each grid.
 
-    `grids` defaults to the config's; a grid the config names with `dggs` is
-    added to it. Raises ValueError for options that cannot produce the rule.
+    `grids` defaults to the config's, with any grid the config names with
+    `dggs` added. Raises ValueError for options that cannot produce the rule.
     """
     buffers = tuple(dict.fromkeys(buffers))
     if not buffers or min(buffers) < 0:
@@ -141,9 +148,13 @@ def plan_steps(
             raise ValueError(f"{name} {value} must be one of the buffers measured, {list(buffers)}")
     if geo_level and geo_level not in cfg.columns.geo_levels:
         raise ValueError(f"geo_level '{geo_level}' is not in columns.geo_levels: {cfg.columns.geo_levels}")
-    grids = list(cfg.grids if grids is None else grids)
-    if cfg.dggs:
-        grids.append(f"{cfg.dggs}_{cfg.dggs_resolution}")
+    for name, value, known in (
+        ("rule_t3_metric", rule_t3_metric, ("proximity", "visibility")), ("rule_distance", rule_distance, ("euclidean", "network")),
+    ):
+        if value not in known:
+            raise ValueError(f"{name} must be {' or '.join(known)}, got {value!r}")
+    if grids is None:
+        grids = [*cfg.grids, *([f"{cfg.dggs}_{cfg.dggs_resolution}"] if cfg.dggs else [])]
 
     steps: dict[str, Step] = {}
 
@@ -176,8 +187,10 @@ def plan_steps(
     def merge(units, grid=None, suffix=""):
         reads = [*per_building, *units]
         # Visibility, Spectral and canopy around buildings are optional in Merge; the rest are not
-        absent = [s for s in reads if steps[s].skip and steps[s].process in ("T300", "T3", "T30", "Tree_count")]
+        needed = {"T300", "T3", "T30", "Tree_count"} | ({"Visibility"} if rule_t3_metric == "visibility" else set())
+        absent = [s for s in reads if steps[s].skip and steps[s].process in needed]
         add("Merge", *(a for b in buffers for a in ("--t3_buffers", str(b))), "--rule_t3_buffer", str(rule_t3_buffer),
+            "--rule_t3_metric", rule_t3_metric, "--rule_distance", rule_distance,
             *(("--rule_t30_buffer", str(rule_t30_buffer)) if rule_t30_buffer is not None else ()),
             after=reads, grid=grid, suffix=suffix, skip=f"it needs {', '.join(absent)}, skipped" if absent else None)
 
@@ -266,10 +279,14 @@ class _Finished:
             return []
         return sorted(read_module_status(*self._manifest(step)).failed)
 
-    def set_aside_earlier(self, step: Step, began: float) -> None:
-        """Move region files older than `began` into an `earlier` folder beside the new ones.
+    def replaces_unrecorded(self, steps: list[Step]) -> bool:
+        """Whether results are here that no full run made, which this one would measure again."""
+        return not self.records and any(self.output(s) for s in steps if not s.skip)
 
-        A step measures every region again, so an older file comes from another
+    def set_aside_earlier(self, step: Step) -> None:
+        """Move files of regions this step did not measure into an `earlier` folder beside the new ones.
+
+        A step measures every region, so any other file comes from another
         --geo_level or boundary. Readers take every file in the folder, and
         would count its areas a second time.
         """
@@ -277,8 +294,15 @@ class _Finished:
             return
         folder, variant = self._manifest(step)
         pattern = "trees_*.parquet" if step.process == "Trees" else f"*_{variant}.csv" if variant else "*.csv"
-        # a second's grace: file times can lag the clock slightly
-        old = [f for f in folder.glob(pattern) if f.stat().st_mtime < began - 1]
+        regions = read_module_status(folder, variant).attempted
+        if not regions:
+            return
+        buffer = int(step.option("--buffer")) if step.process in BUFFERED_PROCESSES else None
+        current = {
+            f"trees_{r}.parquet" if step.process == "Trees" else region_output_path(folder, step.process, r, buffer).name
+            for r in regions
+        }
+        old = [f for f in folder.glob(pattern) if f.name not in current]
         for file in old:
             (folder / "earlier").mkdir(exist_ok=True)
             file.replace(folder / "earlier" / file.name)
@@ -314,6 +338,11 @@ class _Finished:
         tmp = path.with_name(f".{RECORD}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(self.records, indent=2))
         tmp.replace(path)
+
+
+def unrecorded_results(steps: list[Step], cfg: VerdanceConfig) -> bool:
+    """Whether a full run here would replace results made step by step."""
+    return _Finished(cfg, steps).replaces_unrecorded(steps)
 
 
 def preview(steps: list[Step], cfg: VerdanceConfig, *, force: bool = False) -> list[tuple[str, str]]:
@@ -352,6 +381,8 @@ def run_steps(
     shutil.copyfile(config_path, snapshot)
 
     finished, outcome = _Finished(cfg, steps), {}
+    if finished.replaces_unrecorded(steps):
+        print(UNRECORDED, flush=True)
     db_dir = Path(cfg.output.base_dir) / "database"
     for step in steps:
         if step.skip:
@@ -373,7 +404,7 @@ def run_steps(
             done = runner([sys.executable, "-m", "verdance.cli", "run", "-c", str(snapshot), *args],
                           stdout=out, stderr=subprocess.STDOUT)
         if done.returncode == 0:
-            finished.set_aside_earlier(step, began)
+            finished.set_aside_earlier(step)
         failed = finished.failed_regions(step)
         took = _duration(time.time() - began)
         if done.returncode != 0 or finished.output(step) is None:

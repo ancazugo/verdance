@@ -134,3 +134,15 @@ def test_the_study_wide_canopy_figure_says_what_it_divides():
     e = explain_study_canopy(1200, "LSOA")
     assert "1,200 LSOA" in e["how"] and "total" in e["how"]
     assert all(e[k] for k in ("what", "how", "source", "read"))
+
+
+def test_tree_counts_say_which_trees_count():
+    for name in ("tree_count_50m", "visible_trees_50m"):
+        assert "3 m" in explain(name, "T3", "building")["how"] and "10 m²" in explain(name, "T3", "building")["how"], name
+
+
+def test_the_30_does_not_claim_canopy_around_the_building():
+    """By default the rule's 30 is the canopy of the building's area, not of the ground around it."""
+    for name, basis in (("meets_30", "building"), ("meets_3_30_300", "building"), ("pct_meets_30", "building_share")):
+        what = explain(name, "Rule", basis)["what"]
+        assert "canopy cover around it" not in what and "its area" in what, name

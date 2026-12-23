@@ -152,6 +152,39 @@ def test_config_dggs_still_gets_census_results(tmp_path):
     assert [n for n in _plan(cfg) if n.startswith("Merge")] == ["Merge", "Merge_h3_8", "Merge_h3_9"]
 
 
+def test_no_grids_means_no_grids(tmp_path):
+    cfg, _ = _config(tmp_path, dggs="s2", dggs_resolution=13)
+    assert [n for n in _plan(cfg, grids=[]) if n.startswith("Merge")] == ["Merge"]
+
+
+def test_rule_choices_reach_every_merge(tmp_path):
+    cfg, _ = _config(tmp_path)
+    steps = _plan(cfg, rule_t3_metric="visibility", rule_distance="network")
+    for name in ("Merge", "Merge_h3_9"):
+        assert "--rule_t3_metric visibility" in " ".join(steps[name].args)
+        assert "--rule_distance network" in " ".join(steps[name].args)
+    assert "--rule" not in " ".join(steps["T300"].args)
+
+
+def test_counting_trees_in_view_needs_visibility(tmp_path, monkeypatch):
+    monkeypatch.setattr("verdance.run_all._why_unsupported", lambda cfg, p: "no heights" if p == "Visibility" else None)
+    cfg, _ = _config(tmp_path)
+    assert "Visibility_50m" in _plan(cfg, rule_t3_metric="visibility")["Merge"].skip
+    assert _plan(cfg)["Merge"].skip is None
+
+
+def test_results_made_by_hand_are_announced_before_they_are_replaced(tmp_path, capsys):
+    cfg, path = _config(tmp_path)
+    assert _run(cfg, path)[0] == 0
+    assert "measured again" not in capsys.readouterr().out  # nothing there before
+    (tmp_path / "out" / "logs" / "run_all.json").unlink()
+    result = _invoke("run-all", "-c", str(path), "--dry_run")
+    assert "no record of a full run" in result.output and "measured again" in result.output
+    assert _run(cfg, path)[0] == 0
+    assert "measured again" in capsys.readouterr().out
+    assert "measured again" not in _invoke("run-all", "-c", str(path), "--dry_run").output
+
+
 def test_users_own_trees_are_never_resegmented(tmp_path):
     cfg, path = _config(tmp_path)
     (tmp_path / "trees").mkdir()
@@ -279,7 +312,6 @@ def test_partial_step_is_not_recorded_as_finished(tmp_path, capsys):
 def _old_file(folder, name):
     folder.mkdir(parents=True, exist_ok=True)
     (folder / name).write_text("old")
-    os.utime(folder / name, (1_600_000_000, 1_600_000_000))
 
 
 def test_files_of_an_earlier_split_are_set_aside(tmp_path):
@@ -295,6 +327,8 @@ def test_files_of_an_earlier_split_are_set_aside(tmp_path):
         done = runner(command, **kwargs)
         if "Tree_count" in command and "none" in command:
             (out / "Tree_count" / "Tree_count_D0.csv").write_text("new")
+            # a file server's clock can run behind this machine's
+            os.utime(out / "Tree_count" / "Tree_count_D0.csv", (1_600_000_000, 1_600_000_000))
         return done
 
     assert run_steps(plan_steps(cfg), cfg, path, runner=measure) == 0
@@ -404,6 +438,47 @@ def test_dggs_none_overrides_the_config(tmp_path, monkeypatch):
     assert seen["dggs"] is None and seen["dggs_resolution"] is None
     res = _invoke("run", "-c", path, "-p", "Merge", "--dggs", "none", "--dggs_resolution", "8")
     assert res.exit_code == 1
+
+
+def _stale_cache(tmp_path):
+    """A study whose boundary file was replaced after `database/` was built from the old one."""
+    import geopandas as gpd
+    from shapely.geometry import box
+
+    from verdance.utils import provenance
+
+    source = tmp_path / "c.gpkg"
+    old = gpd.GeoDataFrame({"DIST": ["OLD"], "TRACT": ["T"]}, geometry=[box(0, 0, 10, 10)], crs="EPSG:27700")
+    new = gpd.GeoDataFrame({"DIST": ["NEW"], "TRACT": ["T"]}, geometry=[box(50, 0, 60, 10)], crs="EPSG:27700")
+    old.to_file(source)
+    cfg, _ = _config(tmp_path, data={"census_boundaries": str(source)})
+    db = tmp_path / "out" / "database"
+    db.mkdir(parents=True)
+    old.to_parquet(db / "census_boundaries.parquet")
+    provenance.write_provenance(db, provenance.input_provenance(cfg))
+    assert list(cli._current_boundaries(cfg, db)["DIST"]) == ["OLD"]
+    source.unlink()
+    new.to_file(source)
+    return cfg, db
+
+
+def test_trees_follow_a_replaced_boundary_file(tmp_path, monkeypatch):
+    """Trees runs before the step that rebuilds the cache, so it must not take the old regions from it."""
+    cfg, db = _stale_cache(tmp_path)
+    seen = []
+    monkeypatch.setattr("verdance.optional.tree_segmentation.process_geo_code",
+                        lambda level, code, cfg, boundaries, **_: seen.append(code) or boundaries)
+    cli._run_trees(cfg, "DIST", None, 1, True)
+    assert [c for c in seen if c != "context"] == ["NEW"]
+
+
+def test_satellite_raster_follows_a_replaced_boundary_file(tmp_path, monkeypatch):
+    cfg, db = _stale_cache(tmp_path)
+    seen = []
+    monkeypatch.setattr("verdance.optional.spectral_raster.download_spectral_raster",
+                        lambda boundary, path, params, **_: seen.extend(boundary["DIST"]) or path)
+    cli._save_spectral_raster(cfg, db, {}, True)
+    assert seen == ["NEW"]
 
 
 @pytest.mark.parametrize("fails, code", [({"D0"}, 0), ({"D0", "D1"}, 1)])

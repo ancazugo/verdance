@@ -205,6 +205,18 @@ def test_names_are_explained_in_the_summary_and_the_popup(page):
     _tip(page).wait_for()
 
 
+def test_the_closed_picker_says_what_kind_of_number_is_shown(page):
+    """An area's own canopy and its buildings' average must be told apart without hovering."""
+    kind = page.locator("#metric-kind")
+    _pick(page, page.evaluate("metricInfo('TRACT', 'canopy_cover').label"))
+    assert kind.inner_text().lower() == "measured across the area"
+    share = page.evaluate("metricInfo('TRACT', 'pct_meets_3_30_300').label")
+    _pick(page, share)
+    assert kind.inner_text().lower() == "share of its buildings"
+    _show(page, "Satellite")
+    assert kind.count() == 0  # every satellite figure is of one kind
+
+
 def test_picker_works_by_keyboard(page):
     button = page.locator("#metric-picker button").first
     before = button.inner_text()

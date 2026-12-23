@@ -66,6 +66,22 @@ def test_tile_pixels_take_the_class_colours_sent(tiles, z):
     assert _colour(tiles, *EAST, STEP, z=z) == BLUE  # 0.6
 
 
+def test_zoomed_out_tiles_read_the_smaller_copies(tmp_path):
+    """A whole-city tile read from the full raster takes seconds, so the overviews saved with it are used."""
+    (tmp_path / "database").mkdir()
+    path = make_satellite(tmp_path)
+    with rasterio.open(path, "r+") as full:  # leaves the overviews at 0.2 and 0.6
+        full.write(np.full((100, 100), 0.9, "float32"), 1)
+    t = RasterTiles(path)
+    colours = "c=ff0000,0000ff,00ff00&b=0.5,0.8&m=step"
+    try:
+        assert _colour(t, *WEST, colours, z=16) == (0, 255, 0, 255)
+        assert _colour(t, *WEST, colours, z=11) == RED
+        assert _colour(t, *EAST, colours, z=11) == BLUE
+    finally:
+        t.close()
+
+
 def test_break_value_falls_in_the_upper_class(tiles):
     """As colorForValue does in app.js, so the legend and the map agree."""
     assert _colour(tiles, *WEST, "c=ff0000,0000ff&b=5", band="clear_observations") == BLUE

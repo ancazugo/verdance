@@ -98,6 +98,10 @@ function metricPicker(container, metrics, current, onPick) {
   button.disabled = !offered.length;
   const hadFocus = container.contains(document.activeElement); // picking a metric draws the button again
   container.replaceChildren(button);
+  if (chosen && chosen.basis !== "pixel") { // satellite figures are all of one kind
+    container.append(Object.assign(document.createElement("p"), { id: "metric-kind", className: "hint", textContent: chosen.group }));
+    button.setAttribute("aria-describedby", "metric-kind");
+  }
   if (hadFocus) button.focus();
 
   let list = null, options = [], active = -1;
