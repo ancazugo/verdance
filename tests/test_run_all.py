@@ -276,6 +276,48 @@ def test_partial_step_is_not_recorded_as_finished(tmp_path, capsys):
     assert code == 0 and calls == ["T300", "Merge", "Merge_h3_8", "Merge_h3_9"]
 
 
+def _old_file(folder, name):
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text("old")
+    os.utime(folder / name, (1_600_000_000, 1_600_000_000))
+
+
+def test_files_of_an_earlier_split_are_set_aside(tmp_path):
+    """Merge reads a whole folder, so files split by another level would count every area twice."""
+    cfg, path = _config(tmp_path)
+    out = tmp_path / "out"
+    _old_file(out / "Tree_count", "Tree_count_T1.csv")
+    _old_file(out / "T3", "T3_T1_50m.csv")
+    _old_file(out / "T3", "T3_T1_200m.csv")  # a distance this run does not measure
+    runner = Runner(cfg)
+
+    def measure(command, **kwargs):
+        done = runner(command, **kwargs)
+        if "Tree_count" in command and "none" in command:
+            (out / "Tree_count" / "Tree_count_D0.csv").write_text("new")
+        return done
+
+    assert run_steps(plan_steps(cfg), cfg, path, runner=measure) == 0
+    assert [f.name for f in (out / "Tree_count").glob("*.csv")] == ["Tree_count_D0.csv"]
+    assert (out / "Tree_count" / "earlier" / "Tree_count_T1.csv").read_text() == "old"
+    assert [f.name for f in (out / "T3").glob("*.csv")] == ["T3_T1_200m.csv"]
+
+
+def test_trees_of_an_earlier_split_are_set_aside(tmp_path):
+    cfg, path = _config(tmp_path)
+    _old_file(tmp_path / "trees", "trees_T1.parquet")
+    write_run_manifest(tmp_path / "trees", "Trees", ["T1"], ["T1"], [])
+    assert _run(cfg, path)[0] == 0
+    assert [f.name for f in (tmp_path / "trees").glob("*.parquet")] == ["trees_D0.parquet"]
+
+
+def test_a_step_that_crashes_leaves_earlier_files_alone(tmp_path):
+    cfg, path = _config(tmp_path)
+    _old_file(tmp_path / "out" / "T30", "T30_T1.csv")
+    assert _run(cfg, path, Runner(cfg, exit_codes={"T30": 1}))[0] == 1
+    assert (tmp_path / "out" / "T30" / "T30_T1.csv").exists()
+
+
 def test_failure_continues_and_exits_1(tmp_path, capsys):
     cfg, path = _config(tmp_path)
     code, calls = _run(cfg, path, Runner(cfg, exit_codes={"Visibility_50m": 3}))

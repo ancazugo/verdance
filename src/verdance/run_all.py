@@ -266,6 +266,25 @@ class _Finished:
             return []
         return sorted(read_module_status(*self._manifest(step)).failed)
 
+    def set_aside_earlier(self, step: Step, began: float) -> None:
+        """Move region files older than `began` into an `earlier` folder beside the new ones.
+
+        A step measures every region again, so an older file comes from another
+        --geo_level or boundary. Readers take every file in the folder, and
+        would count its areas a second time.
+        """
+        if step.process in ("Merge", "Heights"):
+            return
+        folder, variant = self._manifest(step)
+        pattern = "trees_*.parquet" if step.process == "Trees" else f"*_{variant}.csv" if variant else "*.csv"
+        # a second's grace: file times can lag the clock slightly
+        old = [f for f in folder.glob(pattern) if f.stat().st_mtime < began - 1]
+        for file in old:
+            (folder / "earlier").mkdir(exist_ok=True)
+            file.replace(folder / "earlier" / file.name)
+        if old:
+            print(f"          moved {len(old)} file(s) of an earlier run to {folder / 'earlier'}", flush=True)
+
     def stands(self, step: Step) -> bool:
         """Whether the recorded result can be used: same settings and inputs, untouched, and newer than all it reads."""
         record = self.records.get(step.name, {})
@@ -353,6 +372,8 @@ def run_steps(
         with open(log, "w") as out:
             done = runner([sys.executable, "-m", "verdance.cli", "run", "-c", str(snapshot), *args],
                           stdout=out, stderr=subprocess.STDOUT)
+        if done.returncode == 0:
+            finished.set_aside_earlier(step, began)
         failed = finished.failed_regions(step)
         took = _duration(time.time() - began)
         if done.returncode != 0 or finished.output(step) is None:

@@ -29,6 +29,7 @@ It measures T3, T30_buildings and Visibility at 50 m and 100 m (`--buffers`), de
 - A step the config cannot support is skipped, with the reason. A step that fails does not stop the others, and the command then exits 1. The summary at the end names each step's outcome, and each step's log is in `logs/run_all/`.
 - Running it again picks up where it left off. A step is measured again only if it did not finish, or if its settings, its inputs or a step before it changed. `--force` measures everything again.
 - If the inputs changed, `database/` is rebuilt without asking.
+- Region files left by an earlier run, for example one split by another `--geo_level`, are moved to an `earlier` folder inside the module's own, so that they are not counted twice.
 - `--geo_level` splits the work by a finer level when a region is too large for memory. The satellite options are those of `Spectral`: `--start_date`, `--end_date`, `--cloud_coverage`.
 
 To run one module at a time instead, run `Merge` last. `verdance run --help` lists every option.
