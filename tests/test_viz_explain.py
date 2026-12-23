@@ -78,6 +78,14 @@ def test_satellite_explanation_names_the_runs_dates_and_composite():
     assert "highest" not in median["how"] and "greenest" not in median["read"]
 
 
+def test_the_yearly_peak_is_not_read_as_water():
+    """Cambridge fields peak above 0 in NDWI when bare or wet, without being open water."""
+    record = {"windows": [["2024-01-01", "2024-12-31"]], "composite": "max"}
+    for index in ("NDWI", "NDBI"):
+        assert "bare or wet for part of the period" in explain(index, "Spectral", "pixel", record)["read"]
+        assert "bare or wet" not in explain(index, "Spectral", "pixel", record | {"composite": "median"})["read"]
+
+
 def test_satellite_explanation_without_a_record_claims_no_dates():
     e = explain("NDVI", "Spectral", "area")
     assert "None" not in " ".join(e.values()) and "20" not in e["how"]

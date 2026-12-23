@@ -107,7 +107,8 @@ def _peak_note(spectral: dict | None, index: str) -> str:
         return ""
     if index == "NDVI":
         return " It shows the greenest moment of the period, not the yearly average."
-    return " It shows the highest moment of the period, not the yearly average."
+    # each index peaks on its own date, so a field can score high on greenness, water and built-up ground at once
+    return " It shows the highest moment of the period, so ground that was bare or wet for part of the period also scores high."
 
 
 _INDICES = {

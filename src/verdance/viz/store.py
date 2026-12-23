@@ -19,9 +19,9 @@ import duckdb
 from loguru import logger
 
 from .catalog import BUILDING_KEY, CRITERIA_MET, RULE_FLAGS, T3_METRICS, Catalog, Source, UnitLayer, describe
-from .explain import explain, is_bookkeeping, metric_basis, metric_group
+from .explain import SATELLITE, explain, is_bookkeeping, metric_basis, metric_group
 
-STORE_VERSION = 13  # 13: explanations and groups; 12: scoped/normalised zero-fill, park function filter, tree layer/CRS/units; 11: unit key & observed_area canopy
+STORE_VERSION = 13  # 13: explanations, groups and the satellite layer; 12: scoped/normalised zero-fill, park function filter, tree layer/CRS/units; 11: unit key & observed_area canopy
 # building columns holding a census unit's name, e.g. "name:ADM3_code"
 NAME_PREFIX = "name:"
 N_CLASSES = 7
@@ -515,6 +515,53 @@ def metric_stats(con: duckdb.DuckDBPyConnection, table: str, metric: str) -> dic
     return stats
 
 
+def _load_satellite(con: duckdb.DuckDBPyConnection, path: Path) -> list[str]:
+    """Load the raster's downloaded pixels as a temp table for the legend statistics; returns the band names.
+
+    A pixel never seen clear keeps its count of 0 and null indices. Ground that
+    was never downloaded, between the parts of a scattered study area, is left
+    out: it is not missing data.
+    """
+    import pyarrow as pa
+    import rasterio
+    from rasterio.windows import Window
+
+    from ..optional.spectral import OBSERVATIONS_COLUMN
+
+    strip = 1024
+    with rasterio.open(path) as src:
+        bands = list(src.descriptions)
+        clear = bands.index(OBSERVATIONS_COLUMN)
+        cols = ", ".join(f"{_ident(b)} {'INTEGER' if i == clear else 'FLOAT'}" for i, b in enumerate(bands))
+        con.execute(f"CREATE TEMP TABLE {SATELLITE} ({cols})")
+        for row in range(0, src.height, strip):
+            values = src.read(window=Window(0, row, src.width, min(strip, src.height - row)))
+            values = values[:, values[clear] != src.nodata]
+            chunk = pa.table({b: pa.array(v, mask=v == src.nodata) for b, v in zip(bands, values)})
+            con.register("satellite_chunk", chunk)
+            con.execute(f"INSERT INTO {SATELLITE} SELECT * FROM satellite_chunk")
+            con.unregister("satellite_chunk")
+    return bands
+
+
+def _satellite_meta(catalog: Catalog, bands: list[str]) -> dict:
+    """The satellite layer as the page reads it, explained with the raster's own dates and settings."""
+    import rasterio
+    from rasterio.warp import transform_bounds
+
+    from ..optional.spectral_raster import raster_params
+
+    params = raster_params(catalog.satellite) or {}
+    spectral = params | {"sensor": params.get("imagery_ee_path")}
+    with rasterio.open(catalog.satellite) as src:
+        bounds = transform_bounds(src.crs, "EPSG:4326", *src.bounds)
+    return {
+        "path": str(catalog.satellite),
+        "bounds": list(bounds),
+        "metrics": [_metric_meta(b, "Spectral", catalog, SATELLITE, bands, spectral) for b in bands],
+    }
+
+
 def study_summary(con: duckdb.DuckDBPyConnection, catalog: Catalog, layers: dict, trees: dict | None, parks: dict | None) -> dict:
     """Whole-study-area figures for the dashboard's summary card.
 
@@ -663,6 +710,15 @@ def build_store(catalog: Catalog, path: Path, include_trees: bool = True) -> Non
             for m in info["metrics"]:
                 con.execute("INSERT INTO metric_stats VALUES (?, ?, ?)", [name, m, _dumps_json(metric_stats(con, info["table"], m))])
 
+        satellite = None
+        if catalog.satellite:
+            logger.info("viz: loading the satellite raster")
+            bands = _load_satellite(con, catalog.satellite)
+            for m in bands:
+                con.execute("INSERT INTO metric_stats VALUES (?, ?, ?)", [SATELLITE, m, _dumps_json(metric_stats(con, SATELLITE, m))])
+            con.execute(f"DROP TABLE {SATELLITE}")
+            satellite = _satellite_meta(catalog, bands)
+
         # per layer: Merge's unit table reuses building metric names (tree_count_50m, ...)
         module_of = {"buildings": {m: s.module for s in catalog.building_sources for m in s.metrics}}
         for layer in catalog.unit_layers:
@@ -680,6 +736,7 @@ def build_store(catalog: Catalog, path: Path, include_trees: bool = True) -> Non
             },
             "trees": trees,
             "parks": parks,
+            "satellite": satellite,
             "summary": study_summary(con, catalog, layers, trees, parks),
         }
         con.execute("CREATE TABLE meta (key VARCHAR PRIMARY KEY, value JSON)")
@@ -695,13 +752,16 @@ def build_store(catalog: Catalog, path: Path, include_trees: bool = True) -> Non
     tmp.with_suffix(".duckdb.wal").unlink(missing_ok=True)
 
 
-def _metric_meta(metric: str, module: str, catalog: Catalog, layer: str, layer_metrics: list[str]) -> dict:
+def _metric_meta(
+    metric: str, module: str, catalog: Catalog, layer: str, layer_metrics: list[str], spectral: dict | None = None
+) -> dict:
+    """What the page needs to list, colour and explain one metric of one layer."""
     basis = metric_basis(metric, layer)
     meta = asdict(describe(metric, module, catalog.t3_metric)) | {
         "basis": basis,
         "group": metric_group(metric, basis),
         "hidden": is_bookkeeping(metric, catalog.t3_metric),
-        "explain": explain(metric, module, basis, catalog.spectral, catalog.t3_metric),
+        "explain": explain(metric, module, basis, spectral or catalog.spectral, catalog.t3_metric),
     }
     if layer == "buildings" and catalog.rule_gradients.get(metric) in layer_metrics:
         meta["gradient"] = catalog.rule_gradients[metric]

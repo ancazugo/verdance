@@ -109,3 +109,37 @@ def make_trees(path: Path, kind: str = "polygons") -> Path:
     else:
         gpd.GeoDataFrame(geometry=pts, crs=CRS).to_crs("EPSG:4326").to_parquet(path, index=False)
     return path
+
+
+SATELLITE_PARAMS = {
+    "windows": [["2023-05-01", "2023-09-30"]], "imagery_ee_path": "COPERNICUS/S2_HARMONIZED",
+    "composite": "max", "spectral_indexes": ["NDVI", "NDWI", "NDBI"], "min_observations": 1,
+}
+
+
+def make_satellite(base: Path) -> Path:
+    """A 1 km square 10 m raster centred on the study area, as Spectral saves it.
+
+    West half NDVI 0.2, east half 0.6, 5 clear views everywhere, except a
+    northern strip never seen clear and a southern strip that was not downloaded.
+    """
+    import json
+
+    import numpy as np
+    import rasterio
+    from affine import Affine
+
+    x, y = gpd.GeoSeries.from_xy([X0 + 100], [Y0 + 50], crs=CRS).to_crs(32630).get_coordinates().iloc[0]
+    left, top = x // 10 * 10 - 500, y // 10 * 10 + 500
+    ndvi, clear = np.full((100, 100), 0.2, "float32"), np.full((100, 100), 5, "float32")
+    ndvi[:, 50:] = 0.6
+    ndvi[:20], clear[:20] = -9999, 0
+    ndvi[90:], clear[90:] = -9999, -9999
+    path = base / "database" / "spectral_raster.tif"
+    with rasterio.open(path, "w", driver="GTiff", width=100, height=100, count=4, dtype="float32", crs="EPSG:32630",
+                       transform=Affine(10, 0, left, 0, -10, top), nodata=-9999) as dst:
+        dst.write(np.stack([ndvi, np.where(ndvi < -1, ndvi, -ndvi), np.where(ndvi < -1, ndvi, 0.1), clear]))
+        dst.descriptions = ("NDVI", "NDWI", "NDBI", "clear_observations")
+        dst.update_tags(verdance_spectral=json.dumps(SATELLITE_PARAMS))
+        dst.build_overviews([2, 4], rasterio.enums.Resampling.nearest)
+    return path

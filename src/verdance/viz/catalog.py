@@ -134,6 +134,8 @@ class Catalog:
     """Which metric the run's `meets_3` followed, from Merge's `verdance_rule` record."""
     spectral: dict | None = None
     """How the satellite indices were measured, from the Spectral run's own record."""
+    satellite: Path | None = None
+    """The 10 m satellite raster Spectral saved, if there is a readable one."""
 
     def fingerprint_paths(self) -> list[Path]:
         """Every input file the viz store is built from, for staleness checks."""
@@ -144,6 +146,8 @@ class Catalog:
             paths += [u.boundaries] + ([u.overlay] if u.overlay else [])
         if self.trees:
             paths += self.trees.paths
+        if self.satellite:
+            paths.append(self.satellite)
         # Include module manifests so re-runs changing query_method or failed/succeeded
         # regions invalidate cached viz.duckdb stores.
         for mod_dir in sorted(self.base_dir.iterdir()) if self.base_dir.is_dir() else []:
@@ -615,6 +619,13 @@ def _tree_source(cfg: VerdanceConfig) -> TreeSource | None:
     )
 
 
+def _satellite_raster(db: Path) -> Path | None:
+    from ..optional.spectral_raster import RASTER_NAME, raster_params
+
+    path = db / RASTER_NAME
+    return path if raster_params(path) is not None else None
+
+
 def build_catalog(cfg: VerdanceConfig) -> Catalog:
     """Inspect `<output.base_dir>` and list every layer and metric that can be mapped."""
     base = Path(cfg.output.base_dir)
@@ -638,4 +649,5 @@ def build_catalog(cfg: VerdanceConfig) -> Catalog:
         rule_gradients=_rule_gradients(db),
         t3_metric=_t3_metric(db),
         spectral=spectral_record(cfg),
+        satellite=_satellite_raster(db),
     )

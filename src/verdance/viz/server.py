@@ -6,7 +6,9 @@ Routes:
     /api/catalog                      layers, metrics, bounds, tree availability
     /api/stats/<layer>/<metric>       legend stats (breaks, histogram)
     /api/feature/<layer>/<id>         all attributes of one building or unit
+    /api/pixel/<lon>/<lat>            every satellite value at one place
     /tiles/<layer>/<metric>/<z>/<x>/<y>.pbf   (metric "_" for none, e.g. trees)
+    /raster/<band>/<z>/<x>/<y>.png?c=&b=&m=&lo=&hi=   satellite pixels in the colours sent
 """
 
 import mimetypes
@@ -19,17 +21,21 @@ from urllib.parse import unquote
 
 from loguru import logger
 
+from .raster_tiles import parse_ramp
 from .store import _dumps_json
 from .tiles import MIN_ZOOM, TileStore
 
 STATIC_DIR = Path(__file__).parent / "static"
 _TILE = re.compile(r"^/tiles/([^/]+)/([^/]+)/(\d+)/(\d+)/(\d+)\.pbf$")
 _STATS = re.compile(r"^/api/stats/([^/]+)/([^/]+)$")
+_RASTER = re.compile(r"^/raster/([^/]+)/(\d+)/(\d+)/(\d+)\.png$")
+_PIXEL = re.compile(r"^/api/pixel/(-?\d+(?:\.\d+)?)/(-?\d+(?:\.\d+)?)$")
 _FEATURE = re.compile(r"^/api/feature/([^/]+)/(.+)$")
 
 
 def _catalog_payload(store: TileStore) -> dict:
     meta = store.meta
+    satellite = meta.get("satellite")
     return {
         "study_area_name": meta["study_area_name"],
         "bounds": meta["bounds"],
@@ -39,6 +45,7 @@ def _catalog_payload(store: TileStore) -> dict:
         },
         "trees": meta.get("trees"),
         "parks": meta.get("parks"),
+        "satellite": {k: satellite[k] for k in ("metrics", "bounds")} if satellite else None,
         "summary": meta.get("summary"),
         "min_zoom": MIN_ZOOM,
     }
@@ -74,13 +81,18 @@ def make_handler(store: TileStore) -> type[BaseHTTPRequestHandler]:
             self.do_GET()
 
         def do_GET(self):
-            raw_path = self.path.split("?", 1)[0]
+            raw_path, _, query = self.path.partition("?")
             try:
                 if "\x00" in unquote(raw_path):
                     return self._send(400)
                 if m := _TILE.match(raw_path):
                     layer, metric, z, x, y = m.groups()
                     self._tile(unquote(layer), unquote(metric), z, x, y)
+                elif m := _RASTER.match(raw_path):
+                    self._raster(unquote(m.group(1)), *(int(v) for v in m.groups()[1:]), query)
+                elif m := _PIXEL.match(raw_path):
+                    values = store.raster.pixel(float(m.group(1)), float(m.group(2))) if store.raster else None
+                    self._json(values) if values is not None else self._send(404)
                 elif raw_path == "/api/catalog":
                     self._send(200, catalog)
                 elif m := _STATS.match(raw_path):
@@ -112,6 +124,12 @@ def make_handler(store: TileStore) -> type[BaseHTTPRequestHandler]:
             if data is None:
                 return self._send(204)
             self._send(200, data, "application/vnd.mapbox-vector-tile", {"Content-Encoding": "gzip"})
+
+        def _raster(self, band, z, x, y, query):
+            if store.raster is None:
+                return self._send(404)
+            data = store.raster.tile(band, z, x, y, parse_ramp(query))
+            self._send(200, data, "image/png") if data is not None else self._send(204)
 
         def _static(self, path):
             rel = "index.html" if path in ("", "/") else path.removeprefix("/static/")
