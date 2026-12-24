@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-24
+
+A simpler dashboard in five languages, one command for a whole study, and a fix to the
+canopy measured around buildings. **If you use `T30_buildings`, run it again**: earlier
+releases could measure only part of a buffer.
+
+### Upgrading from 0.5.0
+
+Output folders made with 0.5.0 can be kept. Options, columns and settings keep their names.
+
+- **Run `T30_buildings` and then `Merge` again** if the canopy came from `meta_chm` or
+  Earth Engine. On reprojected rasters part of a buffer could be missed, giving a wrong
+  canopy share or an unknown "30" (in Cambridge, half the buildings at 100 m). `T30` is
+  not affected.
+- **Run `Spectral` again** to see satellite indices at 10 m in the dashboard. Its averages
+  per area are still shown without that.
+- **`verdance viz` rebuilds its map store once.** Views saved in the dashboard before are
+  not carried over.
+- **`verdance run` now exits 1 when every region of a module failed.** It exited 0 before,
+  so a script may stop where it used to carry on.
+- **Some text reads differently**: log messages, the sentence in the `*_evidence` columns
+  when a module has no output, and "canopy of the area" (was "of the unit") in
+  `assessment.json`.
+- **The first `verdance run-all` on a study made with `verdance run` measures everything
+  again** and replaces those results.
+
+### Added
+
+- `verdance run-all`: every step the config supports, then the same for each grid in the
+  new `grids` setting (H3 resolutions 8 and 9 by default). It skips what is already done
+  and can be repeated after a failure; `--dry_run` lists the steps.
+- The dashboard in English, Spanish, French, Italian and Portuguese. The four translations
+  have not been read by native speakers yet; corrections are welcome.
+- An explanation of every metric on hover: what it is, how it was measured, its source and
+  how to read it.
+- Satellite indices at 10 m, before averaging. `Spectral` saves them as
+  `database/spectral_raster.tif` (`--no-spectral_raster` skips it).
+- `Spectral` on grids (`--dggs h3 --dggs_resolution 9`).
+- An opacity slider and all 35 ColorBrewer palettes in the dashboard.
+- `--dggs none`, which runs a config that names a grid on its census areas.
+
+### Changed
+
+- The dashboard colours one layer at a time: Buildings, Areas or Satellite. Metrics of an
+  area are split into measured across the area, average of its buildings and share of its
+  buildings. OpenStreetMap is the default basemap.
+- One word for one thing in the dashboard, command help, messages, reports and docs.
+
+### Fixed
+
+- `T30_buildings` counts every pixel of a buffer on reprojected rasters, and is faster
+  (Cambridge: 100 seconds instead of 26 minutes).
+- `Trees` and `Spectral` follow a replaced boundary file instead of keeping the old regions.
+- `Spectral` splits large regions when Earth Engine runs out of memory instead of failing.
+
+### Work log
+
 - 2026-12-24 — **The dashboard has an opacity slider and every ColorBrewer palette.** The slider sets how much of the basemap shows through the coloured layer, separately for Buildings, Areas and Satellite. All 35 palettes are listed with their colours, using ColorBrewer's own colours for each number of classes, so maps look slightly different from before (`viz/static/`, `viz/locales/`). Areas no longer fade by themselves when zooming in.
 - 2026-12-24 — **The dashboard speaks English, Spanish, French, Italian and Portuguese.** It opens in the browser's language; a menu under the title changes it, and `?lang=es` in the address opens it in a given one. Numbers and dates follow the language (`viz/locales/*.json`, `viz/texts.py`, `viz/explain.py`, `viz/server.py`, `viz/static/`). The map store now holds facts and no wording, so existing ones are rebuilt once at the next `verdance viz`.
 - 2026-12-24 — **One word for one thing in all the English text**: area, region, part of the rule, "meets" instead of "passes", "with a result" instead of "evaluated", trees in view and nearby, Earth Engine (dashboard, command help and messages, assessment report, README, docs). Options, columns and settings keep their names, so scripts that read them keep working. What does read differently: log messages, the sentence in the `*_evidence` columns when a module has no output, and the setting "canopy of the area" (was "of the unit") in `assessment.json`. The list is in `docs/development.md` and `tests/test_wording.py` checks it.
@@ -240,7 +297,8 @@ import package, console command and PyPI name are all `verdance`.
 - A Docker image bundling Python 3.12, OpenJDK 17, the Sedona jars and DuckDB's
   spatial extension.
 
-[Unreleased]: https://github.com/sdgresearch/verdance/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/sdgresearch/verdance/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/sdgresearch/verdance/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/sdgresearch/verdance/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/sdgresearch/verdance/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/sdgresearch/verdance/releases/tag/v0.3.0
