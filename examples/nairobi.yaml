@@ -17,7 +17,7 @@
 #   verdance run -c examples/nairobi.yaml -p T30_buildings --geo_level ADM2_code --buffer 50 --gee_scale 10
 #   verdance run -c examples/nairobi.yaml -p T30_buildings --geo_level ADM2_code --buffer 100 --gee_scale 10
 #   verdance run -c examples/nairobi.yaml -p Trees --geo_code context   # trees in the 100 m ring around the county
-#   verdance run -c examples/nairobi.yaml -p Heights   # GBA, UT-GLOBUS, Open Buildings 2.5D, GHS via GEE
+#   verdance run -c examples/nairobi.yaml -p Heights   # GBA, UT-GLOBUS, Open Buildings 2.5D, GHS via Earth Engine
 #   verdance run -c examples/nairobi.yaml -p Visibility --geo_level ADM2_code --buffer 50
 #   verdance run -c examples/nairobi.yaml -p Visibility --geo_level ADM2_code --buffer 100
 #   verdance run -c examples/nairobi.yaml -p Merge --t3_buffers 50 --t3_buffers 100
@@ -41,7 +41,7 @@ data:
   census_boundaries: /scratch/acz25/greenpy_runs/nairobi/input/nairobi_wards.parquet
   # written by `-p Trees`, read by T3 and Tree_count
   trees_dir: /scratch/acz25/greenpy_runs/nairobi/trees
-  # Meta/WRI global canopy height, binarised in GEE for T30
+  # Meta/WRI global canopy height, binarised in Earth Engine for T30
   canopy_height_ee_path: projects/sat-io/open-datasets/facebook/meta-canopy-height
   # Meta CHM tiles, VRTs and other CHM caches
   chm_cache_dir: /scratch/acz25/greenpy_cache

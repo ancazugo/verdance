@@ -154,7 +154,7 @@ def test_a_partly_counted_unit_has_no_total(spark, warnings):
     assert out.loc["B", "total_trees"] == out.loc["B", "total_trees_min"] == 7
     assert out.loc["C", "total_trees"] == 0
     assert "tree_count_complete" not in out.columns
-    assert any("1 units have trees counted in only part" in w for w in warnings)
+    assert any("1 areas have trees counted in only part" in w for w in warnings)
 
 
 def test_an_output_older_than_the_manifest_still_counts(spark):

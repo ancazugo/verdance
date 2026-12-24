@@ -61,7 +61,7 @@ def _finalize_boundaries(
     if pdf.empty:
         raise ValueError(f"No {col_name} cells overlap the study area.")
     grid_gdf = gpd.GeoDataFrame(pdf, geometry="geometry", crs=crs)
-    logger.info(f"{col_name} grid built: {len(grid_gdf)} cells assigned to census units")
+    logger.info(f"{col_name} grid built: {len(grid_gdf)} cells assigned to census areas")
     return grid_gdf
 
 

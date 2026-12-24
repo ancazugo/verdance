@@ -1,6 +1,6 @@
 # Utilities
 
-Spark and Sedona setup, caching, run manifests, and the interactive map viewer.
+Spark and Sedona setup, caching, run manifests, and the interactive dashboard.
 
 ## Spark and Sedona
 

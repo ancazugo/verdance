@@ -17,7 +17,7 @@ data:
   # or one of the remote sources (buildings only):
   #   "osm"            OpenStreetMap footprints (parses height & building:levels when tagged)
   #   "overture"       Overture Maps (global; height & num_floors sparse outside major cities)
-  #   "open_buildings" Google Open Buildings v3 via GEE (needs gee_project; no native
+  #   "open_buildings" Google Open Buildings v3 via Earth Engine (needs gee_project; no native
   #                    heights — pair with `heights.sources` such as gba or
   #                    open_buildings_temporal; Africa, South/SE Asia, Latin America &
   #                    Caribbean only — NOT Europe or North America)
@@ -40,7 +40,7 @@ data:
   trees_crs: null              # e.g. EPSG:27700
 
   # What the tree inventory covers, where it is not the whole city. A street-tree
-  # register covers the highway; without these, every unit is taken to be fully
+  # register covers the highway; without these, every area is taken to be fully
   # surveyed and the strip that was surveyed speaks for the rest of it.
   # tree_survey_extent: /path/to/survey_boundary.gpkg
   # tree_survey_includes_private: false   # unset = the study has not said
@@ -58,7 +58,7 @@ data:
   # Optional separate road-nodes file when edges and nodes live in two files
   road_nodes: null
 
-  # Census/administrative boundary polygons (one row per census unit).
+  # Census/administrative boundary polygons (one row per census area).
   # Always a file — this defines the study area, including for OSM queries.
   # The one input every study needs: every other layer above is required only
   # by the processes that read it, so a neighbourhood-canopy run can leave
@@ -73,8 +73,8 @@ data:
   # What those tiles' pixels hold: height (metres, the default, and what a CHM
   # is), mask (0/1, already thresholded by whoever made it) or fraction (the
   # share of each pixel under canopy, on 0..canopy_fraction_max). The numbers
-  # cannot tell you which: a mask read as a height model reports 0 % cover for
-  # a fully wooded unit, so the product is declared and checked against the data.
+  # cannot tell you which: a mask read as a height model reports 0% cover for
+  # a fully wooded area, so the product is declared and checked against the data.
   canopy_product: height
   # canopy_fraction_max: 100   # fraction only: 100 for percentages, 1 for a 0-1 share
   canopy_nodata: null        # e.g. 255; applied only to tiles that declare none
@@ -90,7 +90,7 @@ data:
   # flown leaf-off and miss many deciduous street trees)
   chm_overlap: latest
 
-  # Downloaded Meta tiles, raster indexes, VRTs and overlap composites;
+  # Downloaded Meta tiles, raster index files, VRTs and overlap composites;
   # null = $VERDANCE_CACHE_DIR, else <output.base_dir>/database/chm_cache
   chm_cache_dir: null
 
@@ -158,14 +158,14 @@ columns:
   tree_layer: trees
 
   # Geography hierarchy columns, ordered coarsest → finest.
-  # The finest level (last) is used as the spatial unit for T30 and tree count.
+  # The finest level (last) is used as the area for T30 and tree count.
   # You can have as many or as few levels as your data provides.
   geo_levels:
     - district_code
     - tract_code
 
   # Optional, for `verdance viz`: display names for the levels, and the
-  # census_boundaries column holding each unit's name
+  # census_boundaries column holding each area's name
   # geo_level_labels: {district_code: District, tract_code: Tract}
   # geo_level_names: {district_code: district_name, tract_code: tract_name}
 
@@ -212,10 +212,10 @@ max_snap_distance: 100
 # Google Earth Engine project, needed for: Spectral, canopy_height_ee_path,
 # data.buildings: open_buildings, the remote heights sources (gba, utglobus,
 # open_buildings_temporal, ghs_built_h) and terrain (fabdem, the default for
-# Visibility — set terrain.source: null to run Visibility without GEE).
+# Visibility — set terrain.source: null to run Visibility without Earth Engine).
 # Authenticate once with `earthengine authenticate`.
 gee_project: null
-# GEE table asset of the census boundaries — Spectral only
+# Earth Engine table asset of the census boundaries — Spectral only
 gee_boundaries_asset: null
 
 # Aggregate to uniform DGGS cells instead of the finest geo level.
@@ -242,7 +242,7 @@ tree_segmentation:
   # chm_tiles_dir is set, else meta
   source: null
   # Parameter preset: vom (tuned on 1 m LiDAR CHMs against tree surveys —
-  # finds ~40 % more surveyed trees than the lidR settings), meta (tuned for
+  # finds ~40% more surveyed trees than the lidR settings), meta (tuned for
   # source: meta), or legacy_vom (reproduces the lidR settings used for the
   # Defra VOM trees)
   preset: legacy_vom
@@ -261,7 +261,7 @@ tree_segmentation:
 # open_buildings_temporal (Global South; year, presence_threshold,
 # resolution), ghs_built_h (global 100 m fallback; resolution), file (path:
 # a vector with a height column — column, layer — or a raster file/directory
-# — stat: median|mean|max). Remote sources go through GEE (gee_project) and
+# — stat: median|mean|max). Remote sources go through Earth Engine (gee_project) and
 # are cached under data.chm_cache_dir. Add `name:` to label an entry.
 heights:
   sources:
@@ -307,10 +307,10 @@ visibility:
 # (bare earth, CC BY-NC-SA 4.0 — the default), copernicus or nasadem (surface
 # models: they include rooftops and canopy, so heights get counted twice in
 # cities), a local DTM raster file/directory, or null for flat ground. The
-# GEE sources need gee_project.
+# Earth Engine sources need gee_project.
 terrain:
   source: fabdem
-  resolution: 30  # GEE download resolution (m)
+  resolution: 30  # Earth Engine download resolution (m)
 
 # Per-building dwelling or resident counts, for a population-weighted reading
 # of the rule beside the building-counted one. A tower of 100 flats and a
@@ -337,14 +337,14 @@ spectral:
   season_start: null             # "10-01": with an earlier season_end the window wraps
   season_end: null               # "03-31"
   years: []                      # calendar years each season begins in, e.g. [2022, 2023]
-  min_observations: 1            # below this many clear looks a unit is reported unknown
+  min_observations: 1            # below this many clear looks an area is reported unknown
 
 # A locally adopted vegetation target, published beside the rule and never
 # inside it: in a dry city a municipality may adopt a vegetation-cover target
-# met by shrub, grass or shade structures, which is not a 30 % canopy share.
+# met by shrub, grass or shade structures, which is not a 30% canopy share.
 # Name, column and threshold are declared together or not at all.
 local_target:
-  name: null            # e.g. "20 % vegetation cover"
+  name: null            # e.g. "20% vegetation cover"
   column: null          # a published column: NDVI, canopy_cover, a local index
   threshold: null
   comparison: ge        # ge: reach the threshold | le: stay under it

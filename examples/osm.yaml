@@ -14,7 +14,7 @@ data:
   roads: osm
   census_boundaries: /path/to/census_tracts.gpkg
 
-  # Trees/canopy still come from your own data (or GEE) — see generic.yaml
+  # Trees/canopy still come from your own data (or Earth Engine) — see generic.yaml
   trees_dir: /path/to/trees/
 
 # All optional — these are the defaults
@@ -46,7 +46,7 @@ columns:
   # height coverage in Visibility, configure `heights.sources` (e.g. native,
   # gba, open_buildings_temporal, ghs_built_h — see examples/generic.yaml).
   # Alternatives for buildings: "overture" (Overture Maps; global footprints) or
-  # "open_buildings" (Google Open Buildings v3 via GEE; Africa, South/SE Asia,
+  # "open_buildings" (Google Open Buildings v3 via Earth Engine; Africa, South/SE Asia,
   # Latin America & Caribbean only — see examples/open_buildings.yaml).
 
   # Geography hierarchy columns in the census file, ordered coarsest → finest

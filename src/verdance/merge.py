@@ -643,7 +643,7 @@ def attach_criterion_status(
             # No output for this criterion at all; evaluate_rule leaves its flag
             # null, and the status says why rather than leaving a bare null.
             df[status_col] = INCOMPLETE
-            df[evidence_col] = f"no {source.process} output for this criterion"
+            df[evidence_col] = f"no {source.process} output for this part of the rule"
             continue
 
         module_dir = dirs[source.process]
@@ -902,8 +902,8 @@ def mark_partial_canopy(
     df[status_col] = df[status_col].mask(straddles, INCOMPLETE)
     df[evidence_col] = df[evidence_col].mask(straddles, reason)
     logger.warning(
-        f"{int(straddles.sum())} buildings have a canopy measurement that cannot settle the 30 % "
-        "criterion: too little of the area was observed, or crowns have no recorded height. meets_30 is left unknown for them"
+        f"{int(straddles.sum())} buildings have a canopy measurement that cannot settle the 30: "
+        "too little of the area was observed, or crowns have no recorded height. meets_30 is left unknown for them"
     )
     return df
 
@@ -1047,7 +1047,7 @@ def attach_local_target(df: pd.DataFrame, cfg: VerdanceConfig) -> pd.DataFrame:
     df[LOCAL_TARGET_FLAG] = flag
     logger.info(
         f"local_target '{target.name}': {int((df[LOCAL_TARGET_FLAG] == True).sum())} of "  # noqa: E712
-        f"{int(df[LOCAL_TARGET_FLAG].notna().sum())} evaluated buildings meet it "
+        f"{int(df[LOCAL_TARGET_FLAG].notna().sum())} buildings with a result meet it "
         "(reported beside the rule, not inside it)"
     )
     return df
@@ -1476,10 +1476,10 @@ def compute_compliance(
         compliance_sdf = sedona.createDataFrame(summary)
     compliance_sdf.createOrReplaceTempView("compliance_agg")
     logger.info(
-        f"3-30-300 rule: 3 = {'trees visible within' if rule_t3_metric == 'visibility' else 'T3 trees within'} "
+        f"3-30-300 rule: 3 = {'trees in view within' if rule_t3_metric == 'visibility' else 'T3 trees within'} "
         f"{rule_t3_buffer}m, 30 = "
-        f"{'sub-geo unit canopy' if rule_t30_buffer is None else f'T30_buildings {rule_t30_buffer}m'}, "
-        f"300 = {rule_distance} distance; {int(evaluated['meets_3_30_300'].sum())}/{len(evaluated)} buildings pass"
+        f"{'canopy of the census area' if rule_t30_buffer is None else f'T30_buildings {rule_t30_buffer}m'}, "
+        f"300 = {rule_distance} distance; {int(evaluated['meets_3_30_300'].sum())}/{len(evaluated)} buildings meet it"
     )
     return compliance_sdf
 
@@ -1639,16 +1639,16 @@ def write_run_outcome(path: Path, result_df: pd.DataFrame, provenance: dict | No
             worst = max(outcome["unknown"], key=lambda c: outcome["unknown"][c])
             logger.warning(
                 f"Merge completed with unmeasured buildings — {path.name} records the detail. "
-                f"Worst criterion {worst}: {outcome['unknown'][worst]} of {outcome['eligible_buildings']} "
-                f"buildings unknown, across {outcome['units_with_unknowns'][worst]} of {outcome['units']} units. "
-                "Percentages in the merged table are over evaluated buildings, not eligible ones."
+                f"Worst part of the rule {worst}: {outcome['unknown'][worst]} of {outcome['eligible_buildings']} "
+                f"buildings unknown, across {outcome['units_with_unknowns'][worst]} of {outcome['units']} areas. "
+                "Percentages in the merged table are over buildings with a result, not eligible ones."
             )
         elif outcome.get("weighted_unknown"):
             worst = max(outcome["weighted_unknown"], key=lambda c: outcome["weighted_unknown"][c])
             logger.warning(
-                f"Merge completed with unmeasured weighted units — {path.name} records the detail. "
-                f"Worst criterion {worst}: {outcome['weighted_unknown'][worst]} unknown across "
-                f"{outcome['weighted_units_with_unknowns'][worst]} of {outcome['units']} units."
+                f"Merge completed with unmeasured dwellings or residents — {path.name} records the detail. "
+                f"Worst part of the rule {worst}: {outcome['weighted_unknown'][worst]} unknown across "
+                f"{outcome['weighted_units_with_unknowns'][worst]} of {outcome['units']} areas."
             )
     return outcome
 
@@ -1995,7 +1995,7 @@ def reject_duplicate_building_ids(sedona: SparkSession, tables: list[str]) -> No
         return
     named = ", ".join(f"{name} ({n} duplicate ids)" for name, n in culprits.items())
     raise ValueError(
-        f"a building appears more than once in: {named}. Unit averages would double-weight those buildings "
+        f"a building appears more than once in: {named}. Area averages would double-weight those buildings "
         "while the per-building output collapses them. Check for per-region CSVs from two different "
         "--geo_level runs left in the same module directory, then re-run the merge."
     )
@@ -2049,7 +2049,7 @@ def _reject_duplicate_buildings(sedona: SparkSession, t3_buffer_lst: list[int], 
     )
     raise ValueError(
         f"t3_300 holds {row['n']} rows for {row['d']} buildings ({extra} duplicates), from: {named}. "
-        "Unit averages would double-weight those buildings while the per-building output collapses them, so "
+        "Area averages would double-weight those buildings while the per-building output collapses them, so "
         "the two outputs would disagree about the same run. Check for duplicate ids in buildings.parquet, or "
         "for per-region CSVs from two different --geo_level runs left in the same module directory, then "
         "re-run the merge."
@@ -2236,7 +2236,7 @@ def fill_unit_counts(result_df: pd.DataFrame, t3_buffer_lst: list[int]) -> pd.Da
         partial = total.notna() & ~result_df.pop("tree_count_complete").astype(bool)
         if partial.any():
             logger.warning(
-                f"{int(partial.sum())} units have trees counted in only part of them, because Tree_count did not "
+                f"{int(partial.sum())} areas have trees counted in only part of them, because Tree_count did not "
                 "finish the rest. total_trees is left unknown there; total_trees_min holds the partial count."
             )
         total = total.mask(partial)
@@ -2324,8 +2324,8 @@ def tree_count_licence(
     if not status.geo_level or status.geo_level not in boundary_cols:
         logger.warning(
             f"Tree_count recorded geo_level={status.geo_level!r}, which is not a column of the boundaries. "
-            "Units absent from its output are filled with total_trees = 0 as before, because the regions it "
-            "finished cannot be matched to units."
+            "Areas absent from its output are filled with total_trees = 0 as before, because the regions it "
+            "finished cannot be matched to areas."
         )
         return None
     codes = frozenset(

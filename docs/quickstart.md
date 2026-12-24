@@ -1,7 +1,7 @@
 # Quick start
 
 A study area is described by one YAML file. The smallest useful config needs only census
-boundaries of your own — one polygon per unit, with a column for each level of the
+boundaries of your own — one polygon per area, with a column for each level of the
 hierarchy — and takes everything else from global open data:
 
 ```yaml
@@ -10,7 +10,7 @@ study_area_name: MyCity
 crs: EPSG:32630                   # a projected CRS in metres covering the city (e.g. its UTM zone)
 
 data:
-  census_boundaries: /path/to/wards.gpkg   # one polygon per unit, e.g. columns district_code, ward_code
+  census_boundaries: /path/to/wards.gpkg   # one polygon per area, e.g. columns district_code, ward_code
   buildings: overture             # Overture Maps footprints
   parks_sites: overture           # Overture parks and recreation grounds
   parks_access: osm               # OSM entrances, else where park boundaries meet roads
@@ -24,7 +24,7 @@ tree_segmentation:
 
 park_min_area_ha: 0.5             # ignore green spaces under 0.5 ha (WHO guidance)
 terrain:
-  source: null                    # flat ground for Visibility (the fabdem default needs GEE)
+  source: null                    # flat ground for Visibility (the fabdem default needs Earth Engine)
 
 columns:
   geo_levels: [district_code, ward_code]   # coarsest → finest
@@ -59,15 +59,15 @@ verdance run -c mycity.yaml -p T30                    # canopy cover per ward
 verdance run -c mycity.yaml -p T300                   # distance to the nearest park
 verdance run -c mycity.yaml -p Tree_count
 verdance run -c mycity.yaml -p Visibility --buffer 50 # optional: trees in view from the windows
-verdance run -c mycity.yaml -p Merge --t3_buffers 50  # the rule per building and per unit
+verdance run -c mycity.yaml -p Merge --t3_buffers 50  # the rule per building and per area
 ```
 
 The first run fetches the buildings, parks and roads once and caches them as parquet
 under `<output.base_dir>/database/`. The results are
 `database/T3_30_300_buildings.parquet` (one row per building, with `meets_3`,
 `meets_30`, `meets_300` and `meets_3_30_300`) and
-`database/T3_30_300_spectral.parquet` (one row per unit, with the share of buildings
-meeting each criterion).
+`database/T3_30_300_spectral.parquet` (one row per area, with the share of buildings
+meeting each part of the rule).
 
 [`examples/generic.yaml`](https://github.com/sdgresearch/verdance/blob/master/examples/generic.yaml)
 documents every config key; download it with

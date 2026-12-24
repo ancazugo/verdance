@@ -20,23 +20,16 @@ const DIVERGING = {
   BrBG: ["#8c510a", "#d8b365", "#f6e8c3", "#c7eae5", "#5ab4ac", "#01665e"],
   RdYlBu: ["#d73027", "#fc8d59", "#fee090", "#e0f3f8", "#91bfdb", "#4575b4"],
 };
-const METHODS = {
-  quantile: { label: "Quantile", note: "Each class holds the same number of features." },
-  equal: { label: "Equal interval", note: "Classes split the value range evenly." },
-  jenks: { label: "Natural breaks", note: "Breaks fall in the gaps of the distribution (Jenks)." },
-  log: { label: "Logarithmic", note: "Equal steps on a log scale — spreads out skewed data." },
-  rank: { label: "Continuous (rank)", note: "Colour follows each value's rank, so every part of the distribution gets contrast." },
-  rule: { label: "Rule threshold", note: "Diverging colours split at the 3-30-300 threshold." },
-};
+const METHODS = ["quantile", "equal", "jenks", "log", "rank", "rule"];
 const NODATA = "#c9c4b8", FILTERED = "#e4dfd3";
 const PARK = "#7b3294", PARK_LINE = "#542788", GRID_LINE = "#3f4a63";
 const GRID_RE = /^(h3|s2|geohash|a5|rhealpix)_\d+$/;
 const INK = "#1d1d1b", PAPER = "#f4f1ea";
-// how the rule's "3" reads for each metric Merge can test (--rule_t3_metric)
-const T3_METRICS = { proximity: "trees nearby", visibility: "trees in view" };
+// the two ways to count the rule's "3" (--rule_t3_metric)
+const T3_METRICS = ["proximity", "visibility"];
 
 const BASEMAPS = {
-  paper: { label: "None (paper)", style: null },
+  paper: { text: "ui.basemap.none", style: null },
   positron: { label: "OpenFreeMap Positron", style: "https://tiles.openfreemap.org/styles/positron" },
   liberty: { label: "OpenFreeMap Liberty", style: "https://tiles.openfreemap.org/styles/liberty" },
   osm: {
@@ -52,7 +45,7 @@ const BASEMAPS = {
     maxzoom: 19, saturation: 0,
   },
   eox: {
-    label: "Sentinel-2 imagery (non-commercial)",
+    text: "ui.basemap.eox",
     raster: ["https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2020_3857/default/g/{z}/{y}/{x}.jpg"],
     attribution: '<a href="https://s2maps.eu">Sentinel-2 cloudless</a> by EOX IT Services GmbH (Copernicus Sentinel data 2020), CC BY-NC-SA 4.0',
     maxzoom: 15, saturation: -0.3,
@@ -67,12 +60,13 @@ const target = () => ({
 });
 // what the Show switch offers, and the target each choice colours
 const SHOW = {
-  buildings: { target: "buildings", noun: "buildings", note: "One value per building." },
-  areas: { target: "units", noun: "areas", note: "One value per census area or grid cell." },
-  satellite: { target: "satellite", noun: "pixels", note: "One value per 10 m square of ground." },
+  buildings: { target: "buildings", counted: "ui.buildings", note: "ui.note.buildings" },
+  areas: { target: "units", counted: "ui.areas", note: "ui.note.areas" },
+  satellite: { target: "satellite", counted: "ui.pixels", note: "ui.note.satellite" },
 };
 const state = {
   catalog: null,
+  region: "en-GB", // how numbers are written
   basemap: "osm",
   show: "areas", // the one layer that is coloured
   buildings: target(),
@@ -106,20 +100,33 @@ function drawn(t) {
   return { layer, base, flag, info: flag ? metricInfo(layer, base.gradient) : base };
 }
 
-/* ---------- formatting ---------- */
+/* ---------- words and numbers, in the chosen language ---------- */
+
+/** A text of the chosen language, with its {placeholders} filled in. */
+const T = (key, values = {}) => state.catalog.texts[key].replace(/\{(\w+)\}/g, (_, name) => values[name]);
+
+const formatters = {};
+/** A number as the language writes it: 12,345.6 or 12.345,6. */
+function num(value, options = {}) {
+  const key = JSON.stringify(options);
+  formatters[key] ??= new Intl.NumberFormat(state.region, options);
+  return formatters[key].format(value);
+}
+const fixed = (value, digits) => num(value, { minimumFractionDigits: digits, maximumFractionDigits: digits });
+const percent = (value, digits = 1) => num(value / 100, { style: "percent", minimumFractionDigits: digits, maximumFractionDigits: digits });
 
 function fmt(value, info) {
   if (value === null || value === undefined || Number.isNaN(value)) return "—";
-  if (typeof value === "boolean") return value ? "yes" : "no";
+  if (typeof value === "boolean") return T(value ? "ui.yes" : "ui.no");
   if (typeof value !== "number") return String(value);
   const kind = info ? info.kind : "value";
-  if (kind === "count") return Number.isInteger(value) ? value.toLocaleString() : value.toFixed(1);
-  if (kind === "percent") return value.toFixed(1) + " %";
-  if (kind === "distance") return Math.round(value).toLocaleString() + " m";
+  if (kind === "count") return Number.isInteger(value) ? num(value) : fixed(value, 1);
+  if (kind === "percent") return percent(value);
+  if (kind === "distance") return `${num(Math.round(value))} m`;
   const a = Math.abs(value);
-  return a >= 1000 ? Math.round(value).toLocaleString() : a >= 1 ? value.toFixed(2) : value.toPrecision(3);
+  return a >= 1000 ? num(Math.round(value)) : a >= 1 ? fixed(value, 2) : num(value, { minimumSignificantDigits: 3, maximumSignificantDigits: 3 });
 }
-const tick = (v, info) => fmt(v, info).replace(" %", "%").replace(" m", "");
+const tick = (v, info) => fmt(v, info).replace(/ m$/, "");
 
 /* ---------- colour ---------- */
 
@@ -604,7 +611,7 @@ function renderPanel() {
 
   if (base.kind === "boolean" && base.gradient) {
     const seg = el("div", { class: "seg" });
-    for (const [view, label] of [["gradient", "Gradient"], ["flag", "Pass / fail"]]) {
+    for (const [view, label] of [["gradient", T("ui.view.gradient")], ["flag", T("ui.view.flag")]]) {
       seg.append(el("button", { type: "button", class: s.view === view ? "on" : "", onclick: () => { s.view = view; setMetric(t, s.metric); } }, label));
     }
     panel.append(seg);
@@ -617,12 +624,12 @@ function renderPanel() {
   if (flag && s.flagStats) legend.append(passFail(s.flagStats, s));
   if (s.stats) legend.append(info.kind === "boolean" ? categories(t) : histogramBlock(t, info));
   if (t === "buildings" && map && map.getZoom() < state.catalog.min_zoom.buildings) {
-    legend.append(el("p", { class: "note" }, `Buildings appear from zoom ${state.catalog.min_zoom.buildings}. Zoom in, or show Areas.`));
+    legend.append(el("p", { class: "note" }, T("ui.zoom_in", { zoom: state.catalog.min_zoom.buildings })));
   }
   const colours = el("details");
   colours.open = state.coloursOpen;
   colours.ontoggle = () => { state.coloursOpen = colours.open; };
-  colours.append(el("summary", {}, "Colours and classes"), styleControls(t, info));
+  colours.append(el("summary", {}, T("ui.colours_and_classes")), styleControls(t, info));
   panel.append(legend, colours);
 }
 
@@ -632,11 +639,11 @@ function styleControls(t, info) {
   const boolean = info.kind === "boolean";
   const rule = boolean || s.method === "rule";
 
-  grid.append(el("span", { class: "label" }, "Colours"));
+  grid.append(el("span", { class: "label" }, T("ui.colours")));
   const palettes = rule ? Object.keys(DIVERGING) : Object.keys(SEQUENTIAL);
   const current = rule ? s.diverging : s.palette || (info.better ? "Blues" : "YlOrBr");
-  const pal = selectOf(palettes.map(p => [p, p]), current, v => { rule ? (s.diverging = v) : (s.palette = v); restyle(t); }, { "aria-label": "Palette" });
-  const flip = el("button", { type: "button", class: "flip" + (s.reverse ? " on" : ""), title: "Reverse the colour ramp", onclick: () => { s.reverse = !s.reverse; restyle(t); } }, "Reverse");
+  const pal = selectOf(palettes.map(p => [p, p]), current, v => { rule ? (s.diverging = v) : (s.palette = v); restyle(t); }, { "aria-label": T("ui.palette") });
+  const flip = el("button", { type: "button", class: "flip" + (s.reverse ? " on" : ""), title: T("ui.reverse.title"), onclick: () => { s.reverse = !s.reverse; restyle(t); } }, T("ui.reverse"));
   grid.append(pal, flip);
   const preview = rule ? divergingRamp(s) : sequentialRamp(s, info);
   const pv = rampPreview(boolean ? [failColor(s), passColor(s)] : preview);
@@ -644,14 +651,15 @@ function styleControls(t, info) {
   grid.append(pv);
 
   if (!boolean) {
-    grid.append(el("span", { class: "label" }, "Classes"));
-    const methods = Object.entries(METHODS).filter(([m]) => m !== "rule" || info.threshold !== null);
-    grid.append(selectOf(methods.map(([m, d]) => [m, d.label]), s.method, v => { s.method = v; s.range = null; restyle(t); }, { "aria-label": "Classification" }));
+    grid.append(el("span", { class: "label" }, T("ui.classes")));
+    const methods = METHODS.filter(m => m !== "rule" || info.threshold !== null);
+    grid.append(selectOf(methods.map(m => [m, T(`ui.method.${m}`)]), s.method, v => { s.method = v; s.range = null; restyle(t); }, { "aria-label": T("ui.classification") }));
     const ks = [3, 4, 5, 6, 7, 8, 9].map(k => [String(k), `${k}`]);
-    const ksel = selectOf(ks, String(s.k), v => { s.k = +v; restyle(t); }, { class: "k", "aria-label": "Number of classes", title: "Number of classes" });
+    const ksel = selectOf(ks, String(s.k), v => { s.k = +v; restyle(t); }, { class: "k", "aria-label": T("ui.class_count"), title: T("ui.class_count") });
     ksel.disabled = s.method === "rule" || s.method === "rank";
     grid.append(ksel);
-    grid.append(el("p", { class: "method-note" }, s.method === "rule" ? `Split at ${tick(info.threshold, info)} — ${info.better === "low" ? "at or below" : "at or above"} meets the rule.` : METHODS[s.method].note));
+    grid.append(el("p", { class: "method-note" }, s.method === "rule"
+      ? T(info.better === "low" ? "ui.split.low" : "ui.split.high", { value: fmt(info.threshold, info) }) : T(`ui.method.${s.method}.note`)));
   }
   return grid;
 }
@@ -659,19 +667,19 @@ function styleControls(t, info) {
 function passFail(stats, s) {
   const row = el("div", { class: "passfail" });
   const n = stats.true + stats.false;
-  const pct = n ? Math.round((100 * stats.true) / n) : 0;
-  row.innerHTML = `<span class="swatch" style="background:${passColor(s)}"></span><span>${stats.true.toLocaleString()} meet (${pct}%)</span>
-    <span class="swatch" style="background:${failColor(s)}"></span><span>${stats.false.toLocaleString()} don't</span>`;
+  const share = percent(n ? (100 * stats.true) / n : 0, 0);
+  row.innerHTML = `<span class="swatch" style="background:${passColor(s)}"></span><span>${T("ui.count_share", { name: T("ui.meets"), n: num(stats.true), share })}</span>
+    <span class="swatch" style="background:${failColor(s)}"></span><span>${T("ui.count", { name: T("ui.not_meets"), n: num(stats.false) })}</span>`;
   return row;
 }
 
 function categories(t) {
   const s = state[t];
   const cats = el("div", { class: "cats" });
-  for (const [key, label, color, n] of [["true", "Meets", passColor(s), s.stats.true], ["false", "Does not meet", failColor(s), s.stats.false], ["null", "No data", NODATA, s.stats.null]]) {
+  for (const [key, label, color, n] of [["true", T("ui.meets"), passColor(s), s.stats.true], ["false", T("ui.not_meets"), failColor(s), s.stats.false], ["null", T("ui.no_data"), NODATA, s.stats.null]]) {
     if (!n && key === "null") continue;
-    const row = el("div", { class: "cat" + (s.hidden.has(key) ? " off" : ""), title: "Click to fade / restore" });
-    row.innerHTML = `<span class="swatch" style="background:${color}"></span><span>${label}</span><span>${n.toLocaleString()}</span>`;
+    const row = el("div", { class: "cat" + (s.hidden.has(key) ? " off" : ""), title: T("ui.fade") });
+    row.innerHTML = `<span class="swatch" style="background:${color}"></span><span>${label}</span><span>${num(n)}</span>`;
     row.onclick = () => { s.hidden.has(key) ? s.hidden.delete(key) : s.hidden.add(key); restyle(t); };
     cats.append(row);
   }
@@ -710,7 +718,7 @@ function bins(stats, method) {
 function histogramBlock(t, info) {
   const s = state[t];
   const wrap = el("div");
-  if (!s.stats.domain) { wrap.append(el("p", { class: "note" }, "No values to show.")); return wrap; }
+  if (!s.stats.domain) { wrap.append(el("p", { class: "note" }, T("ui.no_values"))); return wrap; }
   const B = bins(s.stats, s.method);
   const cls = classify(info, s.stats, s);
   const NS = "http://www.w3.org/2000/svg";
@@ -780,14 +788,15 @@ function histogramBlock(t, info) {
 
   const foot = el("div", { class: "legend-foot" });
   const valid = s.stats.n - s.stats.null;
-  const { noun } = Object.values(SHOW).find(x => x.target === t);
+  const { counted } = Object.values(SHOW).find(x => x.target === t);
   if (s.range) {
     const shown = B.bins.filter(inRange).reduce((a, b) => a + b.count, 0);
-    foot.append(el("span", {}, `${B.exact ? "" : "≈ "}${shown.toLocaleString()} of ${valid.toLocaleString()} shown`));
-    foot.append(el("a", { onclick: () => { s.range = null; restyle(t); } }, "clear"));
+    foot.append(el("span", {}, T(B.exact ? "ui.shown" : "ui.shown_about", { n: num(shown), total: num(valid) })));
+    foot.append(el("a", { onclick: () => { s.range = null; restyle(t); } }, T("ui.clear")));
   } else {
-    foot.append(el("span", {}, `${valid.toLocaleString()} ${noun}` + (s.stats.null ? ` · ${s.stats.null.toLocaleString()} no data` : "")));
-    foot.append(el("span", {}, "drag to filter"));
+    foot.append(el("span", {}, T("ui.count", { name: T(counted), n: num(valid) })
+      + (s.stats.null ? ` · ${T("ui.count", { name: T("ui.no_data"), n: num(s.stats.null) })}` : "")));
+    foot.append(el("span", {}, T("ui.drag")));
   }
   wrap.append(foot);
   return wrap;
@@ -798,10 +807,10 @@ function renderParksLegend() {
   box.innerHTML = "";
   const p = state.catalog.parks;
   if (!p || !state.parks.visible) return;
-  const min = p.min_area_ha ? `≥ ${p.min_area_ha} ha` : "all sizes";
+  const counted = p.min_area_ha ? T("ui.parks.counted_min", { min: num(p.min_area_ha) }) : T("ui.parks.counted");
   box.innerHTML = `<div class="cats">
-    <div class="cat"><span class="swatch" style="background:${PARK};opacity:.55;border:1.5px solid ${PARK_LINE}"></span><span>Counted for 300 (${min})</span><span>${p.used.toLocaleString()}</span></div>
-    ${p.count > p.used ? `<div class="cat"><span class="swatch dashed" style="border-color:${PARK}"></span><span>Smaller, ignored</span><span>${(p.count - p.used).toLocaleString()}</span></div>` : ""}
+    <div class="cat"><span class="swatch" style="background:${PARK};opacity:.55;border:1.5px solid ${PARK_LINE}"></span><span>${counted}</span><span>${num(p.used)}</span></div>
+    ${p.count > p.used ? `<div class="cat"><span class="swatch dashed" style="border-color:${PARK}"></span><span>${T("ui.parks.not_counted")}</span><span>${num(p.count - p.used)}</span></div>` : ""}
   </div>`;
 }
 
@@ -816,28 +825,29 @@ function renderSummary() {
   const pref = loadPref("summaryCollapsed");
   const collapsed = pref === undefined ? window.innerWidth <= 720 : pref === true;
   box.classList.toggle("collapsed", collapsed);
-  const figures = [["Buildings", sm.buildings.toLocaleString()]];
-  if (sm.trees !== null) figures.push(["Trees", sm.trees.toLocaleString()]);
-  if (sm.parks) figures.push(["Parks counted for 300", `${sm.parks.used.toLocaleString()} of ${sm.parks.count.toLocaleString()}`]);
+  const figures = [[T("ui.buildings"), num(sm.buildings)]];
+  if (sm.trees !== null) figures.push([T("ui.trees"), num(sm.trees)]);
+  if (sm.parks) figures.push([T("ui.summary.parks"), T("ui.of", { n: num(sm.parks.used), total: num(sm.parks.count) })]);
   if (sm.canopy_cover) {
     const cc = sm.canopy_cover;
-    figures.push(["Canopy cover", fmt(cc.value, { kind: "percent" }), cc]);
+    figures.push([cc.label, fmt(cc.value, { kind: "percent" }), cc]);
   }
-  for (const m of sm.medians) figures.push([`Median ${m.label[0].toLowerCase()}${m.label.slice(1)}`, fmt(m.value, m), m]);
+  for (const m of sm.medians) figures.push([T("ui.summary.median", { metric: m.label }), fmt(m.value, m), m]);
 
   const share = st => (st && st.true + st.false ? (100 * st.true) / (st.true + st.false) : null);
   // with both "3" metrics, the rule is shown under each (the one Merge's meets_3 used first)
-  const metrics = Object.keys(T3_METRICS).filter(m => sm.rule[`meets_3_${m}`]);
+  const metrics = T3_METRICS.filter(m => sm.rule[`meets_3_${m}`]);
   const both = metrics.length === 2;
   if (both && sm.t3_metric === "visibility") metrics.reverse();
   const heads = both && metrics.every(m => sm.rule[`meets_3_30_300_${m}`])
-    ? metrics.map(m => [`3-30-300, 3 = ${T3_METRICS[m]}`, `meets_3_30_300_${m}`, m === sm.t3_metric])
-    : [["Buildings meeting 3-30-300", "meets_3_30_300", true]];
-  const threes = both ? metrics.map(m => ["3", `meets_3_${m}`, T3_METRICS[m]]) : [["3", "meets_3", "trees"]];
-  const crit = [...threes, ["30", "meets_30", "canopy"], ["300", "meets_300", "park"]].filter(([, f]) => sm.rule[f]);
+    ? metrics.map(m => [T(`ui.summary.with_${m}`), `meets_3_30_300_${m}`, m === sm.t3_metric])
+    : [[T("ui.summary.meeting"), "meets_3_30_300", true]];
+  const threes = both ? metrics.map(m => ["3", `meets_3_${m}`, T(`ui.part.${m}`)]) : [["3", "meets_3", T("ui.part.trees")]];
+  const crit = [...threes, ["30", "meets_30", T("ui.part.canopy")], ["300", "meets_300", T("ui.part.park")]].filter(([, f]) => sm.rule[f]);
 
-  box.innerHTML = `<h2><span>Study area</span><button type="button" class="toggle" id="summary-toggle" aria-expanded="${!collapsed}"
-    title="${collapsed ? "Expand" : "Collapse"} the summary" aria-label="${collapsed ? "Expand" : "Collapse"} the summary">${collapsed ? "+" : "−"}</button></h2>
+  const fold = T(collapsed ? "ui.summary.expand" : "ui.summary.collapse");
+  box.innerHTML = `<h2><span>${T("ui.study_area")}</span><button type="button" class="toggle" id="summary-toggle" aria-expanded="${!collapsed}"
+    title="${fold}" aria-label="${fold}">${collapsed ? "+" : "−"}</button></h2>
     <div class="summary-body"><div class="sub"></div><dl class="figures"></dl>${crit.length ? `<div class="rule"></div>` : ""}</div>`;
   box.querySelector(".sub").textContent = state.catalog.study_area_name;
   const dl = box.querySelector(".figures");
@@ -848,24 +858,24 @@ function renderSummary() {
   }
   if (crit.length) {
     const r = box.querySelector(".rule");
-    if (heads.length > 1) r.append(el("div", { class: "rule-title" }, "Buildings meeting the rule"));
+    if (heads.length > 1) r.append(el("div", { class: "rule-title" }, T("ui.summary.meeting_rule")));
     for (const [label, flag, main] of heads) {
       const pct = share(sm.rule[flag]);
       const head = el("div", { class: main ? "rule-head" : "rule-head alt" });
-      if (heads.length > 1 && main) head.title = "The rule's \"3\" in Merge (--rule_t3_metric)";
-      head.append(explained(el("span", {}, label), metricInfo("buildings", flag)), el("strong", {}, pct === null ? "—" : `${pct.toFixed(1)}%`));
+      if (heads.length > 1 && main) head.title = T("ui.summary.main");
+      head.append(explained(el("span", {}, label), metricInfo("buildings", flag)), el("strong", {}, pct === null ? "—" : percent(pct)));
       r.append(head);
     }
     const bars = el("div", { class: "bars" });
-    for (const [num, f, what] of crit) {
+    for (const [part, f, what] of crit) {
       const pct = share(sm.rule[f]);
-      const bar = el("div", { class: "bar", title: `${sm.rule[f].true.toLocaleString()} of ${(sm.rule[f].true + sm.rule[f].false).toLocaleString()} evaluated buildings` });
+      const bar = el("div", { class: "bar", title: T("ui.summary.with_result", { n: num(sm.rule[f].true), total: num(sm.rule[f].true + sm.rule[f].false) }) });
       const fillEl = el("i");
       fillEl.style.width = `${pct ?? 0}%`;
       bar.append(fillEl);
       const name = el("span");
-      name.append(explained(el("span", {}, `${num} · ${what}`), metricInfo("buildings", f)));
-      bars.append(name, bar, el("span", { class: "pct" }, pct === null ? "—" : `${pct.toFixed(1)}%`));
+      name.append(explained(el("span", {}, `${part} · ${what}`), metricInfo("buildings", f)));
+      bars.append(name, bar, el("span", { class: "pct" }, pct === null ? "—" : percent(pct)));
     }
     r.append(bars);
   }
@@ -877,7 +887,7 @@ function renderSummary() {
 function setSidebar(collapsed, save = true) {
   document.body.classList.toggle("sidebar-collapsed", collapsed);
   const b = $("sidebar-toggle");
-  const what = collapsed ? "Show the control panel" : "Hide the control panel";
+  const what = T(collapsed ? "ui.sidebar.show" : "ui.sidebar.hide");
   b.textContent = collapsed ? "›" : "‹";
   b.title = what;
   b.setAttribute("aria-label", what);
@@ -897,16 +907,16 @@ async function showDetails(feature) {
     const p = feature.properties;
     state.selected = null;
     const min = state.catalog.parks.min_area_ha;
-    body.innerHTML = `<h3></h3><div class="sub">park</div><table></table>`;
-    body.querySelector("h3").textContent = p.name || "Unnamed park";
-    const rows = [["Area", p.area_ha != null ? `${(+p.area_ha).toFixed(2)} ha` : "—"],
-    ["Counted for 300", p.used === true || p.used === "true" ? "yes" : `no (under ${min} ha)`]];
+    body.innerHTML = `<h3></h3><div class="sub">${T("ui.park")}</div><table></table>`;
+    body.querySelector("h3").textContent = p.name || T("ui.park.unnamed");
+    const rows = [[T("ui.park.size"), p.area_ha != null ? `${fixed(+p.area_ha, 2)} ha` : "—"],
+    [T("ui.park.counted"), p.used === true || p.used === "true" ? T("ui.yes") : +p.area_ha < min ? T("ui.park.too_small", { min: num(min) }) : T("ui.no")]];
     body.querySelector("table").innerHTML = rows.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("");
   } else if (layerId === "gp-trees") {
     const p = feature.properties;
     state.selected = null;
-    body.innerHTML = `<h3>Tree</h3><div class="sub">from the tree layer</div><table></table>`;
-    const rows = [["Crown radius", p.radius_m != null ? `${(+p.radius_m).toFixed(1)} m` : "—"], ["Height", p.height != null ? `${(+p.height).toFixed(1)} m` : "—"]];
+    body.innerHTML = `<h3>${T("ui.tree")}</h3><div class="sub">${T("ui.tree.source")}</div><table></table>`;
+    const rows = [[T("ui.tree.crown_radius"), p.radius_m != null ? `${fixed(+p.radius_m, 1)} m` : "—"], [T("ui.tree.height"), p.height != null ? `${fixed(+p.height, 1)} m` : "—"]];
     body.querySelector("table").innerHTML = rows.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("");
   } else {
     const isBuilding = layerId.startsWith("gp-buildings");
@@ -921,8 +931,8 @@ async function showDetails(feature) {
     const label = k => (state.catalog.layers[k] ? state.catalog.layers[k].label : k);
     // unit codes, shown with their level label and name (columns.geo_level_labels / geo_level_names)
     const codes = Object.keys(data).filter(k => k !== "id" && k !== "name" && !k.startsWith("name:") && !metricNames.has(k) && data[k] !== null);
-    metricDetails(isBuilding ? `Building ${id}` : `${label(layer)} ${data.name || id}`,
-      codes.map(k => `${label(k)} ${data["name:" + k] ?? data[k]}`).join(" · ") || (isBuilding ? "building" : "area"),
+    metricDetails(isBuilding ? T("ui.building.title", { id }) : `${label(layer)} ${data.name || id}`,
+      codes.map(k => `${label(k)} ${data["name:" + k] ?? data[k]}`).join(" · ") || T(isBuilding ? "ui.building" : "ui.area"),
       metrics, data, current);
   }
   openDetails();
@@ -956,7 +966,7 @@ function metricDetails(title, sub, metrics, data, current) {
       tr.append(name, el("td", {}, fmt(data[m.name], m)));
       table.append(tr);
     }
-    more.append(el("summary", {}, "More figures"), table);
+    more.append(el("summary", {}, T("ui.more_figures")), table);
     body.append(more);
   }
 }
@@ -979,7 +989,7 @@ async function showPixel({ lng, lat }) {
   if (reqId !== detailsReq) return;
   if (!data) return hideDetails();
   state.selected = null;
-  metricDetails("10 m of ground", `${lat.toFixed(5)}, ${lng.toFixed(5)}`, metricsOf("satellite"), data, state.satellite.metric);
+  metricDetails(T("ui.pixel.title"), `${lat.toFixed(5)}, ${lng.toFixed(5)}`, metricsOf("satellite"), data, state.satellite.metric);
   openDetails();
 }
 
@@ -999,7 +1009,7 @@ function renderShow() {
     b.classList.toggle("on", on);
     b.setAttribute("aria-pressed", String(on));
   }
-  $("show-note").textContent = SHOW[state.show].note + (state.catalog.satellite ? "" : " Run Spectral to add satellite maps.");
+  $("show-note").textContent = T(SHOW[state.show].note) + (state.catalog.satellite ? "" : ` ${T("ui.note.no_satellite")}`);
   $("level-row").hidden = state.show !== "areas";
   renderPicker();
   renderPanel();
@@ -1009,9 +1019,19 @@ function buildControls() {
   const c = state.catalog;
   $("area-name").textContent = c.study_area_name;
 
+  for (const e of document.querySelectorAll("[data-text]")) e.textContent = T(e.dataset.text);
+  for (const e of document.querySelectorAll("[data-name]")) { e.title = T(e.dataset.name); e.setAttribute("aria-label", e.title); }
+  const languages = $("language");
+  for (const [code, name] of Object.entries(c.languages)) {
+    const option = new Option(name, code, false, code === c.language);
+    option.lang = code;
+    languages.append(option);
+  }
+  languages.onchange = () => setLanguage(languages.value);
+
   // basemap
   const bm = $("basemap");
-  for (const [key, b] of Object.entries(BASEMAPS)) bm.append(new Option(b.label, key, false, key === state.basemap));
+  for (const [key, b] of Object.entries(BASEMAPS)) bm.append(new Option(b.text ? T(b.text) : b.label, key, false, key === state.basemap));
   bm.onchange = () => { state.basemap = bm.value; saveView(); applyStyle(); };
 
   // what to colour
@@ -1043,9 +1063,9 @@ function buildControls() {
   if (!c.parks) {
     pbox.disabled = true;
     $("parks-row").classList.add("disabled");
-    $("parks-note").textContent = "not available";
+    $("parks-note").textContent = `· ${T("ui.not_available")}`;
   } else {
-    $("parks-note").textContent = `· ${c.parks.used.toLocaleString()} counted`;
+    $("parks-note").textContent = `· ${T("ui.parks.note", { n: num(c.parks.used) })}`;
     pbox.onchange = e => { state.parks.visible = e.target.checked; refreshLayer("parks"); renderParksLegend(); saveView(); };
   }
 
@@ -1055,10 +1075,10 @@ function buildControls() {
   if (!c.trees) {
     tbox.disabled = true;
     $("trees-row").classList.add("disabled");
-    $("trees-row").title = "No tree polygons configured (data.trees_dir), or the map was started with --no-trees";
-    $("trees-note").textContent = "not available";
+    $("trees-row").title = T("ui.no_trees");
+    $("trees-note").textContent = `· ${T("ui.not_available")}`;
   } else {
-    $("trees-note").textContent = c.trees.sized ? "· to scale" : "· as dots";
+    $("trees-note").textContent = `· ${T(c.trees.sized ? "ui.trees.sized" : "ui.trees.dots")}`;
     tbox.onchange = e => { state.trees.visible = e.target.checked; refreshLayer("trees"); saveView(); };
   }
   const layers = $("map-layers");
@@ -1104,12 +1124,33 @@ function loadView() {
   return v.area === state.catalog.study_area_name ? v : {};
 }
 
+/* ---------- language ---------- */
+
+/** What to ask the server for, best first: the address, this browser's earlier choice, then its own languages. */
+function wantedLanguages() {
+  const own = navigator.languages || [navigator.language];
+  return [new URLSearchParams(location.search).get("lang"), loadPref("language"), ...own].filter(Boolean);
+}
+
+/** Remember a language and open the page again in it. The view and the place on the map are kept. */
+function setLanguage(code) {
+  savePref("language", code);
+  const url = new URL(location.href);
+  if (loadPref("language") === code) url.searchParams.delete("lang");
+  else url.searchParams.set("lang", code); // a browser that stores nothing still gets the language asked for
+  history.replaceState(null, "", url);
+  location.reload();
+}
+
 /* ---------- boot ---------- */
 
 async function main() {
-  const catalog = await getJSON("/api/catalog");
-  if (!catalog) throw new Error("Failed to load /api/catalog");
+  const catalog = await getJSON(`/api/catalog?lang=${encodeURIComponent(wantedLanguages().join(","))}`);
+  if (!catalog) throw new Error("The results could not be loaded from the local server");
   state.catalog = catalog;
+  document.documentElement.lang = catalog.language;
+  // numbers follow the reader's own country when it speaks the language: es-MX writes 1,234.5 and es-CO 1.234,5
+  state.region = (navigator.languages || []).find(l => l.startsWith(`${catalog.language}-`)) || catalog.region;
   document.title = `${catalog.study_area_name} · verdance`;
 
   const has = (layer, m) => layer && metricsOf(layer).some(x => x.name === m && !x.hidden);
@@ -1117,7 +1158,7 @@ async function main() {
   const unitLayers = unitLayerNames();
   const restoreStyle = (s, st) => {
     if (!st) return;
-    if (METHODS[st.method]) s.method = st.method;
+    if (METHODS.includes(st.method)) s.method = st.method;
     if (st.k >= 3 && st.k <= 9) s.k = st.k;
     if (SEQUENTIAL[st.palette]) s.palette = st.palette;
     if (DIVERGING[st.diverging]) s.diverging = st.diverging;
@@ -1157,6 +1198,12 @@ async function main() {
     attributionControl: { compact: true },
     maxPitch: 0,
     dragRotate: false,
+    locale: {
+      "Map.Title": T("ui.map"),
+      "NavigationControl.ZoomIn": T("ui.map.zoom_in"),
+      "NavigationControl.ZoomOut": T("ui.map.zoom_out"),
+      "AttributionControl.ToggleAttribution": T("ui.map.attribution"),
+    },
   });
   map.touchZoomRotate.disableRotation();
   map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "bottom-right");
@@ -1187,7 +1234,9 @@ async function main() {
 }
 
 main().catch(err => {
-  document.body.insertAdjacentHTML("beforeend", `<section class="card" style="top:40%;left:50%;transform:translateX(-50%)"><h1>Could not start the map</h1><p></p></section>`);
+  document.body.insertAdjacentHTML("beforeend", `<section class="card" style="top:40%;left:50%;transform:translateX(-50%)"><h1></h1><p></p></section>`);
+  // without the catalogue there are no texts, so this one is also here in English
+  document.querySelector("body > section:last-child h1").textContent = state.catalog ? T("ui.error") : "Could not start the map";
   document.querySelector("body > section:last-child p").textContent = String(err);
   console.error(err);
 });

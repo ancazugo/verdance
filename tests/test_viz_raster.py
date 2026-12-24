@@ -177,7 +177,7 @@ def test_catalog_describes_the_satellite_layer_with_the_rasters_own_dates(server
     sat = json.loads(_get(server + "/api/catalog")[2])["satellite"]
     assert [m["name"] for m in sat["metrics"]] == ["NDVI", "NDWI", "NDBI", "clear_observations"]
     ndvi = sat["metrics"][0]
-    assert ndvi["basis"] == "pixel" and "2023-05-01" in ndvi["explain"]["how"]
+    assert ndvi["basis"] == "pixel" and "1 May 2023" in ndvi["explain"]["how"]
     w, s, e, n = sat["bounds"]
     assert w < WEST[0] < e and s < WEST[1] < n
     assert "path" not in sat

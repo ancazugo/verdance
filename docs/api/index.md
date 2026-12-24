@@ -8,7 +8,7 @@ import verdance
 
 cfg = verdance.load_config("mycity.yaml")
 verdance.run(cfg, "T3", buffer=50)                   # writes T3 CSVs, returns {geo_code: DataFrame | None}
-merged = verdance.run(cfg, "Merge", t3_buffers=[50]) # consolidates and returns the merged unit table
+merged = verdance.run(cfg, "Merge", t3_buffers=[50]) # consolidates and returns the merged area table
 ```
 
 They are imported lazily, so `import verdance` — to read `verdance.__version__`, say —
@@ -44,4 +44,4 @@ stage directly.
 - [Pipeline](pipeline.md) — input loading, output layout and the DGGS backends
 - [Data sources](data-sources.md) — OSM, Overture, Open Buildings, building heights, terrain
 - [Optional modules](optional.md) — canopy sources, spectral indices, tree segmentation, visibility
-- [Utilities](utils.md) — Spark/Sedona setup, caching, run manifests and the map viewer
+- [Utilities](utils.md) — Spark/Sedona setup, caching, run manifests and the dashboard

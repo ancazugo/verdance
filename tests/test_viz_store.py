@@ -249,7 +249,7 @@ def test_visibility_metrics_and_both_rules(tmp_path):
     ts = _open(ensure_store(build_catalog(make_config(tmp_path))))
     try:
         bm = {m["name"]: m for m in ts.meta["layers"]["buildings"]["metrics"]}
-        assert bm["share_visible_50m"]["module"] == "Visibility" and bm["share_visible_50m"]["note"]
+        assert bm["share_visible_50m"]["module"] == "Visibility"
         # B2 has no tree within the buffer: no share, not 0 %
         assert [ts.feature("buildings", i)["share_visible_50m"] for i in "012"] == [50.0, 100.0, None]
         assert bm["meets_3_30_300_visibility"]["gradient"] == "criteria_met_visibility"

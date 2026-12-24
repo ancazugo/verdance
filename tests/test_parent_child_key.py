@@ -163,7 +163,7 @@ def test_a_building_in_no_unit_is_reported_rather_than_quietly_dropped(tmp_path)
     out = tmp_path / "overlay.parquet"
     _, warnings = _warnings_during(lambda: _build_overlay(buildings, boundaries, ["district"], out))
 
-    assert any("fall in no district unit" in w for w in warnings), warnings
+    assert any("fall in no district area" in w for w in warnings), warnings
     assert any("in no denominator" in w for w in warnings), warnings
     placed = pd.read_parquet(out)
     assert placed["building_id"].tolist() == ["inside"]
@@ -194,7 +194,7 @@ def test_a_building_on_a_shared_boundary_is_assigned_once_and_reported(tmp_path)
     out = tmp_path / "overlay.parquet"
     _, warnings = _warnings_during(lambda: _build_overlay(buildings, boundaries, ["district"], out))
 
-    assert any("lie on a boundary between two district units" in w for w in warnings), warnings
+    assert any("lie on a boundary between two district areas" in w for w in warnings), warnings
     placed = pd.read_parquet(out)
     assert len(placed) == 1, "Merge requires exactly one unit per building"
     assert placed.loc[0, "district"] in {"D1", "D2"}

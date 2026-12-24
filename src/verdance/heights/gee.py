@@ -67,7 +67,7 @@ def _with_retry(fn, *, what: str, attempts: int = 4, base_delay: float = 2.0):
             if attempt == attempts - 1 or not _is_transient(e):
                 raise
             delay = base_delay * (2 ** attempt)
-            logger.warning(f"GEE {what} failed ({e}); retrying in {delay:.0f}s ({attempt + 1}/{attempts})")
+            logger.warning(f"Earth Engine {what} failed ({e}); retrying in {delay:.0f}s ({attempt + 1}/{attempts})")
             time.sleep(delay)
 
 

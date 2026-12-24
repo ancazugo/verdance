@@ -57,7 +57,7 @@ def _fetch_chunk(
         minx, miny, maxx, maxy = polygon_4326.bounds
         mx, my = (minx + maxx) / 2.0, (miny + maxy) / 2.0
         logger.info(
-            f"Open Buildings chunk hit GEE limit ({exc}); quartering bbox at depth {depth + 1}"
+            f"Open Buildings chunk hit an Earth Engine limit ({exc}); quartering bbox at depth {depth + 1}"
         )
         quads = [
             box(minx, miny, mx, my),

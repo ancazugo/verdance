@@ -314,7 +314,7 @@ def get_imagery(
     mask_shadows: bool = True,
 ) -> "ee.Image":
     """Screened composite of the requested indices over the boundary (see `composite_indices`)."""
-    logger.debug("Querying GEE for imagery")
+    logger.debug("Querying Earth Engine for imagery")
     collection = build_collection(
         geo_level_filt_fc, imagery_ee_path, windows, cloud_coverage,
         cloud_mask=cloud_mask, cloud_score_band=cloud_score_band,
@@ -360,7 +360,7 @@ def mark_sparse_observations(
     if columns and sparse.any():
         df.loc[sparse, columns] = float("nan")
         logger.warning(
-            f"Spectral: {int(sparse.sum())}/{len(df)} units had fewer than {min_observations} clear "
+            f"Spectral: {int(sparse.sum())}/{len(df)} areas had fewer than {min_observations} clear "
             "observations and are reported unknown"
         )
     df[OBSERVATIONS_COLUMN] = counts
@@ -508,7 +508,7 @@ def process_geo_code(
             # fault worth stopping for.
             if counts is None or bool((counts >= min_observations).any()):
                 raise ValueError(
-                    f"Spectral: GEE returned no values for {missing_idx} in {geo_code} — check the date or "
+                    f"Spectral: Earth Engine returned no values for {missing_idx} in {geo_code} — check the date or "
                     "season window, cloud_coverage, spectral.cloud_mask and its threshold, and imagery_ee_path"
                 )
             logger.warning(

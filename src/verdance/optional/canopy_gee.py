@@ -52,7 +52,7 @@ def download_binary_canopy(
     overwrite is False (use gee_cache_path so the name encodes the settings).
     """
     if cache_path is not None and cache_path.exists() and not overwrite:
-        logger.debug(f"Using cached GEE canopy raster {cache_path}")
+        logger.debug(f"Using cached Earth Engine canopy raster {cache_path}")
         return rxr.open_rasterio(cache_path, masked=True)
 
     if scale <= 0:
@@ -61,7 +61,7 @@ def download_binary_canopy(
     import ee  # GEE-only; imported here so the module loads without the earthengine stack
 
     ensure_gee(cfg.gee_project)
-    logger.info(f"Downloading GEE canopy mask from {cfg.data.canopy_height_ee_path} at {scale} m")
+    logger.info(f"Downloading Earth Engine canopy mask from {cfg.data.canopy_height_ee_path} at {scale} m")
 
     # Build the output pixel grid directly in the projected CRS (metres), so GEE
     # reprojects the dataset onto it. xee 0.1.x takes crs + crs_transform + shape.
@@ -79,7 +79,7 @@ def download_binary_canopy(
     # threshold is evaluated on native pixels rather than averaged pyramids.
     first_img = collection.first()
     if first_img is None:
-        raise ValueError(f"GEE canopy collection {cfg.data.canopy_height_ee_path!r} has no tiles covering the study area")
+        raise ValueError(f"Earth Engine canopy collection {cfg.data.canopy_height_ee_path!r} has no tiles covering the study area")
     native = first_img.projection()
     img = collection.mosaic().setDefaultProjection(native)
     # toFloat() so masked pixels (filled with xee's int32 sentinel) become NaN cleanly

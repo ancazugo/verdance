@@ -3,42 +3,44 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>verdance map</title>
+<title>verdance</title>
 <link rel="stylesheet" href="/static/vendor/maplibre-gl.css">
 <link rel="stylesheet" href="/static/style.css">
 </head>
+<!-- data-text and data-name are filled from the texts of the chosen language (see locales/) -->
 <body>
 <aside id="sidebar">
   <header id="masthead">
     <h1><span class="wordmark">verdance</span> <span id="area-name"></span></h1>
+    <select id="language" data-name="ui.language"></select>
   </header>
 
   <section class="sec" id="sec-show">
-    <h2 class="label" id="show-label">Show</h2>
+    <h2 class="label" id="show-label" data-text="ui.show"></h2>
     <div class="seg" id="show" role="group" aria-labelledby="show-label">
-      <button type="button" data-value="buildings">Buildings</button><button type="button" data-value="areas">Areas</button><button type="button" data-value="satellite">Satellite</button>
+      <button type="button" data-value="buildings" data-text="ui.buildings"></button><button type="button" data-value="areas" data-text="ui.areas"></button><button type="button" data-value="satellite" data-text="ui.satellite"></button>
     </div>
     <p class="hint" id="show-note"></p>
     <div id="level-row">
-      <label class="label" for="unit-layer">Level</label>
+      <label class="label" for="unit-layer" data-text="ui.level"></label>
       <select id="unit-layer"></select>
     </div>
-    <span class="label" id="metric-label">Colour by</span>
+    <span class="label" id="metric-label" data-text="ui.colour_by"></span>
     <div id="metric-picker"></div>
     <div id="panel"></div>
   </section>
 
   <section class="sec">
     <details id="map-layers">
-      <summary>Map layers</summary>
-      <label class="label" for="basemap">Basemap</label>
+      <summary data-text="ui.map_layers"></summary>
+      <label class="label" for="basemap" data-text="ui.basemap"></label>
       <select id="basemap"></select>
-      <h3 class="label">Overlays</h3>
-      <label class="row" id="parks-row"><input type="checkbox" id="show-parks"> Parks <span class="muted" id="parks-note"></span></label>
-      <label class="row" id="trees-row"><input type="checkbox" id="show-trees"> Trees <span class="muted" id="trees-note"></span></label>
+      <h3 class="label" data-text="ui.overlays"></h3>
+      <label class="row" id="parks-row"><input type="checkbox" id="show-parks"> <span data-text="ui.parks"></span> <span class="muted" id="parks-note"></span></label>
+      <label class="row" id="trees-row"><input type="checkbox" id="show-trees"> <span data-text="ui.trees"></span> <span class="muted" id="trees-note"></span></label>
       <div id="parks-legend"></div>
       <div id="outlines-controls">
-        <h3 class="label">Boundary lines</h3>
+        <h3 class="label" data-text="ui.boundaries"></h3>
         <div id="outlines"></div>
       </div>
     </details>
@@ -52,7 +54,7 @@
 <section class="card" id="summary" hidden></section>
 
 <section class="card" id="details" hidden>
-  <button type="button" class="close" id="details-close" aria-label="Close">×</button>
+  <button type="button" class="close" id="details-close" data-name="ui.close">×</button>
   <div id="details-body"></div>
 </section>
 

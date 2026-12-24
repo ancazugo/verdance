@@ -188,7 +188,7 @@ def test_an_undecided_canopy_says_why_rather_than_reading_as_measured(warnings_d
     assert got["t30_status"] == INCOMPLETE
     assert "observed over 20.0% of the area" in got["t30_evidence"]
     assert "between 10.0% and 90.0%" in got["t30_evidence"]
-    assert any("cannot settle the 30 % criterion" in w for w in warnings_during)
+    assert any("cannot settle the 30:" in w for w in warnings_during)
 
 
 def test_a_decided_canopy_keeps_its_status():

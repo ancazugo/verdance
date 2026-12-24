@@ -41,7 +41,7 @@ def download_imagery(
     while status["state"] in ("READY", "RUNNING"):
         if time.time() > deadline:
             task.cancel()
-            raise TimeoutError(f"GEE export did not finish within {timeout_s:.0f}s (last state: {status['state']})")
+            raise TimeoutError(f"Earth Engine export did not finish within {timeout_s:.0f}s (last state: {status['state']})")
         logger.info(f"Task status: {status['state']}")
         time.sleep(poll_s)
         status = task.status()

@@ -21,7 +21,7 @@ data:
   roads: osm
   census_boundaries: /path/to/census_tracts.gpkg
 
-  # Trees/canopy still come from your own data (or GEE) — see generic.yaml
+  # Trees/canopy still come from your own data (or Earth Engine) — see generic.yaml
   trees_dir: /path/to/trees/
 
 # Needed to initialise Google Earth Engine

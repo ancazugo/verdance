@@ -31,11 +31,11 @@ all three.
 verdance assess -c config.yaml
 ```
 
-On a 400-building fixture the combined pass rate ran from **3.8 % to 21.0 %**
+On a 400-building fixture the combined pass rate ran from **3.8% to 21.0%**
 across the eight combinations an ordinary run already publishes columns for — a
 span of 17 points. The report gives the span, every combination behind it, and
-the criteria the run published only one setting for, which it therefore cannot
-vary. The span is **not** a confidence interval: every combination is measured
+the parts of the rule the run published only one setting for, which it
+therefore cannot vary. The span is **not** a confidence interval: every combination is measured
 over the same census of buildings, so none of the spread is sampling error.
 
 ## The half that does
@@ -85,9 +85,9 @@ examined unit:
 
 What the surveyor records is a measurement, never a verdict: the reference
 flag is derived from the reference value at the same threshold the run uses, so
-a sample taken under one assumption can be re-read under another. A criterion
-left unobserved is unknown, not a failure — and the whole rule is unknown for a
-building whose third criterion nobody looked at.
+a sample taken under one assumption can be re-read under another. A part of
+the rule left unobserved is unknown, not a failure — and the whole rule is
+unknown for a building where one of its three parts was not looked at.
 
 ### 3. Assess
 
@@ -116,29 +116,29 @@ that design, and they answer different questions:
 The corrected rate is the figure a city should be compared on, and it is not
 the published one. With the sample drawn one way, the raw share of the sample
 is an artefact of the design: a study that examines every published pass and
-one failure in eighteen might see 56.7 % of its sample pass where the city's
-rate is 17.0 % ± 7.6.
+one failure in eighteen might see 56.7% of its sample pass where the city's
+rate is 17.0% ± 7.6.
 
 User's accuracy uses Wilson score intervals rather than `p ± z·√(p(1−p)/n)`:
 the textbook interval runs past 0 and 1, and collapses to zero width exactly
 where an assessment most needs one — a sample in which every unit agreed. "No
-errors in 40 units" gives a 95 % Wilson interval of 91.2–100 %, not certainty.
+errors in 40 units" gives a 95% Wilson interval of 91.2–100%, not certainty.
 Stratified population estimates (the corrected pass rate, overall accuracy, and
 producer's accuracy) use Olofsson et al.'s stratified normal intervals clamped
 to [0, 1].
 
 The report also separates the disagreements that are **threshold effects**: a
-building the run puts at 29 % canopy and the surveyor at 31 % is the threshold
+building the run puts at 29% canopy and the surveyor at 31% is the threshold
 falling inside the measurement's own error, and should not be read in the same
-breath as a building the run puts at 60 % and the surveyor at 5 %.
+breath as a building the run puts at 60% and the surveyor at 5%.
 
 ### Where the evidence runs out
 
 The last section names every figure that cannot carry a comparison between
 cities, and why — too few units examined, an interval wider than the
 differences being claimed (`--max_half_width`, in percentage points), a sample
-that misses part of the study, or a criterion the run published only one
-setting for. A figure listed there should not be used to compare this study
+that misses part of the study, or a part of the rule the run published
+only one setting for. A figure listed there should not be used to compare this study
 with another one.
 
 ## A locally adopted target, beside the rule
@@ -146,11 +146,11 @@ with another one.
 In a dry city, tree canopy is the wrong thing to ask for. An arid-climate
 municipality may adopt a vegetation-cover target met by drought-adapted shrub,
 irrigated grass or shade structures, and meeting it is a real achievement that
-is not a 30 % canopy share. Both get published, labelled as what they are:
+is not a 30% canopy share. Both get published, labelled as what they are:
 
 ```yaml
 local_target:
-  name: 20 % vegetation cover
+  name: 20% vegetation cover
   column: NDVI
   threshold: 0.2
   comparison: ge          # ge: reach it; le: stay under it

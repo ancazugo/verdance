@@ -20,6 +20,50 @@ verdance run -c /tmp/verdance_synth/config.yaml -p Merge --t3_buffers 50
 
 The other scripts in `scripts/` prepare inputs for particular cities and evaluate tree segmentation and building heights against reference data.
 
+## Languages
+
+The dashboard's texts are in `src/verdance/viz/locales/`, one JSON file per language with
+the same keys in the same order. `en.json` is the original.
+
+- **To correct a translation**, edit its text and keep every `{placeholder}`. Nothing has to
+  be rebuilt: restart `verdance viz` and reload the page.
+- **To add a language**, save a translated copy of `en.json` under the language's code
+  (`de.json`), with its `language.name` in the language itself. The menu lists every file
+  in the folder.
+- **To add a text**, add its key to every file.
+
+Write whole sentences: a sentence put together from pieces cannot be translated. Write counts
+as "Buildings: 12", which needs no plural. The characters `<`, `>`, `&` and `"` are not
+allowed. `tests/test_viz_texts.py` checks all of this, and the browser tests open every view
+in every language.
+
+### Words
+
+One word for one thing, in the dashboard, the commands, the report and these pages:
+
+<!-- words -->
+
+| Write | For | Not |
+|---|---|---|
+| area | one census area or grid cell | unit |
+| region | what a module processes in one go (`--geo_level`) | geo code |
+| part of the rule | the 3, the 30 or the 300 | criterion |
+| meets, does not meet | a result | passes, fails |
+| with a result | could be checked | evaluated |
+| no data | could not be checked (in the dashboard) | unknown |
+| in view, nearby | the two ways to count the 3 | visible, proximity |
+| canopy cover | the share of ground under tree crowns | tree cover |
+| average | the mean, in the dashboard | mean |
+| dashboard | what `verdance viz` opens | map viewer |
+| Earth Engine | Google Earth Engine, after its first mention | GEE |
+| 30% | a percentage | 30 %, with a space |
+
+<!-- /words -->
+
+Names of options, columns and settings keep their spelling (`--rule_t3_metric proximity`,
+`evaluated_meets_3`). The assessment keeps the usual statistical terms, such as pass rate and
+user's accuracy. `tests/test_wording.py` looks for the words that are easy to spot.
+
 ## Documentation
 
 The site at <https://sdgresearch.github.io/verdance/> is built with MkDocs Material from

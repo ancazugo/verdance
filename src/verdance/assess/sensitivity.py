@@ -36,7 +36,7 @@ _PATTERNS: dict[str, tuple[tuple[str, str], ...]] = {
         (r"^visible_trees_ground_(\d+)m$", "trees in view from the ground floor within {0} m"),
     ),
     "30": (
-        (r"^(?:unit_)?canopy_cover$", "canopy of the unit"),
+        (r"^(?:unit_)?canopy_cover$", "canopy of the area"),
         (r"^building_canopy_cover_(\d+)m$", "canopy within {0} m of the building"),
     ),
     "300": (

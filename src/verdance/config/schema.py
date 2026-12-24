@@ -84,10 +84,10 @@ class ColumnMapping:
     """Census geography columns, ordered coarsest to finest,
     e.g. `["RGN22CD", "LAD22CD", "LSOA21CD", "OA21CD"]`."""
     geo_level_labels: dict[str, str] = field(default_factory=dict)
-    """Display names for the levels, e.g. `{ADM3_code: Ward}` — used by the viz."""
+    """Display names for the levels, e.g. `{ADM3_code: Ward}` — used by the dashboard."""
     geo_level_names: dict[str, str] = field(default_factory=dict)
-    """Per level, a `census_boundaries` column holding each unit's name,
-    e.g. `{ADM3_code: ADM3_name}` — used by the viz."""
+    """Per level, a `census_boundaries` column holding each area's name,
+    e.g. `{ADM3_code: ADM3_name}` — used by the dashboard."""
 
 
 @dataclass
@@ -96,7 +96,7 @@ class DataPaths:
 
     buildings: str | None = None
     """Building footprints: a file path, or one of `osm`, `overture`, `open_buildings`.
-    Needed by the processes that measure per building; a neighbourhood-canopy study can
+    Needed by the processes that measure per building; an area-canopy study can
     leave it out, and whichever process needs it says so by name."""
     parks_sites: str | None = None
     """Park polygons: a file path, or `osm` / `overture`. Needed by T300."""
@@ -105,7 +105,7 @@ class DataPaths:
     roads: str | None = None
     """Road edges: a file path, or `osm`. Needed by T300."""
     census_boundaries: str | None = None
-    """Census unit boundaries, carrying every column named in `columns.geo_levels`.
+    """Census area boundaries, carrying every column named in `columns.geo_levels`.
     The one layer every process needs: it defines the study area."""
     road_nodes: str | None = None
     """Road nodes, when the road network is split across two files."""
@@ -129,10 +129,10 @@ class DataPaths:
     crown in the wrong place."""
     tree_survey_extent: str | None = None
     """Polygon file bounding what the tree inventory actually covers. A street-tree
-    survey covers the highway, not the city: without this, every unit is assumed to be
-    fully surveyed, so a unit the survey barely touches reports the cover of the strip
-    that was surveyed as if it were the whole unit's. With it, T30 publishes the
-    observed area beside the eligible one and bounds the whole-unit share."""
+    survey covers the highway, not the city: without this, every area is assumed to be
+    fully surveyed, so an area the survey barely touches reports the cover of the strip
+    that was surveyed as if it were the whole area's. With it, T30 publishes the
+    observed ground beside the eligible ground and bounds the share of the whole area."""
     tree_survey_includes_private: bool | None = None
     """Whether the inventory represents trees on private land. `None` (the default)
     means the study has not said — which is recorded as not-said rather than read as
@@ -147,7 +147,7 @@ class DataPaths:
     already thresholded by whoever made it) or `fraction` (the share of the pixel under
     canopy, on 0..`canopy_fraction_max`). Reading a mask or a fractional product as a
     height model silently reports nonsense: a 0/1 mask measured against a 3-60 m band
-    has no pixel in the band at all, so a fully wooded unit reads 0 % cover."""
+    has no pixel in the band at all, so a fully wooded area reads 0% cover."""
     canopy_fraction_max: float = 100.0
     """The value a `fraction` product uses for full canopy: 100 for percentages, 1 for
     a 0-1 share. Checked against the data, so a percentage declared as a share is
@@ -166,7 +166,7 @@ class DataPaths:
     `<dir>/<year>/` layouts); `max` takes the per-pixel maximum across them, so a
     tree seen in any survey counts."""
     chm_cache_dir: str | None = None
-    """Where downloaded CHM tiles, raster indexes, VRTs and overlap composites go.
+    """Where downloaded CHM tiles, raster index files, VRTs and overlap composites go.
     None uses `$VERDANCE_CACHE_DIR`, else `<output.base_dir>/database/chm_cache`."""
     canopy_height_ee_path: str | None = None
     """Google Earth Engine canopy-height asset, e.g.
@@ -338,7 +338,7 @@ class TerrainConfig:
     two are surface models, so in cities they include rooftops and canopy — or a local
     DTM raster file or directory, or null for flat ground."""
     resolution: float = 30.0
-    """Download resolution in metres for the GEE sources (native is about 30 m)."""
+    """Download resolution in metres for the Earth Engine sources (native is about 30 m)."""
 
 
 TREE_UNITS = {"m": 1.0, "ft": 0.3048}
@@ -403,7 +403,7 @@ class LocalTargetConfig:
     """
 
     name: str | None = None
-    """What the target is called locally, e.g. "20 % vegetation cover"."""
+    """What the target is called locally, e.g. "20% vegetation cover"."""
     column: str | None = None
     """The published column it is tested on (e.g. `NDVI`, `canopy_cover`, a local index)."""
     threshold: float | None = None
@@ -455,7 +455,7 @@ class SpectralConfig:
     years: list[int] = field(default_factory=list)
     """Calendar years each season *begins* in. One window is built per year."""
     min_observations: int = 1
-    """Fewest clear observations a unit may be measured from. Below it the indices
+    """Fewest clear observations an area may be measured from. Below it the indices
     are published as unknown rather than as the average of one lucky pixel."""
 
 
@@ -479,11 +479,11 @@ class VerdanceConfig:
     output: OutputPaths
     """Where results and caches are written."""
     gee_project: str | None = None
-    """Google Earth Engine project, required by the GEE-backed sources (Spectral,
-    GEE canopy and building heights, and terrain for Visibility). Authenticate once
+    """Google Earth Engine project, required by the sources read from it (Spectral,
+    canopy and building heights, and terrain for Visibility). Authenticate once
     with `earthengine authenticate`."""
     gee_boundaries_asset: str | None = None
-    """GEE table asset of the census boundaries — Spectral only."""
+    """Earth Engine table asset of the census boundaries — Spectral only."""
     park_min_area_ha: float | None = None
     """Drop parks smaller than this many hectares before T300; None keeps all. The WHO
     guideline behind the 300 rule uses green spaces of at least 0.5-1 ha."""
@@ -500,7 +500,7 @@ class VerdanceConfig:
     dggs_resolution: int | None = None
     """Resolution of the `dggs` grid; its meaning depends on the system chosen."""
     grids: list[str] = field(default_factory=lambda: ["h3_8", "h3_9"])
-    """Grids `verdance run-all` adds to the census-unit results, each a system and
+    """Grids `verdance run-all` adds to the census-area results, each a system and
     a resolution (`h3_8`). Empty for none. Other commands ignore it."""
     h3_resolution: int | None = None
     """Deprecated: use `dggs: h3` with `dggs_resolution`. The loader normalises it there."""

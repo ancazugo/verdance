@@ -3,7 +3,7 @@
 Routes:
     /                                 index.html
     /static/<file>                    front-end assets
-    /api/catalog                      layers, metrics, bounds, tree availability
+    /api/catalog?lang=es-CO,en        layers, metrics, bounds and texts, in the first language there is
     /api/stats/<layer>/<metric>       legend stats (breaks, histogram)
     /api/feature/<layer>/<id>         all attributes of one building or unit
     /api/pixel/<lon>/<lat>            every satellite value at one place
@@ -17,13 +17,14 @@ import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 from loguru import logger
 
-from .explain import GROUPS
+from .explain import GROUPS, explain_study_canopy, level_label, present
 from .raster_tiles import parse_ramp
 from .store import _dumps_json
+from .texts import LANGUAGES, pick_language, texts
 from .tiles import MIN_ZOOM, TileStore
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -34,34 +35,51 @@ _PIXEL = re.compile(r"^/api/pixel/(-?\d+(?:\.\d+)?)/(-?\d+(?:\.\d+)?)$")
 _FEATURE = re.compile(r"^/api/feature/([^/]+)/(.+)$")
 
 
-def _catalog_payload(store: TileStore) -> dict:
-    meta = store.meta
+def _catalog_payload(store: TileStore, language: str) -> dict:
+    """What the page needs to start: the store's facts, put into words in one language."""
+    meta, t = store.meta, texts(language)
+    t3_metric, spectral = meta.get("t3_metric"), meta.get("spectral")
+
+    def worded(metrics: list[dict], record: dict | None = spectral) -> list[dict]:
+        return [present(m, record, t3_metric, t) for m in metrics]
+
+    layers = {
+        name: {"label": t("ui.buildings") if name == "buildings" else level_label(name, info["label"], t), "metrics": worded(info["metrics"])}
+        for name, info in meta["layers"].items()
+    }
     satellite = meta.get("satellite")
+    summary = meta.get("summary")
+    if summary:
+        canopy = summary["canopy_cover"]
+        summary = summary | {"medians": worded(summary["medians"]), "canopy_cover": canopy and canopy | {
+            "label": t("label.study_canopy"), "explain": explain_study_canopy(layers[canopy["layer"]]["label"], t),
+        }}
     return {
+        "language": language,
+        "languages": LANGUAGES,
+        "region": t("language.region"),
+        "texts": t.page(),
         "study_area_name": meta["study_area_name"],
         "bounds": meta["bounds"],
-        "layers": {
-            name: {"label": info["label"], "metrics": info["metrics"]}
-            for name, info in meta["layers"].items()
-        },
+        "layers": layers,
         "trees": meta.get("trees"),
         "parks": meta.get("parks"),
-        "satellite": {k: satellite[k] for k in ("metrics", "bounds")} if satellite else None,
-        "groups": GROUPS,
-        "summary": meta.get("summary"),
+        "satellite": {"metrics": worded(satellite["metrics"], satellite["spectral"]), "bounds": satellite["bounds"]} if satellite else None,
+        "groups": [t(f"group.{g}") for g in GROUPS],
+        "summary": summary,
         "min_zoom": MIN_ZOOM,
     }
 
 
 def make_handler(store: TileStore) -> type[BaseHTTPRequestHandler]:
     """Create a request handler class bound to `store`."""
-    catalog = _dumps_json(_catalog_payload(store)).encode()
+    catalogs = {language: _dumps_json(_catalog_payload(store, language)).encode() for language in LANGUAGES}
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "verdance-viz"
 
         def log_message(self, fmt, *args):  # route access logs through loguru at debug level
-            logger.debug("viz: " + fmt % args)
+            logger.debug("dashboard: " + fmt % args)
 
         def _send(self, status: int, body: bytes = b"", ctype: str = "application/json", extra: dict | None = None):
             self.send_response(status)
@@ -96,7 +114,8 @@ def make_handler(store: TileStore) -> type[BaseHTTPRequestHandler]:
                     values = store.raster.pixel(float(m.group(1)), float(m.group(2))) if store.raster else None
                     self._json(values) if values is not None else self._send(404)
                 elif raw_path == "/api/catalog":
-                    self._send(200, catalog)
+                    wanted = parse_qs(query).get("lang", [""])[0]
+                    self._send(200, catalogs[pick_language(wanted)])
                 elif m := _STATS.match(raw_path):
                     layer, metric = (unquote(g) for g in m.groups())
                     stats = store.stats(layer, metric)
@@ -116,7 +135,7 @@ def make_handler(store: TileStore) -> type[BaseHTTPRequestHandler]:
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
             except Exception as e:  # keep serving other requests
-                logger.exception(f"viz: error serving {raw_path}: {e}")
+                logger.exception(f"dashboard: error serving {raw_path}: {e}")
                 self._send(500)
 
         def _tile(self, layer, metric, z, x, y):
@@ -150,7 +169,7 @@ def serve(store: TileStore, host: str = "127.0.0.1", port: int = 8765, open_brow
         httpd = ThreadingHTTPServer((host, port), make_handler(store))
     except OSError as e:
         raise SystemExit(
-            f"viz: cannot bind {host}:{port} ({e}) — choose another with --port, or --port 0 to auto-pick a free one"
+            f"dashboard: cannot bind {host}:{port} ({e}) — choose another with --port, or --port 0 to auto-pick a free one"
         ) from e
     httpd.daemon_threads = True
     url = f"http://{'localhost' if host in ('127.0.0.1', '0.0.0.0') else host}:{httpd.server_address[1]}/"
@@ -162,7 +181,7 @@ def serve(store: TileStore, host: str = "127.0.0.1", port: int = 8765, open_brow
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
-        logger.info("viz: stopped")
+        logger.info("dashboard: stopped")
     finally:
         if timer is not None:
             timer.cancel()

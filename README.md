@@ -23,12 +23,12 @@ Measure the **3-30-300 rule** of urban greening for any city, powered by [Apache
 The 3-30-300 rule ([Konijnendijk, 2023](https://doi.org/10.1007/s11676-022-01523-z)) states that every home should:
 
 1. **See at least 3 trees** — measured here as the number of trees within a buffer of each building (**T3**), or the number visible from its windows (**Visibility**),
-2. **Sit in a neighbourhood with at least 30 % canopy cover** (**T30**),
+2. **Sit in a neighbourhood with at least 30% canopy cover** (**T30**),
 3. **Be within 300 m of a public green space** (**T300**).
 
-verdance computes each metric per building and per census unit from standard geospatial inputs — or from global open data (Overture Maps, OpenStreetMap, the Meta/WRI canopy height model) where local data is missing — evaluates the rule for every building, merges everything into one analysis-ready table, and serves an interactive map of the results.
+verdance computes each metric per building and per census area from standard geospatial inputs — or from global open data (Overture Maps, OpenStreetMap, the Meta/WRI canopy height model) where local data is missing — evaluates the rule for every building, merges everything into one analysis-ready table, and serves an interactive map of the results, in English, Spanish, French, Italian or Portuguese.
 
-Every figure it publishes carries the evidence behind it: the count each percentage is over, whether a criterion was measured or merely absent, and — where dwelling counts exist — the same rule counted in homes rather than in buildings.
+Every figure it publishes carries the evidence behind it: the count each percentage is over, whether a part of the rule was measured or merely absent, and — where dwelling counts exist — the same rule counted in homes rather than in buildings.
 
 ## 📖 Documentation
 
@@ -52,7 +52,7 @@ study_area_name: MyCity
 crs: EPSG:32630                   # a projected CRS in metres covering the city
 
 data:
-  census_boundaries: /path/to/wards.gpkg   # one polygon per unit
+  census_boundaries: /path/to/wards.gpkg   # one polygon per area
   buildings: overture             # Overture Maps footprints
   parks_sites: overture           # Overture parks and recreation grounds
   parks_access: osm               # OSM entrances
@@ -84,7 +84,7 @@ verdance viz -c mycity.yaml                           # interactive map at local
 
 `verdance run -c mycity.yaml -p T3 --buffer 50` runs one module on its own; `Merge` goes last.
 
-The results are `database/T3_30_300_buildings.parquet` (one row per building, with `meets_3`, `meets_30`, `meets_300` and `meets_3_30_300`, each beside the status of the module that produced it) and `database/T3_30_300_spectral.parquet` (one row per unit, with the share of buildings meeting each criterion and the counts that share is over).
+The results are `database/T3_30_300_buildings.parquet` (one row per building, with `meets_3`, `meets_30`, `meets_300` and `meets_3_30_300`, each beside the status of the module that produced it) and `database/T3_30_300_spectral.parquet` (one row per area, with the share of buildings meeting each part of the rule and the counts that share is over).
 
 [`examples/generic.yaml`](https://github.com/sdgresearch/verdance/blob/master/examples/generic.yaml) documents every config key.
 
@@ -94,13 +94,13 @@ The results are `database/T3_30_300_buildings.parquet` (one row per building, wi
 |---|---|
 | `Trees` | Segments individual tree crowns from a canopy height model |
 | `T3` | Trees within `--buffer` metres of each building |
-| `T30` | Canopy cover % per census unit |
+| `T30` | Canopy cover % per census area |
 | `T30_buildings` | Canopy cover % within `--buffer` metres of each building |
 | `T300` | Road-network and Euclidean distance from each building to the nearest park |
-| `Tree_count` | Total tree count per census unit |
+| `Tree_count` | Total tree count per census area |
 | `Heights` | A height for every building footprint, from an ordered chain of sources |
 | `Visibility` *(optional)* | Trees in line of sight from each building's windows |
-| `Spectral` *(optional)* | Spectral indices (NDVI, NDWI, …) per unit via Google Earth Engine |
+| `Spectral` *(optional)* | Spectral indices (NDVI, NDWI, …) per area via Google Earth Engine |
 | `Merge` | Evaluates the rule per building and consolidates every module's output |
 
 Full details under [Modules](https://sdgresearch.github.io/verdance/modules/).
@@ -109,10 +109,10 @@ Full details under [Modules](https://sdgresearch.github.io/verdance/modules/).
 
 A pass rate on its own hides two things: how much of the city it rests on, and which of the rule's open settings produced it. verdance publishes both.
 
-- **A status beside every value.** Each criterion ships `<name>_status` — `measured`, `unreachable`, `incomplete` or `failed` — and `<name>_evidence` giving the reason. A building nobody could measure is not a building that failed, and only what a run actually licenses is filled with a zero.
+- **A status beside every value.** Each part of the rule ships `<name>_status` — `measured`, `unreachable`, `incomplete` or `failed` — and `<name>_evidence` giving the reason. A building nobody could measure is not a building that failed, and only what a run actually licenses is filled with a zero.
 - **The count behind every percentage.** `pct_<flag>` comes with `eligible_buildings`, `evaluated_<flag>`, `pass_<flag>`, `fail_<flag>` and `unknown_<flag>`, so a reader never has to guess which denominator a share is over.
 - **The rule counted in homes, not buildings.** Give `weights:` a per-building dwelling or resident count and every figure gains a twin — `pct_dwellings_meets_3_30_300` beside `pct_meets_3_30_300`. A tower of 100 flats and a bungalow are one building each, and the rule is about people.
-- **How far the open settings move the answer.** `verdance assess` needs no field data at all: it re-reads the same buildings under every combination of the choices the rule leaves open — trees nearby or trees in view, straight line or walked route, canopy over the unit or over a buffer around each building — and reports the span. On a synthetic 400-building fixture that span was 17 percentage points.
+- **How far the open settings move the answer.** `verdance assess` needs no field data at all: it re-reads the same buildings under every combination of the choices the rule leaves open — trees nearby or trees in view, straight line or walked route, canopy over the area or over a buffer around each building — and reports the span. On a synthetic 400-building fixture that span was 17 percentage points.
 
 Given reference observations — trees counted from the windows, canopy interpreted from imagery or lidar, a walk to a verified entrance — `verdance sample` draws a stratified sample and records the protocol it was drawn under, and `verdance assess` adds false passes, false failures, a pass rate corrected for classification error after [Olofsson et al. (2014)](https://doi.org/10.1016/j.rse.2014.02.015), and a verdict on whether each figure can carry a comparison between cities. See [Assessing a run](https://sdgresearch.github.io/verdance/assessment/).
 
@@ -138,4 +138,4 @@ If verdance contributes to your research, please cite it — see [CITATION.cff](
 
 ## Licence
 
-verdance is released under the [MIT licence](https://github.com/sdgresearch/verdance/blob/master/LICENSE). The data it downloads keeps its own licence — notably GlobalBuildingAtlas heights (`gba`) are CC BY-NC 4.0 and FABDEM terrain is CC BY-NC-SA 4.0, both **non-commercial only**. Every source's licence is listed under [data sources](https://sdgresearch.github.io/verdance/data-sources/). The bundled map viewer includes [MapLibre GL JS](https://maplibre.org/) (BSD-3-Clause).
+verdance is released under the [MIT licence](https://github.com/sdgresearch/verdance/blob/master/LICENSE). The data it downloads keeps its own licence — notably GlobalBuildingAtlas heights (`gba`) are CC BY-NC 4.0 and FABDEM terrain is CC BY-NC-SA 4.0, both **non-commercial only**. Every source's licence is listed under [data sources](https://sdgresearch.github.io/verdance/data-sources/). The bundled dashboard includes [MapLibre GL JS](https://maplibre.org/) (BSD-3-Clause).
