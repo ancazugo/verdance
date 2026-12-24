@@ -107,6 +107,19 @@ or a column mapping and the next run stops rather than mixing old results with n
 pass `--rebuild_cache` to rebuild it. See
 [The parquet input cache](modules.md#the-parquet-input-cache).
 
+## Grids
+
+`grids` lists the grids `verdance run-all` adds to the census-unit results, each a system
+and a resolution:
+
+```yaml
+grids: [h3_8, h3_9]   # the default; [] for none
+```
+
+H3 resolution 8 cells cover about 0.7 km² and resolution 9 cells about 0.1 km². The other
+systems are `s2`, `geohash`, `a5` and `rhealpix`. `dggs` and `dggs_resolution` are
+different: they switch a single `verdance run` from census units to one grid.
+
 ## Reference
 
 Generated from `verdance.config.schema`. Every key below is a YAML key in the config

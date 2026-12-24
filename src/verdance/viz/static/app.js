@@ -32,7 +32,6 @@ const NODATA = "#c9c4b8", FILTERED = "#e4dfd3";
 const PARK = "#7b3294", PARK_LINE = "#542788", GRID_LINE = "#3f4a63";
 const GRID_RE = /^(h3|s2|geohash|a5|rhealpix)_\d+$/;
 const INK = "#1d1d1b", PAPER = "#f4f1ea";
-const MODULE_ORDER = ["Rule", "T3", "Visibility", "T30", "T30_buildings", "T300", "Heights", "Tree_count", "Merge", "Spectral", "Other"];
 // how the rule's "3" reads for each metric Merge can test (--rule_t3_metric)
 const T3_METRICS = { proximity: "trees nearby", visibility: "trees in view" };
 
@@ -61,34 +60,47 @@ const BASEMAPS = {
 };
 
 const target = () => ({
-  visible: true, metric: null, stats: null, flagStats: null, range: null, hidden: new Set(),
+  metric: null, stats: null, flagStats: null, range: null, hidden: new Set(),
   // view: a rule flag is drawn as a "gradient" of the value it tests, or as plain pass/fail ("flag")
   view: "gradient",
   method: "quantile", k: 7, palette: null, diverging: "RdBu", reverse: false,
 });
+// what the Show switch offers, and the target each choice colours
+const SHOW = {
+  buildings: { target: "buildings", noun: "buildings", note: "One value per building." },
+  areas: { target: "units", noun: "areas", note: "One value per census area or grid cell." },
+  satellite: { target: "satellite", noun: "pixels", note: "One value per 10 m square of ground." },
+};
 const state = {
   catalog: null,
-  basemap: "paper",
+  basemap: "osm",
+  show: "areas", // the one layer that is coloured
   buildings: target(),
-  units: { ...target(), visible: false, layer: null, style: "outline" },
+  units: { ...target(), layer: null },
+  satellite: target(),
+  coloursOpen: false,
   trees: { visible: false },
   parks: { visible: false },
-  outlines: new Set(), // unit layers drawn as boundary lines, independent of the fill layer
+  outlines: new Set(), // unit layers drawn as boundary lines, whatever is coloured
   selected: null, // {layer, id}
 };
 
 const $ = id => document.getElementById(id);
-const metricInfo = (layer, name) => state.catalog.layers[layer].metrics.find(m => m.name === name);
+const metricsOf = layer => (layer === "satellite" ? state.catalog.satellite : state.catalog.layers[layer]).metrics;
+const metricInfo = (layer, name) => metricsOf(layer).find(m => m.name === name);
+const shownTarget = () => SHOW[state.show].target;
+/** Metrics under their group headings, in the server's order of groups. */
+const grouped = metrics => state.catalog.groups.flatMap(g => metrics.filter(m => m.group === g));
 const tileUrl = (layer, metric) => `${location.origin}/tiles/${encodeURIComponent(layer)}/${encodeURIComponent(metric || "_")}/{z}/{x}/{y}.pbf`;
 const getJSON = url => fetch(url).then(r => (r.ok ? r.json() : null));
 const statsFor = (layer, m) => (m ? getJSON(`/api/stats/${encodeURIComponent(layer)}/${encodeURIComponent(m)}`) : Promise.resolve(null));
 const unitLayerNames = () => Object.keys(state.catalog.layers).filter(k => k !== "buildings");
-const layerKey = t => (t === "buildings" ? "buildings" : "units");
+const layerOf = t => (t === "units" ? state.units.layer : t === "satellite" && !state.catalog.satellite ? null : t);
 
 /** What a target draws: a rule flag in gradient view shows the metric it tests. */
 function drawn(t) {
   const s = state[t];
-  const layer = t === "buildings" ? "buildings" : s.layer;
+  const layer = layerOf(t);
   const base = layer && s.metric ? metricInfo(layer, s.metric) : null;
   const flag = base && base.kind === "boolean" && base.gradient && s.view === "gradient" ? base : null;
   return { layer, base, flag, info: flag ? metricInfo(layer, base.gradient) : base };
@@ -291,6 +303,22 @@ function colorExpression(info, stats, s) {
   return ["case", ["==", v, null], s.range ? FILTERED : NODATA, expr];
 }
 
+/** Tile URL of the satellite layer: the server paints pixels with the classes worked out here. */
+function rasterUrl() {
+  const s = state.satellite, { info } = drawn("satellite");
+  const cls = classify(info, s.stats, s);
+  const q = new URLSearchParams({
+    c: cls.colors.map(c => c.slice(1)).join(","), b: (cls.continuous ? cls.stops : cls.breaks).join(","), m: cls.continuous ? "linear" : "step",
+  });
+  if (s.range) {
+    const [lo, hi] = s.range;
+    if (lo !== null) q.set("lo", lo);
+    // whole numbers use a half-open top (see the brush), and the server's range includes its ends
+    if (hi !== null) q.set("hi", s.rangeExclusiveUpper ? hi - 0.5 : hi);
+  }
+  return `${location.origin}/raster/${encodeURIComponent(info.name)}/{z}/{x}/{y}.png?${q}`;
+}
+
 /* ---------- map ---------- */
 
 function baseStyle(key) {
@@ -318,6 +346,9 @@ function dataSources() {
     const u = drawn("units");
     sources.units = { type: "vector", tiles: [tileUrl(state.units.layer, u.info && u.info.name)], minzoom: 0, maxzoom: 14, promoteId: "id" };
   }
+  if (c.satellite) {
+    sources.satellite = { type: "raster", tiles: [rasterUrl()], tileSize: 256, minzoom: 0, maxzoom: 15, bounds: c.satellite.bounds };
+  }
   for (const layer of state.outlines) {
     if (c.layers[layer]) sources[`outline-${layer}`] = { type: "vector", tiles: [tileUrl(layer, null)], minzoom: 0, maxzoom: 14 };
   }
@@ -337,17 +368,24 @@ function treeRadius() {
 
 function dataLayers() {
   const vis = on => (on ? "visible" : "none");
-  const u = state.units, fill = u.style === "fill";
+  const u = state.units;
+  const [showBuildings, showAreas] = [state.show === "buildings", state.show === "areas"];
   const layers = [];
+  if (state.catalog.satellite) {
+    layers.push({
+      id: "gp-satellite", type: "raster", source: "satellite", layout: { visibility: vis(state.show === "satellite") },
+      paint: { "raster-resampling": "nearest", "raster-opacity": 0.85, "raster-fade-duration": 0 },
+    });
+  }
   if (state.units.layer) {
     const d = drawn("units");
     layers.push({
       id: "gp-units-fill", type: "fill", source: "units", "source-layer": "features",
-      layout: { visibility: vis(u.visible) },
+      layout: { visibility: vis(showAreas) },
       paint: {
-        "fill-color": fill && u.stats && d.info ? colorExpression(d.info, u.stats, u) : PAPER,
-        // outline mode keeps an invisible fill so units stay clickable
-        "fill-opacity": fill ? ["interpolate", ["linear"], ["zoom"], 12, 0.85, 15, 0.3] : 0,
+        "fill-color": u.stats && d.info ? colorExpression(d.info, u.stats, u) : NODATA,
+        // lighter close in, where the streets under it matter
+        "fill-opacity": ["interpolate", ["linear"], ["zoom"], 12, 0.8, 16, 0.55],
       },
     });
   }
@@ -373,22 +411,20 @@ function dataLayers() {
   layers.push(
     {
       id: "gp-buildings", type: "fill", source: "buildings", "source-layer": "features",
-      layout: { visibility: vis(state.buildings.visible) },
+      layout: { visibility: vis(showBuildings) },
       paint: { "fill-color": state.buildings.stats && b.info ? colorExpression(b.info, state.buildings.stats, state.buildings) : NODATA },
     },
     {
       id: "gp-buildings-line", type: "line", source: "buildings", "source-layer": "features", minzoom: 16,
-      layout: { visibility: vis(state.buildings.visible) },
+      layout: { visibility: vis(showBuildings) },
       paint: { "line-color": INK, "line-opacity": 0.35, "line-width": 0.5 },
     },
   );
   if (state.units.layer) {
     layers.push({
       id: "gp-units-line", type: "line", source: "units", "source-layer": "features",
-      layout: { visibility: vis(u.visible) },
-      paint: fill
-        ? { "line-color": PAPER, "line-width": 0.8 }
-        : { "line-color": INK, "line-width": ["interpolate", ["linear"], ["zoom"], 10, 0.8, 16, 1.6], "line-opacity": 0.85 },
+      layout: { visibility: vis(showAreas) },
+      paint: { "line-color": PAPER, "line-width": 0.8 },
     });
   }
   // boundary lines: census levels solid (coarser = heavier), grids thin and dashed
@@ -456,19 +492,21 @@ function refreshLayer(which) {
   }
 }
 
-/** Repaint a target's layer and redraw its sidebar controls and legend. */
+/** Repaint a target's layer and redraw its legend and colour controls. */
 function restyle(t) {
-  refreshLayer(layerKey(t));
-  renderPanel(t);
+  if (t === "satellite") map.getSource("satellite")?.setTiles([rasterUrl()]);
+  else refreshLayer(t);
+  renderPanel();
   saveView();
 }
 
 /* ---------- metric switching ---------- */
 
-const metricReq = { buildings: 0, units: 0 };
+const metricReq = { buildings: 0, units: 0, satellite: 0 };
 let detailsReq = 0;
 
-async function setMetric(t, metric) {
+/** Give a target a metric and its statistics. False when a later choice overtook this one. */
+async function loadMetric(t, metric, beforeStats) {
   const reqId = ++metricReq[t];
   const s = state[t];
   s.metric = metric;
@@ -478,32 +516,49 @@ async function setMetric(t, metric) {
   // a flag's gradient centres on its threshold, like the park distance in rule mode
   if (d.flag) s.method = "rule";
   if (s.method === "rule" && (!d.info || d.info.threshold === null)) s.method = "quantile";
-  // switch tiles before awaiting the stats: tiles requested meanwhile (e.g. while panning)
-  // would otherwise come from the old URL and lack the new metric
-  const src = map.getSource(t);
-  if (src && d.info) src.setTiles([tileUrl(d.layer, d.info.name)]);
+  beforeStats?.(d);
   const [stats, flagStats] = await Promise.all([statsFor(d.layer, d.info && d.info.name), d.flag ? statsFor(d.layer, d.flag.name) : null]);
-  if (reqId !== metricReq[t]) return;
+  if (reqId !== metricReq[t]) return false;
   s.stats = stats;
   s.flagStats = flagStats;
-  restyle(t);
+  return true;
 }
 
-function fillMetricSelect(select, layer, current) {
-  const groups = {};
-  for (const m of state.catalog.layers[layer].metrics) (groups[m.module] ||= []).push(m);
-  select.innerHTML = "";
-  const order = Object.keys(groups).sort((a, b) => (MODULE_ORDER.indexOf(a) + 99) % 99 - (MODULE_ORDER.indexOf(b) + 99) % 99);
-  for (const g of order) {
-    const og = document.createElement("optgroup");
-    og.label = g === "Merge" ? `Merge (${state.catalog.layers[layer].label})` : g;
-    for (const m of groups[g]) og.append(new Option(m.label, m.name, false, m.name === current));
-    select.append(og);
-  }
+async function setMetric(t, metric) {
+  const ready = await loadMetric(t, metric, d => {
+    renderPicker();
+    // switch tiles before awaiting the stats: tiles requested meanwhile (e.g. while panning)
+    // would otherwise come from the old URL and lack the new metric
+    if (t !== "satellite" && d.info) map.getSource(t)?.setTiles([tileUrl(d.layer, d.info.name)]);
+  });
+  if (ready) restyle(t);
+}
+
+async function setLevel(layer) {
+  const kept = metricsOf(layer).some(m => m.name === state.units.metric && !m.hidden);
+  state.units.layer = layer;
+  hideDetails();
+  if (!await loadMetric("units", kept ? state.units.metric : defaultMetric(layer), renderPicker)) return;
+  applyStyle();
+  renderPanel();
+  saveView();
+}
+
+function setShow(show) {
+  state.show = show;
+  hideDetails();
+  renderShow();
+  refreshLayer();
+  saveView();
+}
+
+function renderPicker() {
+  const t = shownTarget(), layer = layerOf(t);
+  metricPicker($("metric-picker"), layer ? grouped(metricsOf(layer)) : [], state[t].metric, m => setMetric(t, m));
 }
 
 function defaultMetric(layer) {
-  const ms = state.catalog.layers[layer].metrics.map(m => m.name);
+  const ms = metricsOf(layer).filter(m => !m.hidden).map(m => m.name);
   const prefs = ["meets_3_30_300", "pct_meets_3_30_300"];
   return prefs.find(p => ms.includes(p)) || ms.find(m => /tree_count_\d+m$/.test(m)) || ms.find(m => m === "canopy_cover") || ms[0] || null;
 }
@@ -538,14 +593,14 @@ function rampPreview(colors) {
   return bar;
 }
 
-function renderPanel(t) {
-  const panel = $(`${t}-panel`);
+/** The legend and colour controls of the layer being shown. */
+function renderPanel() {
+  const t = shownTarget();
+  const panel = $("panel");
   panel.innerHTML = "";
   const s = state[t];
   const { base, flag, info } = drawn(t);
   if (!base) return;
-  // what the metric measures, when its name alone does not say (e.g. visibility)
-  if (base.note) panel.append(el("p", { class: "metric-note" }, base.note));
 
   if (base.kind === "boolean" && base.gradient) {
     const seg = el("div", { class: "seg" });
@@ -554,14 +609,21 @@ function renderPanel(t) {
     }
     panel.append(seg);
   }
-  if (flag && s.flagStats) panel.append(passFail(s.flagStats, s));
-  panel.append(styleControls(t, info));
   const legend = el("div", { class: "legend" });
+  // the metric drawn, which for a rule flag in gradient view is the one it tests
+  const title = el("p", { class: "legend-title" });
+  title.append(explained(el("span", {}, info.label), info));
+  legend.append(title);
+  if (flag && s.flagStats) legend.append(passFail(s.flagStats, s));
   if (s.stats) legend.append(info.kind === "boolean" ? categories(t) : histogramBlock(t, info));
   if (t === "buildings" && map && map.getZoom() < state.catalog.min_zoom.buildings) {
-    legend.append(el("p", { class: "note" }, `Buildings appear from zoom ${state.catalog.min_zoom.buildings} — zoom in, or fill the areas below.`));
+    legend.append(el("p", { class: "note" }, `Buildings appear from zoom ${state.catalog.min_zoom.buildings}. Zoom in, or show Areas.`));
   }
-  panel.append(legend);
+  const colours = el("details");
+  colours.open = state.coloursOpen;
+  colours.ontoggle = () => { state.coloursOpen = colours.open; };
+  colours.append(el("summary", {}, "Colours and classes"), styleControls(t, info));
+  panel.append(legend, colours);
 }
 
 function styleControls(t, info) {
@@ -718,7 +780,7 @@ function histogramBlock(t, info) {
 
   const foot = el("div", { class: "legend-foot" });
   const valid = s.stats.n - s.stats.null;
-  const noun = t === "buildings" ? "buildings" : "areas";
+  const { noun } = Object.values(SHOW).find(x => x.target === t);
   if (s.range) {
     const shown = B.bins.filter(inRange).reduce((a, b) => a + b.count, 0);
     foot.append(el("span", {}, `${B.exact ? "" : "≈ "}${shown.toLocaleString()} of ${valid.toLocaleString()} shown`));
@@ -745,9 +807,6 @@ function renderParksLegend() {
 
 /* ---------- study-area summary ---------- */
 
-// stores built before the unit count was recorded only know the level
-const unitsText = cc => (cc.units ? `${cc.units.toLocaleString()} ${cc.layer} units` : `${cc.layer} units`);
-
 function renderSummary() {
   const sm = state.catalog.summary;
   const box = $("summary");
@@ -762,10 +821,9 @@ function renderSummary() {
   if (sm.parks) figures.push(["Parks counted for 300", `${sm.parks.used.toLocaleString()} of ${sm.parks.count.toLocaleString()}`]);
   if (sm.canopy_cover) {
     const cc = sm.canopy_cover;
-    figures.push(["Canopy cover", fmt(cc.value, { kind: "percent" }),
-      `Total canopy ÷ total measured area of the ${unitsText(cc)} T30 covered (nodata pixels excluded) — not an average of unit percentages`]);
+    figures.push(["Canopy cover", fmt(cc.value, { kind: "percent" }), cc]);
   }
-  for (const m of sm.medians) figures.push([`Median ${m.label[0].toLowerCase()}${m.label.slice(1)}`, fmt(m.value, m)]);
+  for (const m of sm.medians) figures.push([`Median ${m.label[0].toLowerCase()}${m.label.slice(1)}`, fmt(m.value, m), m]);
 
   const share = st => (st && st.true + st.false ? (100 * st.true) / (st.true + st.false) : null);
   // with both "3" metrics, the rule is shown under each (the one Merge's meets_3 used first)
@@ -773,8 +831,8 @@ function renderSummary() {
   const both = metrics.length === 2;
   if (both && sm.t3_metric === "visibility") metrics.reverse();
   const heads = both && metrics.every(m => sm.rule[`meets_3_30_300_${m}`])
-    ? metrics.map(m => [`3-30-300, 3 = ${T3_METRICS[m]}`, sm.rule[`meets_3_30_300_${m}`], m === sm.t3_metric])
-    : [["Buildings meeting 3-30-300", sm.rule.meets_3_30_300, true]];
+    ? metrics.map(m => [`3-30-300, 3 = ${T3_METRICS[m]}`, `meets_3_30_300_${m}`, m === sm.t3_metric])
+    : [["Buildings meeting 3-30-300", "meets_3_30_300", true]];
   const threes = both ? metrics.map(m => ["3", `meets_3_${m}`, T3_METRICS[m]]) : [["3", "meets_3", "trees"]];
   const crit = [...threes, ["30", "meets_30", "canopy"], ["300", "meets_300", "park"]].filter(([, f]) => sm.rule[f]);
 
@@ -783,24 +841,19 @@ function renderSummary() {
     <div class="summary-body"><div class="sub"></div><dl class="figures"></dl>${crit.length ? `<div class="rule"></div>` : ""}</div>`;
   box.querySelector(".sub").textContent = state.catalog.study_area_name;
   const dl = box.querySelector(".figures");
-  for (const [k, v, how] of figures) {
-    const dt = el("dt", {}, k);
-    if (how) { dt.title = how; dt.className = "explained"; }
+  for (const [k, v, metric] of figures) {
+    const dt = el("dt");
+    dt.append(explained(el("span", {}, k), metric));
     dl.append(dt, el("dd", {}, v));
-  }
-  if (sm.canopy_cover) {
-    box.querySelector(".summary-body").insertBefore(
-      el("p", { class: "method" }, `Canopy: total canopy ÷ total area over all ${unitsText(sm.canopy_cover)}.`),
-      box.querySelector(".rule"));
   }
   if (crit.length) {
     const r = box.querySelector(".rule");
     if (heads.length > 1) r.append(el("div", { class: "rule-title" }, "Buildings meeting the rule"));
-    for (const [label, st, main] of heads) {
-      const pct = share(st);
+    for (const [label, flag, main] of heads) {
+      const pct = share(sm.rule[flag]);
       const head = el("div", { class: main ? "rule-head" : "rule-head alt" });
       if (heads.length > 1 && main) head.title = "The rule's \"3\" in Merge (--rule_t3_metric)";
-      head.append(el("span", {}, label), el("strong", {}, pct === null ? "—" : `${pct.toFixed(1)}%`));
+      head.append(explained(el("span", {}, label), metricInfo("buildings", flag)), el("strong", {}, pct === null ? "—" : `${pct.toFixed(1)}%`));
       r.append(head);
     }
     const bars = el("div", { class: "bars" });
@@ -810,7 +863,9 @@ function renderSummary() {
       const fillEl = el("i");
       fillEl.style.width = `${pct ?? 0}%`;
       bar.append(fillEl);
-      bars.append(el("span", {}, `${num} · ${what}`), bar, el("span", { class: "pct" }, pct === null ? "—" : `${pct.toFixed(1)}%`));
+      const name = el("span");
+      name.append(explained(el("span", {}, `${num} · ${what}`), metricInfo("buildings", f)));
+      bars.append(name, bar, el("span", { class: "pct" }, pct === null ? "—" : `${pct.toFixed(1)}%`));
     }
     r.append(bars);
   }
@@ -860,30 +915,72 @@ async function showDetails(feature) {
     state.selected = { layer, id };
     const data = await getJSON(`/api/feature/${encodeURIComponent(layer)}/${encodeURIComponent(id)}`);
     if (!data || reqId !== detailsReq) return;
-    const metrics = state.catalog.layers[layer].metrics;
+    const metrics = metricsOf(layer);
     const current = isBuilding ? state.buildings.metric : state.units.metric;
     const metricNames = new Set(metrics.map(m => m.name));
     const label = k => (state.catalog.layers[k] ? state.catalog.layers[k].label : k);
     // unit codes, shown with their level label and name (columns.geo_level_labels / geo_level_names)
     const codes = Object.keys(data).filter(k => k !== "id" && k !== "name" && !k.startsWith("name:") && !metricNames.has(k) && data[k] !== null);
-    body.innerHTML = "<h3></h3><div class='sub'></div><table></table>";
-    body.querySelector("h3").textContent = isBuilding ? `Building ${id}` : `${label(layer)} ${data.name || id}`;
-    body.querySelector(".sub").textContent = codes.map(k => `${label(k)} ${data["name:" + k] ?? data[k]}`).join(" · ") || (isBuilding ? "building" : "area");
-    const table = body.querySelector("table");
-    for (const m of metrics) {
-      const tr = el("tr", { class: m.name === current ? "current" : "" });
-      tr.append(el("td", {}, m.label), el("td", {}, fmt(data[m.name], m)));
+    metricDetails(isBuilding ? `Building ${id}` : `${label(layer)} ${data.name || id}`,
+      codes.map(k => `${label(k)} ${data["name:" + k] ?? data[k]}`).join(" · ") || (isBuilding ? "building" : "area"),
+      metrics, data, current);
+  }
+  openDetails();
+}
+
+/** Fill the pop-up with a place's values under the same headings as the metric list. */
+function metricDetails(title, sub, metrics, data, current) {
+  const body = $("details-body");
+  body.replaceChildren(el("h3", {}, title), el("div", { class: "sub" }, sub));
+  const tables = shown => {
+    const out = [];
+    let group = null;
+    for (const m of shown) {
+      if (m.group !== group) { group = m.group; out.push(el("h4", { class: "group" }, group), el("table")); }
+      const tr = el("tr", { class: m.name === current ? "current" : "" }), name = el("td");
+      name.append(explained(el("span", {}, m.label), m));
+      tr.append(name, el("td", {}, fmt(data[m.name], m)));
+      out[out.length - 1].append(tr);
+    }
+    return out;
+  };
+  const all = grouped(metrics);
+  body.append(...tables(all.filter(m => !m.hidden)));
+  const hidden = all.filter(m => m.hidden && data[m.name] !== null && data[m.name] !== undefined);
+  if (hidden.length) {
+    const more = el("details");
+    const table = el("table");
+    for (const m of hidden) {
+      const tr = el("tr"), name = el("td");
+      name.append(explained(el("span", {}, m.label), m));
+      tr.append(name, el("td", {}, fmt(data[m.name], m)));
       table.append(tr);
     }
+    more.append(el("summary", {}, "More figures"), table);
+    body.append(more);
   }
+}
+
+function openDetails() {
   const details = $("details");
   details.hidden = false;
+  details.scrollTop = 0;
   // keep the popup clear of the summary card above it
   const summary = $("summary");
   details.style.maxHeight = !summary.hidden && window.innerWidth > 720
     ? `${Math.max(160, window.innerHeight - summary.getBoundingClientRect().bottom - 24)}px`
     : "";
   refreshLayer("selected");
+}
+
+async function showPixel({ lng, lat }) {
+  const reqId = ++detailsReq;
+  const data = await getJSON(`/api/pixel/${lng.toFixed(6)}/${lat.toFixed(6)}`);
+  if (reqId !== detailsReq) return;
+  if (!data) return hideDetails();
+  state.selected = null;
+  metricDetails("10 m of ground", `${lat.toFixed(5)}, ${lng.toFixed(5)}`, metricsOf("satellite"), data, state.satellite.metric);
+  openDetails();
 }
 
 function hideDetails() {
@@ -895,8 +992,17 @@ function hideDetails() {
 
 /* ---------- controls ---------- */
 
-function setSectionVisible(id, on) {
-  $(id).classList.toggle("off", !on);
+/** Draw the Show switch, and the controls of the layer it is on. */
+function renderShow() {
+  for (const b of $("show").querySelectorAll("button")) {
+    const on = b.dataset.value === state.show;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-pressed", String(on));
+  }
+  $("show-note").textContent = SHOW[state.show].note + (state.catalog.satellite ? "" : " Run Spectral to add satellite maps.");
+  $("level-row").hidden = state.show !== "areas";
+  renderPicker();
+  renderPanel();
 }
 
 function buildControls() {
@@ -908,66 +1014,16 @@ function buildControls() {
   for (const [key, b] of Object.entries(BASEMAPS)) bm.append(new Option(b.label, key, false, key === state.basemap));
   bm.onchange = () => { state.basemap = bm.value; saveView(); applyStyle(); };
 
-  // buildings
-  const bsel = $("building-metric");
-  if (c.layers.buildings.metrics.length) {
-    fillMetricSelect(bsel, "buildings", state.buildings.metric);
-    bsel.onchange = () => setMetric("buildings", bsel.value);
-  } else {
-    bsel.disabled = true;
-    bsel.append(new Option("no building metrics yet", ""));
-  }
-  $("show-buildings").checked = state.buildings.visible;
-  $("show-buildings").onchange = e => { state.buildings.visible = e.target.checked; setSectionVisible("sec-buildings", e.target.checked); restyle("buildings"); };
-  setSectionVisible("sec-buildings", state.buildings.visible);
-
-  // areas
+  // what to colour
   const unitLayers = unitLayerNames();
-  if (!unitLayers.length) $("sec-units").hidden = true;
-  const lsel = $("unit-layer");
-  for (const k of unitLayers) lsel.append(new Option(`${c.layers[k].label} · ${c.layers[k].metrics.length} metrics`, k, false, k === state.units.layer));
-  lsel.onchange = async () => {
-    const reqId = ++metricReq.units;
-    const u = state.units;
-    u.layer = lsel.value;
-    u.metric = defaultMetric(lsel.value);
-    u.range = null;
-    u.hidden = new Set();
-    u.flagStats = null;
-    fillMetricSelect($("unit-metric"), lsel.value, u.metric);
-    const d = drawn("units");
-    if (d.flag) u.method = "rule";
-    if (u.method === "rule" && (!d.info || d.info.threshold === null)) u.method = "quantile";
-    const [stats, flagStats] = await Promise.all([
-      statsFor(u.layer, d.info && d.info.name),
-      d.flag ? statsFor(u.layer, d.flag.name) : null,
-    ]);
-    if (reqId !== metricReq.units) return;
-    u.stats = stats;
-    u.flagStats = flagStats;
-    applyStyle();
-    renderPanel("units");
-    saveView();
-  };
-  $("show-units").checked = state.units.visible;
-  $("show-units").onchange = e => { state.units.visible = e.target.checked; setSectionVisible("sec-units", e.target.checked); restyle("units"); };
-  setSectionVisible("sec-units", state.units.visible);
-  const setStyle = style => {
-    state.units.style = style;
-    for (const o of $("unit-style").querySelectorAll("button")) o.classList.toggle("on", o.dataset.value === style);
-    $("unit-fill").hidden = style !== "fill";
-  };
-  setStyle(state.units.style);
-  for (const b of $("unit-style").querySelectorAll("button")) {
-    b.onclick = () => {
-      setStyle(b.dataset.value);
-      if (state.units.style === "fill" && !state.units.visible) { state.units.visible = true; $("show-units").checked = true; setSectionVisible("sec-units", true); }
-      restyle("units");
-    };
+  const available = { buildings: true, areas: unitLayers.length > 0, satellite: !!c.satellite };
+  for (const b of $("show").querySelectorAll("button")) {
+    b.disabled = !available[b.dataset.value];
+    b.onclick = () => setShow(b.dataset.value);
   }
-  const usel = $("unit-metric");
-  if (state.units.layer) fillMetricSelect(usel, state.units.layer, state.units.metric);
-  usel.onchange = () => setMetric("units", usel.value);
+  const lsel = $("unit-layer");
+  for (const k of unitLayers) lsel.append(new Option(c.layers[k].label, k, false, k === state.units.layer));
+  lsel.onchange = () => setLevel(lsel.value);
 
   // boundary outlines, any number of unit layers at once
   const ol = $("outlines");
@@ -1005,6 +1061,9 @@ function buildControls() {
     $("trees-note").textContent = c.trees.sized ? "· to scale" : "· as dots";
     tbox.onchange = e => { state.trees.visible = e.target.checked; refreshLayer("trees"); saveView(); };
   }
+  const layers = $("map-layers");
+  layers.open = loadPref("mapLayersOpen") === true;
+  layers.ontoggle = () => savePref("mapLayersOpen", layers.open);
   $("sidebar-toggle").onclick = () => setSidebar(!document.body.classList.contains("sidebar-collapsed"));
   $("details-close").onclick = hideDetails;
   document.addEventListener("keydown", e => { if (e.key === "Escape") hideDetails(); });
@@ -1012,7 +1071,7 @@ function buildControls() {
 
 /* ---------- persistence (per browser; best effort) ---------- */
 
-const VIEW_KEY = "verdance-viz-view";
+const VIEW_KEY = "verdance-viz-view-2"; // -2: views from before the Show switch are not carried over
 const STYLE_KEYS = ["method", "k", "palette", "diverging", "reverse", "view"];
 
 function readStore() {
@@ -1030,14 +1089,10 @@ function saveView() {
     ...readStore(),
     area: state.catalog.study_area_name,
     basemap: state.basemap,
-    buildingMetric: state.buildings.metric,
-    buildingStyle: pick(state.buildings),
-    buildings: state.buildings.visible,
+    show: state.show,
     unitLayer: state.units.layer,
-    unitMetric: state.units.metric,
-    unitStyle: state.units.style,
-    unitColours: pick(state.units),
-    units: state.units.visible,
+    metrics: { buildings: state.buildings.metric, units: state.units.metric, satellite: state.satellite.metric },
+    colours: { buildings: pick(state.buildings), units: pick(state.units), satellite: pick(state.satellite) },
     trees: state.trees.visible,
     parks: state.parks.visible,
     outlines: [...state.outlines],
@@ -1057,7 +1112,7 @@ async function main() {
   state.catalog = catalog;
   document.title = `${catalog.study_area_name} · verdance`;
 
-  const has = (layer, m) => layer && catalog.layers[layer] && catalog.layers[layer].metrics.some(x => x.name === m);
+  const has = (layer, m) => layer && metricsOf(layer).some(x => x.name === m && !x.hidden);
   const saved = loadView();
   const unitLayers = unitLayerNames();
   const restoreStyle = (s, st) => {
@@ -1069,30 +1124,28 @@ async function main() {
     s.reverse = !!st.reverse;
     s.view = st.view === "flag" ? "flag" : "gradient";
   };
-  state.basemap = BASEMAPS[saved.basemap] ? saved.basemap : "paper";
+  state.basemap = BASEMAPS[saved.basemap] ? saved.basemap : "osm";
   state.parks.visible = !!saved.parks && !!catalog.parks;
   state.outlines = new Set((saved.outlines || []).filter(k => unitLayers.includes(k)));
-  state.buildings.visible = saved.buildings !== false;
-  state.buildings.metric = has("buildings", saved.buildingMetric) ? saved.buildingMetric : defaultMetric("buildings");
-  restoreStyle(state.buildings, saved.buildingStyle);
-  state.units.layer = unitLayers.includes(saved.unitLayer) ? saved.unitLayer : unitLayers[unitLayers.length - 1] || null;
-  state.units.metric = has(state.units.layer, saved.unitMetric) ? saved.unitMetric : state.units.layer ? defaultMetric(state.units.layer) : null;
-  state.units.style = saved.unitStyle === "fill" ? "fill" : "outline";
-  state.units.visible = !!saved.units;
-  restoreStyle(state.units, saved.unitColours);
   state.trees.visible = !!saved.trees && !!catalog.trees;
+  // open on the finest census level that has results: a grid only when there is nothing else
+  const withResults = unitLayers.filter(k => metricsOf(k).some(m => !m.hidden));
+  const census = withResults.filter(k => !GRID_RE.test(k));
+  state.units.layer = unitLayers.includes(saved.unitLayer) ? saved.unitLayer : census.at(-1) || withResults.at(-1) || unitLayers.at(-1) || null;
+  const offered = { buildings: true, areas: withResults.length > 0, satellite: !!catalog.satellite };
+  state.show = offered[saved.show] ? saved.show : offered.areas ? "areas" : "buildings";
 
-  const b = drawn("buildings"), u = drawn("units");
-  if (b.flag && !saved.buildingStyle) state.buildings.method = "rule";
-  if (state.buildings.method === "rule" && (!b.info || b.info.threshold === null)) state.buildings.method = "quantile";
-  if (u.flag && !saved.unitColours) state.units.method = "rule";
-  if (state.units.method === "rule" && (!u.info || u.info.threshold === null)) state.units.method = "quantile";
-  [state.buildings.stats, state.buildings.flagStats, state.units.stats, state.units.flagStats] = await Promise.all([
-    b.info ? statsFor("buildings", b.info.name) : null,
-    b.flag ? statsFor("buildings", b.flag.name) : null,
-    u.info ? statsFor(state.units.layer, u.info.name) : null,
-    u.flag ? statsFor(state.units.layer, u.flag.name) : null,
-  ]);
+  await Promise.all(["buildings", "units", "satellite"].map(t => {
+    const layer = layerOf(t);
+    if (!layer) return null;
+    const savedMetric = saved.metrics && saved.metrics[t], savedColours = saved.colours && saved.colours[t];
+    restoreStyle(state[t], savedColours);
+    const chosen = state[t].method;
+    return loadMetric(t, has(layer, savedMetric) ? savedMetric : defaultMetric(layer), d => {
+      // a flag opens on its threshold colours, unless this browser chose others
+      if (d.flag && savedColours && chosen !== "rule") state[t].method = chosen;
+    });
+  }));
 
   setSidebar(loadPref("sidebarCollapsed") === true, false);
   map = new maplibregl.Map({
@@ -1110,21 +1163,20 @@ async function main() {
   map.addControl(new maplibregl.ScaleControl({ unit: "metric" }), "bottom-right");
   buildControls();
   applyStyle();
-  renderPanel("buildings");
-  renderPanel("units");
+  renderShow();
   renderParksLegend();
   renderSummary();
 
   let lastZoomOk = map.getZoom() >= catalog.min_zoom.buildings;
   map.on("zoomend", () => {
     const ok = map.getZoom() >= catalog.min_zoom.buildings;
-    if (ok !== lastZoomOk) { lastZoomOk = ok; renderPanel("buildings"); }
+    if (ok !== lastZoomOk) { lastZoomOk = ok; if (state.show === "buildings") renderPanel(); }
   });
   map.on("click", ev => {
     const order = ["gp-trees", "gp-buildings", "gp-parks", "gp-units-fill"];
     const layers = order.filter(id => map.getLayer(id) && map.getLayoutProperty(id, "visibility") !== "none");
     const hits = map.queryRenderedFeatures(ev.point, { layers });
-    if (!hits.length) return hideDetails();
+    if (!hits.length) return state.show === "satellite" ? showPixel(ev.lngLat) : hideDetails();
     hits.sort((a, b) => order.indexOf(a.layer.id) - order.indexOf(b.layer.id));
     showDetails(hits[0]);
   });

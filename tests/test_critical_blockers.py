@@ -326,7 +326,7 @@ output:
     )
 
     try:
-        res = CliRunner().invoke(cli.app, ["run", "-c", str(cfg_path), "-p", "Spectral"])
+        res = CliRunner().invoke(cli.app, ["run", "-c", str(cfg_path), "-p", "Spectral", "--no-spectral_raster"])
     finally:
         _reset_verdance_log_sinks()
     assert res.exit_code == 0, res.output

@@ -3,8 +3,10 @@
 ```bash
 git clone https://github.com/sdgresearch/verdance.git && cd verdance
 uv sync                                   # project environment in .venv, with the dev tools
-uv run pytest                             # ~240 tests, about a minute and a half (Spark tests need Java)
+uv run pytest                             # ~1,100 tests (Spark tests need Java)
 ```
+
+The dashboard's browser tests (`tests/test_viz_browser.py`) are skipped unless [Playwright](https://playwright.dev/python/) and its Chromium are installed: `uv run --with playwright playwright install chromium`, then `uv run --with playwright pytest tests/test_viz_browser.py`.
 
 `uv sync` installs into `.venv` in the repository; to use an environment elsewhere, activate it and pass `--active` (`uv sync --active`, `uv add --active <package>`).
 

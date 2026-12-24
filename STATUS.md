@@ -2,26 +2,27 @@
 
 ## Current state
 
-- **0.5.0 is released** (2026-12-22): tag `v0.5.0` on `8b2c180`, on PyPI and as a GitHub Release. It includes the second review of PR #35 (PR #36).
+- **0.5.0 is released** (2026-12-22). `master` also has the `T30_buildings` fix (PR #38), which is not in a release yet.
+- **Branch `feature/viz-simplify`** (pull request to open): one coloured layer at a time with hover explanations, 10 m satellite maps, `Spectral` on grids, and `verdance run-all`. Design and plan: `docs/superpowers/{specs,plans}/2026-12-22-viz-simplify*`.
+- Cambridge and Bogotá have run end to end on live data (Meta CHM v2, Overture, Earth Engine), so the Overture and Earth Engine readers are no longer untested. Both now have satellite maps and H3 8 and 9 results; `run-all` itself was run in full on Cambridge (21 steps, 35 minutes), not on Bogotá.
 - All nine sections of the [review plan](docs/superpowers/plans/2026-11-28-global-3-30-300-review.md) are merged. Section 7's boxes stay open: the apparatus is built, the field observations are not collected.
-- Local checks on the released code: `pytest` 996 passed, `ruff` clean, `mkdocs build --strict` clean, wheel installs in a fresh environment.
 
 ## What's broken / watch out for
 
+- **`T30_buildings` in 0.5.0 and earlier can miss part of a buffer** on reprojected rasters. Any study using canopy around buildings needs `T30_buildings` and `Merge` run again on `master`, including the runs made in October.
 - **No study has been validated against field observations.** `verdance assess` without `--reference` says how far the settings move a pass rate, not whether it is right.
-- **T3 and Visibility still drop trees with no recorded height silently.** T30 now bounds them; the "3" does not, so its counts are low wherever heights are sparse and `t3_status` reads `measured`.
-- **Never run here against the live service:** the Overture reader (`_read_overture`) and the Earth Engine Spectral path (`linkCollection` on Cloud Score+, `scaleAndOffset`/`spectralIndices`). Tests use stand-ins or nothing.
-- **Before Merge has run, `verdance viz` reads module CSVs directly** and still shows the earlier values of a region that has since failed. After Merge it reads the parquets, which leave them out.
-- The heightless-crown, partial-total and null-id fixes need the module (or `--rebuild_cache`) re-run; older outputs are read as they were.
-- A weights block added after the cache was built now invalidates input provenance and needs `--rebuild_cache`; check `unweighted_buildings` and `coverage_pct` in `verdance_weights`.
+- **T3 and Visibility drop trees with no recorded height silently.** T30 bounds them; the "3" does not, so its counts are low wherever heights are sparse and `t3_status` reads `measured`.
+- **Before Merge has run, `verdance viz` reads module CSVs directly** and still shows the earlier values of a region that has since failed.
+- Merge still reads `T30_buildings` and Visibility files left from buffers no longer in use.
+- With the default yearly-maximum composite, NDVI and NDWI or NDBI can all be high at one spot, each from a different date. The dashboard says so.
 - With OSM buildings, `osm.building_types` (default residential tags when unset) decides what is fetched, so a residential-only run has no other buildings to block views. Fetch `[all]` and filter with `columns.building_use_col`.
 - `max_snap_distance` (100 m) nulls the walk of remote rural homes; raise it or set `0` there.
 - Park eligibility is by type, never by quality, and `interior_point` entrances are guesses: check the per-tier counts before comparing cities.
-- Duplicate `building_id`s abort the merge; they are reported when the cache is built.
 - `/home` is shared and fills up: `source /scratch/acz25/greenpy_env.sh` first. `mkdocs` runs through `uvx` (see `docs/development.md`).
 - Untracked local study files, keep out of commits (never `git add -A`): `chm_processing.R`, `requests_wms.py`, `examples/{bogota,cambridge_local,cambridge_local_residential,cambridge_osm,cambridge_osm_residential,kolkata}.yaml`, `scripts/prepare_{bogota_boundaries,booth_trees,kolkata_wards}.py`.
 
 ## Next steps
 
-1. Run Cambridge end to end on 0.5.0 with one Overture layer and a Spectral run, which exercises both untested live paths and gives the first settings span for a real city.
-2. Bound T3 and Visibility for trees with no recorded height, as T30 now is, and plan item 7's field observations with `verdance sample`.
+1. Merge `feature/viz-simplify` and release it together with the `T30_buildings` fix.
+2. Run the October studies again with `verdance run-all`.
+3. Bound T3 and Visibility for trees with no recorded height, as T30 now is, and collect field observations with `verdance sample`.

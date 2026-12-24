@@ -63,7 +63,7 @@ def test_dggs_layer_discovered(tmp_path):
     ("meets_3_30_300", "boolean", None, "high"),
     ("pct_meets_300", "percent", None, "high"),
     ("visible_trees_50m", "count", 3, "high"),
-    ("NDVI", "value", None, None),
+    ("NDVI", "index", None, "high"),
 ])
 def test_describe(name, kind, threshold, better):
     m = describe(name)

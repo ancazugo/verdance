@@ -43,6 +43,11 @@ class TileStore:
     def __init__(self, path, meta: dict, cache_size: int = 4096):
         self._con = connect(path, read_only=True)
         self.meta = meta
+        self.raster = None
+        if satellite := meta.get("satellite"):
+            from .raster_tiles import RasterTiles
+
+            self.raster = RasterTiles(satellite["path"])
         self._cache: OrderedDict = OrderedDict()
         self._cache_size = cache_size
         self._lock = threading.Lock()
@@ -135,6 +140,8 @@ class TileStore:
         return None if row is None else row[0]
 
     def close(self) -> None:
-        """Close the underlying DuckDB connection."""
+        """Close the underlying DuckDB connection and the satellite raster."""
+        if self.raster is not None:
+            self.raster.close()
         with self._lock:
             self._con.close()

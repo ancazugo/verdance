@@ -243,6 +243,7 @@ def load_config(path: str | Path) -> VerdanceConfig:
         park_min_area_ha=_parse_park_min_area(raw.get("park_min_area_ha")),
         dggs=dggs,
         dggs_resolution=dggs_resolution,
+        grids=_parse_grids(raw),
         tile_system=TileSystemConfig(
             enabled=tile_raw.get("enabled", False),
             tile_name_pattern=tile_raw.get("tile_name_pattern"),
@@ -452,6 +453,20 @@ def _parse_dggs(raw: dict) -> tuple[str | None, int | None]:
     if not (_is_int(dggs_resolution) and lo <= dggs_resolution <= hi):
         raise ValueError(f"dggs_resolution for {dggs} must be an integer between {lo} and {hi}, got {dggs_resolution!r}")
     return dggs, dggs_resolution
+
+
+def _parse_grids(raw: dict) -> list[str]:
+    """The grids of a full run: h3_8 and h3_9 unless the config says otherwise."""
+    from ..dggs import parse_grid
+
+    if "grids" not in raw:
+        return ["h3_8", "h3_9"]
+    grids = raw["grids"] or []
+    if not isinstance(grids, list):
+        raise ValueError(f"grids must be a list such as [h3_8, h3_9], got {grids!r}")
+    for name in grids:
+        parse_grid(name)
+    return grids
 
 
 def _validate_osm_sources(data_raw: dict, columns_raw: dict) -> None:

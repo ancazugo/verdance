@@ -6,6 +6,7 @@ Requires gee_project and gee_boundaries_asset in config.
 import calendar
 import re
 import time
+from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 from loguru import logger
 from pathlib import Path
@@ -383,6 +384,42 @@ def calculate_median_index(
     )
 
 
+def over_memory_limit(exc: Exception) -> bool:
+    """Whether Earth Engine refused a request for the memory it needs, which a smaller request may not."""
+    return "memory limit exceeded" in str(exc).lower()
+
+
+def reduce_units(measure: Callable[[list | None], list[dict]], list_units: Callable[[], list]) -> list[dict]:
+    """Every unit's reduced values, in as few Earth Engine requests as its memory limit allows.
+
+    `measure(units)` returns one property dict per unit, for all units when
+    given None. A request over the memory limit is repeated in halves; each
+    unit is reduced on its own either way, so the values do not depend on how
+    they were grouped. `list_units` is only called when a split is needed.
+    """
+    try:
+        return measure(None)
+    except Exception as exc:
+        if not over_memory_limit(exc):
+            raise
+    logger.info("Spectral: too much for one Earth Engine request, measuring in smaller groups")
+    rows: list[dict] = []
+    too_large = [list_units()]
+    while too_large:
+        units = too_large.pop()
+        middle = (len(units) + 1) // 2
+        for part in (units[:middle], units[middle:]):
+            if not part:
+                continue
+            try:
+                rows += measure(part)
+            except Exception as exc:
+                if not over_memory_limit(exc) or len(part) == 1:
+                    raise
+                too_large.append(part)
+    return rows
+
+
 def process_geo_code(
     geo_code: str,
     geo_level: str,
@@ -447,15 +484,17 @@ def process_geo_code(
             geom = filt_fc.filter(ee.Filter.eq(sub_geo_level, sub_code)).union().geometry()
             return ee.Feature(geom).set(sub_geo_level, sub_code)
 
-        sub_boundaries_fc = ee.FeatureCollection(sub_values.map(dissolve_by_code))
-        reduced = calculate_median_index(imagery_ic, sub_boundaries_fc)
-        if hasattr(reduced, "select"):
-            reduced = reduced.select(
-                [sub_geo_level, *spectral_indexes, OBSERVATIONS_COLUMN],
-                retainGeometry=False,
-            )
-        results = reduced.getInfo()["features"]
-        geo_spectral_df = pd.DataFrame([f["properties"] for f in results])
+        def measure(units: list | None) -> list[dict]:
+            codes = sub_values if units is None else ee.List(units)
+            reduced = calculate_median_index(imagery_ic, ee.FeatureCollection(codes.map(dissolve_by_code)))
+            if hasattr(reduced, "select"):
+                reduced = reduced.select(
+                    [sub_geo_level, *spectral_indexes, OBSERVATIONS_COLUMN],
+                    retainGeometry=False,
+                )
+            return [f["properties"] for f in reduced.getInfo()["features"]]
+
+        geo_spectral_df = pd.DataFrame(reduce_units(measure, lambda: sub_values.getInfo()))
         missing_idx = [idx for idx in spectral_indexes if idx not in geo_spectral_df.columns]
         if missing_idx:
             counts = (

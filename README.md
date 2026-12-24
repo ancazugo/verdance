@@ -73,19 +73,16 @@ output:
   base_dir: /path/to/output
 ```
 
-Then run the modules one at a time, `Merge` last, and open the map:
+Then run every step and open the map:
 
 ```bash
 verdance validate -c mycity.yaml                      # check the config, and which modules it can run
-verdance run -c mycity.yaml -p Trees                  # segment tree crowns from the CHM
-verdance run -c mycity.yaml -p T3 --buffer 50         # trees within 50 m of each building
-verdance run -c mycity.yaml -p T30                    # canopy cover per ward
-verdance run -c mycity.yaml -p T300                   # distance to the nearest park
-verdance run -c mycity.yaml -p Tree_count
-verdance run -c mycity.yaml -p Merge --t3_buffers 50  # the rule per building and per unit
+verdance run-all -c mycity.yaml                       # every step, per ward and per H3 cell; safe to re-run
 verdance assess -c mycity.yaml                        # how far the open settings move the answer
 verdance viz -c mycity.yaml                           # interactive map at localhost:8765
 ```
+
+`verdance run -c mycity.yaml -p T3 --buffer 50` runs one module on its own; `Merge` goes last.
 
 The results are `database/T3_30_300_buildings.parquet` (one row per building, with `meets_3`, `meets_30`, `meets_300` and `meets_3_30_300`, each beside the status of the module that produced it) and `database/T3_30_300_spectral.parquet` (one row per unit, with the share of buildings meeting each criterion and the counts that share is over).
 

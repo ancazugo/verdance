@@ -200,6 +200,29 @@ def _coerce_null_columns(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     return gdf
 
 
+def cache_differences(cfg: VerdanceConfig, db_dir: Path) -> list[str]:
+    """What stops the parquet cache in `db_dir` being used with this config; empty when nothing does.
+
+    A cache with no provenance record cannot be compared, so it has none.
+    """
+    recorded = prov.read_provenance(db_dir)
+    if recorded is None:
+        return []
+    # The format version is judged apart from the inputs: an adopted cache
+    # leaves it unset precisely because it is unknown, and reading that as an
+    # input change would refuse every cache this check had previously adopted.
+    version = recorded.get("cache_version")
+    differences = prov.describe_differences(
+        recorded, prov.input_provenance(cfg), ignore=prov.NON_BLOCKING_FIELDS | {"cache_version"}
+    )
+    if version is not None and version != prov.CACHE_VERSION:
+        differences.append(
+            f"cache_version: {version} -> {prov.CACHE_VERSION} (this cache predates the current format; "
+            "its building identifiers are not normalised, so its joins rely on Spark's implicit coercion)"
+        )
+    return differences
+
+
 def check_input_cache(cfg: VerdanceConfig, db_dir: Path, rebuild: bool = False) -> str:
     """Compare the parquet cache in `db_dir` with what the current config would build.
 
@@ -243,21 +266,10 @@ def check_input_cache(cfg: VerdanceConfig, db_dir: Path, rebuild: bool = False) 
                                        "stamped": "existing cache adopted; contents not verified"})
         return prov.UNVERIFIED
 
-    # The format version is judged apart from the inputs: an adopted cache
-    # leaves it unset precisely because it is unknown, and reading that as an
-    # input change would refuse every cache this check had previously adopted.
-    version = recorded.get("cache_version")
-    differences = prov.describe_differences(
-        recorded, current, ignore=prov.NON_BLOCKING_FIELDS | {"cache_version"}
-    )
-    if version is not None and version != prov.CACHE_VERSION:
-        differences.append(
-            f"cache_version: {version} -> {prov.CACHE_VERSION} (this cache predates the current format; "
-            "its building identifiers are not normalised, so its joins rely on Spark's implicit coercion)"
-        )
-    if differences:
+    if differences := cache_differences(cfg, db_dir):
         raise prov.IncompatibleCacheError(db_dir, differences)
 
+    version = recorded.get("cache_version")
     if version is None:
         # Inputs match, but the cache was adopted rather than built here: the
         # stamp says only "these were the inputs when we first saw it".
@@ -783,7 +795,7 @@ def build_buildings_overlay(db_dir: Path, cfg: VerdanceConfig) -> None:
 
 # Modules whose outputs are keyed by the sub-geo unit; in DGGS mode they are
 # written under grid-suffixed names so grid and census-unit results coexist
-UNIT_LEVEL_OUTPUTS = ("T30", "Tree_count", "T3_30_300_spectral", "T3_30_300_buildings", "merge_outcome")
+UNIT_LEVEL_OUTPUTS = ("T30", "Tree_count", "Spectral", "T3_30_300_spectral", "T3_30_300_buildings", "merge_outcome")
 
 
 def unit_output_name(name: str, dggs: str | None = None, dggs_resolution: int | None = None) -> str:
