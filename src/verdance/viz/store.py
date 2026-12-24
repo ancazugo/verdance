@@ -19,9 +19,9 @@ import duckdb
 from loguru import logger
 
 from .catalog import BUILDING_KEY, CRITERIA_MET, RULE_FLAGS, T3_METRICS, Catalog, Source, UnitLayer, describe
-from .explain import SATELLITE, explain, explain_study_canopy, is_bookkeeping, metric_basis, metric_group
+from .explain import SATELLITE, is_bookkeeping, metric_basis, metric_group
 
-STORE_VERSION = 13  # 13: explanations, groups and the satellite layer; 12: scoped/normalised zero-fill, park function filter, tree layer/CRS/units; 11: unit key & observed_area canopy
+STORE_VERSION = 14  # 14: facts only, worded when the page asks; 13: explanations, groups and the satellite layer; 12: scoped/normalised zero-fill, park function filter, tree layer/CRS/units; 11: unit key & observed_area canopy
 # building columns holding a census unit's name, e.g. "name:ADM3_code"
 NAME_PREFIX = "name:"
 N_CLASSES = 7
@@ -545,7 +545,7 @@ def _load_satellite(con: duckdb.DuckDBPyConnection, path: Path) -> list[str]:
 
 
 def _satellite_meta(catalog: Catalog, bands: list[str]) -> dict:
-    """The satellite layer as the page reads it, explained with the raster's own dates and settings."""
+    """The satellite layer's facts, with the dates and settings of the raster itself."""
     import rasterio
     from rasterio.warp import transform_bounds
 
@@ -558,7 +558,8 @@ def _satellite_meta(catalog: Catalog, bands: list[str]) -> dict:
     return {
         "path": str(catalog.satellite),
         "bounds": list(bounds),
-        "metrics": [_metric_meta(b, "Spectral", catalog, SATELLITE, bands, spectral) for b in bands],
+        "spectral": spectral,
+        "metrics": [_metric_meta(b, "Spectral", catalog, SATELLITE, bands) for b in bands],
     }
 
 
@@ -654,10 +655,7 @@ def _study_canopy(con: duckdb.DuckDBPyConnection, catalog: Catalog) -> dict | No
                 WHERE cc IS NOT NULL AND isfinite(CAST(cc AS DOUBLE)) AND w > 0 AND isfinite(CAST(w AS DOUBLE))
             """).fetchone()
             if row[0] is not None and math.isfinite(row[0]):
-                return {
-                    "value": float(row[0]), "units": row[1], "layer": layer.label, "label": "Canopy cover",
-                    "explain": explain_study_canopy(row[1], layer.label),
-                }
+                return {"value": float(row[0]), "units": row[1], "layer": layer.name}
     return None
 
 
@@ -691,7 +689,7 @@ def build_store(catalog: Catalog, path: Path, include_trees: bool = True) -> Non
     try:
         logger.info("viz: loading buildings and building metrics")
         building_metrics = _build_buildings(con, catalog)
-        layers = {"buildings": {"label": "Buildings", "table": "buildings", "metrics": building_metrics}}
+        layers = {"buildings": {"label": None, "table": "buildings", "metrics": building_metrics}}
         for layer in catalog.unit_layers:
             logger.info(f"viz: loading unit layer {layer.name}")
             metrics = _build_units(con, catalog, layer, building_metrics)
@@ -732,6 +730,8 @@ def build_store(catalog: Catalog, path: Path, include_trees: bool = True) -> Non
         meta = {
             "fingerprint": fingerprint(catalog, include_trees),
             "study_area_name": catalog.study_area_name,
+            "t3_metric": catalog.t3_metric,
+            "spectral": catalog.spectral,
             "bounds": _lonlat_bounds(con),
             "layers": {
                 name: info | {"metrics": [_metric_meta(m, module_of[name].get(m, ""), catalog, name, info["metrics"]) for m in info["metrics"]]}
@@ -755,16 +755,13 @@ def build_store(catalog: Catalog, path: Path, include_trees: bool = True) -> Non
     tmp.with_suffix(".duckdb.wal").unlink(missing_ok=True)
 
 
-def _metric_meta(
-    metric: str, module: str, catalog: Catalog, layer: str, layer_metrics: list[str], spectral: dict | None = None
-) -> dict:
-    """What the page needs to list, colour and explain one metric of one layer."""
+def _metric_meta(metric: str, module: str, catalog: Catalog, layer: str, layer_metrics: list[str]) -> dict:
+    """The facts the page needs to list and colour one metric of one layer; `explain.present` adds the words."""
     basis = metric_basis(metric, layer)
-    meta = asdict(describe(metric, module, catalog.t3_metric)) | {
+    meta = asdict(describe(metric, module)) | {
         "basis": basis,
         "group": metric_group(metric, basis),
         "hidden": is_bookkeeping(metric, catalog.t3_metric),
-        "explain": explain(metric, module, basis, spectral or catalog.spectral, catalog.t3_metric),
     }
     if layer == "buildings" and catalog.rule_gradients.get(metric) in layer_metrics:
         meta["gradient"] = catalog.rule_gradients[metric]

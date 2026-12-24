@@ -6,6 +6,7 @@ Nothing leaves the machine: requests to other hosts get an empty picture.
 """
 
 import base64
+import re
 import threading
 from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ sync_api = pytest.importorskip("playwright.sync_api")
 from verdance.viz.catalog import build_catalog
 from verdance.viz.server import make_handler
 from verdance.viz.store import connect, ensure_store, read_meta
+from verdance.viz.texts import LANGUAGES, texts
 from verdance.viz.tiles import TileStore
 from viz_fixtures import make_config, make_outputs, make_satellite, make_trees
 
@@ -68,7 +70,7 @@ def browser():
 
 
 def _open(browser, url, **options):
-    context = browser.new_context(**{"viewport": {"width": 1440, "height": 900}, **options})
+    context = browser.new_context(**{"viewport": {"width": 1440, "height": 900}, "locale": "en-GB", **options})
     page = context.new_page()
     page.set_default_timeout(10_000)
     page.problems, page.asked = [], []
@@ -77,7 +79,7 @@ def _open(browser, url, **options):
     page.on("request", lambda r: page.asked.append(r.url))
 
     def local_only(route):
-        if route.request.url.startswith(url):
+        if route.request.url.startswith(url.split("?")[0]):
             route.continue_()
         else:
             route.fulfill(status=200, body=PIXEL, content_type="image/png")
@@ -260,7 +262,7 @@ def test_changing_level_keeps_the_metric_if_the_new_level_has_it(page):
 def test_satellite_palette_change_requests_new_colours(page):
     _show(page, "Satellite")
     asked = [u for u in page.asked if "/raster/NDVI/" in u]
-    assert asked and "pixels" in page.locator("#panel .legend").inner_text()
+    assert asked and "10 m squares" in page.locator("#panel .legend").inner_text()
     page.locator("#panel summary", has_text="Colours and classes").click()
     with page.expect_response(lambda r: "/raster/NDVI/" in r.url and "440154" in r.url) as r:
         page.get_by_label("Palette").select_option("Viridis")
@@ -271,7 +273,7 @@ def test_satellite_palette_change_requests_new_colours(page):
 def test_every_classification_draws_satellite_tiles(page, method):
     _show(page, "Satellite")
     page.locator("#panel summary", has_text="Colours and classes").click()
-    page.get_by_label("Classification").select_option(method)
+    page.get_by_label("How values are split into classes").select_option(method)
     page.wait_for_timeout(300)
     _settle(page)
     assert page.problems == []
@@ -290,7 +292,7 @@ def test_clicking_a_satellite_pixel_shows_its_values(page):
 def test_without_a_raster_satellite_is_disabled_and_says_why(browser, site_without_raster):
     page = _open(browser, site_without_raster.url)
     assert page.get_by_role("button", name="Satellite", exact=True).is_disabled()
-    assert page.get_by_text("Run Spectral to add satellite maps").is_visible()
+    assert page.get_by_text("This study has no satellite maps yet").is_visible()
     assert page.problems == []
     page.context.close()
 
@@ -333,5 +335,100 @@ def test_no_console_errors_while_switching_everything(page):
     page.locator("#outlines input").first.check()
     page.select_option("#basemap", "paper")
     _show(page, "Buildings")
+    # the new basemap brings the layers back with it, a moment after the old map says it is ready
+    page.wait_for_function("map.getLayer('gp-buildings') && map.getLayoutProperty('gp-buildings', 'visibility') !== 'none'")
     assert _coloured(page) == ["Buildings"]
     assert page.problems == []
+
+
+ENGLISH_ONLY = re.compile(r"\b(the|of|with|buildings?|areas|trees?|meets?|parks?|within|from|no data|colours?)\b", re.I)
+
+
+def _every_view(page, t):
+    """Walk through the dashboard, stopping with each list, pop-up and explanation open."""
+    page.locator("#map-layers summary").click()
+    page.check("#show-parks")
+    page.check("#show-trees")
+    for what, layers in (("ui.buildings", ["gp-buildings", "gp-parks", "gp-trees"]), ("ui.areas", ["gp-units-fill"]), ("ui.satellite", [])):
+        _show(page, t(what))
+        page.locator("#panel summary").click() if what == "ui.buildings" else None
+        _open_picker(page)
+        yield what, "list"
+        page.keyboard.press("Escape")
+        for layer in layers or ["pixel"]:
+            page.evaluate("""l => l === "pixel" ? showPixel({lng: -0.126, lat: 51.504})
+                : showDetails(map.queryRenderedFeatures({layers: [l]})[0])""", layer)
+            page.locator("#details table").first.wait_for()
+            if page.locator("#details details summary").count():
+                page.locator("#details details summary").click()
+            if page.locator("#details .explained").count():
+                page.locator("#details .explained").first.hover()
+                _tip(page).wait_for()
+            yield what, layer
+            page.mouse.move(5, 5)
+            page.locator("#details-close").click()
+
+
+@pytest.mark.parametrize("width", [1440, 390])
+@pytest.mark.parametrize("language", [x for x in LANGUAGES if x != "en"])
+def test_every_view_is_in_the_chosen_language_and_fits(browser, site, language, width):
+    page = _open(browser, f"{site.url}?lang={language}", viewport={"width": width, "height": 900})
+    t = texts(language)
+    assert page.evaluate("document.documentElement.lang") == language
+    for view in _every_view(page, t):
+        shown = page.evaluate("""() => {
+            const own = [...document.querySelectorAll('body *:not(script):not(option):not(.maplibregl-ctrl-attrib *)')].filter(e => e.offsetParent || e.closest('#tip:not([hidden])'));
+            const words = own.flatMap(e => [...e.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent).concat(e.title || [], e.getAttribute('aria-label') || []));
+            const clipped = [...document.querySelectorAll('button, .label, .bars > span, .rule-head > span, .picker-option, #details td, .legend-foot span, dt, summary')]
+              .filter(e => e.offsetParent && e.scrollWidth > e.clientWidth + 1 && getComputedStyle(e).display !== 'inline').map(e => e.textContent);
+            const wide = ['#sidebar', '#summary', '#details'].filter(s => { const e = document.querySelector(s); return e.offsetParent && e.scrollWidth > e.clientWidth + 1; });
+            return { words, clipped, wide };
+        }""")
+        left = [w for w in shown["words"] if ENGLISH_ONLY.search(w) and "Big Park" not in w]
+        assert not left, (view, left)
+        assert not shown["clipped"] and not shown["wide"], (view, shown["clipped"], shown["wide"])
+    assert page.problems == []
+    page.context.close()
+
+
+def test_the_browsers_language_is_used_and_another_can_be_chosen(browser, site):
+    page = _open(browser, site.url, locale="pt-BR")
+    assert page.locator("#language").input_value() == "pt"
+    _show(page, "Edifícios")
+    page.locator("#map-layers summary").click()
+    page.select_option("#basemap", "paper")
+    place = page.evaluate("map.jumpTo({center: [-0.12, 51.503], zoom: 15}), location.hash")
+    with page.expect_navigation():
+        page.select_option("#language", "it")
+    _settle(page)
+    assert page.locator("#show button[aria-pressed=true]").inner_text() == "Edifici"
+    assert page.locator("#basemap").input_value() == "paper" and page.evaluate("location.hash") == place
+    page.goto(site.url)
+    _settle(page)
+    assert page.locator("#language").input_value() == "it"  # remembered
+    page.context.close()
+
+
+def test_a_link_can_name_the_language_without_changing_the_readers_choice(browser, site):
+    page = _open(browser, site.url)
+    with page.expect_navigation():
+        page.select_option("#language", "fr")
+    page.goto(f"{site.url}?lang=es")
+    _settle(page)
+    assert page.locator("#language").input_value() == "es"
+    with page.expect_navigation():
+        page.select_option("#language", "it")
+    assert "lang=" not in page.url
+    page.context.close()
+
+
+@pytest.mark.parametrize("locale, language, number, share", [
+    ("en-GB", "en", "12,345.6", "41.0%"), ("es-CO", "es", "12.345,6", "41,0%"), ("es-MX", "es", "12,345.6", "41.0%"), ("fr-FR", "fr", "12\u202f345,6", "41,0\u00a0%"),
+    ("de-DE", "en", "12,345.6", "41.0%"), ("pt-BR", "pt", "12.345,6", "41,0%"), ("it-IT", "it", "12.345,6", "41,0%"),
+])
+def test_numbers_are_written_as_the_reader_writes_them(browser, site, locale, language, number, share):
+    page = _open(browser, site.url, locale=locale)
+    assert page.locator("#language").input_value() == language
+    assert page.evaluate("fixed(12345.6, 1)") == number
+    assert page.evaluate("percent(41)") == share
+    page.context.close()

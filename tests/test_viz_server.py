@@ -73,3 +73,21 @@ def test_not_found(server, path):
     with pytest.raises(urllib.error.HTTPError) as e:
         _get(server + path)
     assert e.value.code == 404
+
+
+def test_the_catalogue_comes_in_the_first_language_there_is(server):
+    def catalog(query):
+        return json.loads(_get(server + "/api/catalog" + query)[2])
+
+    plain, spanish = catalog(""), catalog("?lang=nl,es-CO,en")
+    assert (plain["language"], spanish["language"]) == ("en", "es")
+    assert list(spanish["languages"]) == ["en", "es", "fr", "it", "pt"]
+    assert spanish["layers"]["buildings"]["label"] == spanish["texts"]["ui.buildings"] == "Edificios"
+    assert spanish["groups"][0] == "La regla" and len(spanish["groups"]) == len(plain["groups"])
+    assert spanish["summary"]["canopy_cover"]["label"] == "Cobertura arbórea"
+
+    def facts(cat):
+        return [{k: v for k, v in m.items() if k not in ("label", "group", "explain")} for m in cat["layers"]["DIST"]["metrics"]]
+
+    assert facts(plain) == facts(spanish)
+    assert plain["study_area_name"] == spanish["study_area_name"] == "Testville"

@@ -5,8 +5,9 @@ import pytest
 pytest.importorskip("duckdb")
 
 from verdance.viz.catalog import build_catalog, describe
-from verdance.viz.explain import GROUPS, explain, explain_study_canopy, is_bookkeeping, metric_basis, metric_group
+from verdance.viz.explain import GROUPS, explain, explain_study_canopy, is_bookkeeping, metric_basis, metric_group, present
 from verdance.viz.store import connect, ensure_store, read_meta
+from verdance.viz.texts import texts
 from viz_fixtures import make_config, make_outputs
 
 KEYS = ("what", "how", "source", "read")
@@ -31,16 +32,16 @@ def test_basis_of_buildings_and_pixels():
 
 
 def test_groups_name_how_the_number_came_about():
-    assert metric_group("canopy_cover", "area") == "Measured across the area"
-    assert metric_group("tree_count_50m", "building_mean") == "Average of its buildings"
-    assert metric_group("pct_meets_3", "building_share") == "Share of its buildings"
-    assert metric_group("meets_3_30_300", "building") == "The rule"
-    assert metric_group("criteria_met", "building") == "The rule"
-    assert metric_group("tree_count_50m", "building") == "3 · Trees"
-    assert metric_group("visible_trees_50m", "building") == "3 · Trees"
-    assert metric_group("building_canopy_cover_100m", "building") == "30 · Canopy"
-    assert metric_group("distance_euclidean", "building") == "300 · Parks"
-    assert metric_group("building_height", "building") == "The building"
+    assert metric_group("canopy_cover", "area") == "area"
+    assert metric_group("tree_count_50m", "building_mean") == "building_mean"
+    assert metric_group("pct_meets_3", "building_share") == "building_share"
+    assert metric_group("meets_3_30_300", "building") == "rule"
+    assert metric_group("criteria_met", "building") == "rule"
+    assert metric_group("tree_count_50m", "building") == "trees"
+    assert metric_group("visible_trees_50m", "building") == "trees"
+    assert metric_group("building_canopy_cover_100m", "building") == "canopy"
+    assert metric_group("distance_euclidean", "building") == "parks"
+    assert metric_group("building_height", "building") == "building"
 
 
 def test_bookkeeping_is_hidden_and_results_are_not():
@@ -72,7 +73,7 @@ def test_the_view_share_is_not_described_as_an_average_of_buildings_in_merge():
 
 def test_satellite_explanation_names_the_runs_dates_and_composite():
     e = explain("NDVI", "Spectral", "pixel", {"windows": [["2024-01-01", "2024-12-31"]], "composite": "max"})
-    assert "2024-01-01" in e["how"] and "highest" in e["how"]
+    assert "1 January 2024 to 31 December 2024" in e["how"] and "highest" in e["how"]
     assert "greenest" in e["read"]
     median = explain("NDVI", "Spectral", "pixel", {"windows": [["2024-01-01", "2024-12-31"]], "composite": "median"})
     assert "highest" not in median["how"] and "greenest" not in median["read"]
@@ -88,7 +89,7 @@ def test_the_yearly_peak_is_not_read_as_water():
 
 def test_satellite_explanation_without_a_record_claims_no_dates():
     e = explain("NDVI", "Spectral", "area")
-    assert "None" not in " ".join(e.values()) and "20" not in e["how"]
+    assert "None" not in " ".join(e.values()) and "period" not in e["how"]
 
 
 def test_the_rules_three_says_which_trees_were_counted():
@@ -106,11 +107,13 @@ def test_every_metric_in_a_store_is_explained(tmp_path):
     metrics = [m for layer in meta["layers"].values() for m in layer["metrics"]]
     assert metrics
     for m in metrics:
-        assert all(m["explain"][k] for k in KEYS), m["name"]
+        assert not {"label", "explain"} & set(m)  # the store keeps facts, worded when the page asks
+        shown = present(m, meta["spectral"], meta["t3_metric"], texts("en"))
+        assert shown["label"] and all(shown["explain"][k] for k in KEYS), m["name"]
         assert m["group"] and m["basis"] and m["hidden"] in (True, False)
     dist = {m["name"]: m for m in meta["layers"]["DIST"]["metrics"]}
     assert (dist["canopy_cover"]["basis"], dist["tree_count_50m"]["basis"]) == ("area", "building_mean")
-    assert all(m["explain"]["what"] for m in meta["summary"]["medians"])
+    assert meta["summary"]["medians"] and all(m["group"] and "value" in m for m in meta["summary"]["medians"])
 
 
 def test_an_unknown_column_still_gets_an_honest_explanation():
@@ -131,8 +134,8 @@ def test_every_group_has_a_place_in_the_list():
 
 
 def test_the_study_wide_canopy_figure_says_what_it_divides():
-    e = explain_study_canopy(1200, "LSOA")
-    assert "1,200 LSOA" in e["how"] and "total" in e["how"]
+    e = explain_study_canopy("LSOA")
+    assert "LSOA" in e["how"] and "total" in e["how"]
     assert all(e[k] for k in ("what", "how", "source", "read"))
 
 
@@ -145,4 +148,4 @@ def test_the_30_does_not_claim_canopy_around_the_building():
     """By default the rule's 30 is the canopy of the building's area, not of the ground around it."""
     for name, basis in (("meets_30", "building"), ("meets_3_30_300", "building"), ("pct_meets_30", "building_share")):
         what = explain(name, "Rule", basis)["what"]
-        assert "canopy cover around it" not in what and "its area" in what, name
+        assert "canopy cover around it" not in what and "building's area" in what, name

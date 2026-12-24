@@ -50,7 +50,7 @@ def test_dggs_layer_discovered(tmp_path):
     shutil.copy(db / "census_boundaries.parquet", db / "h3_boundaries_res9.parquet")
     cat = build_catalog(make_config(tmp_path))
     h3 = next(u for u in cat.unit_layers if u.name == "h3_9")
-    assert h3.label == "H3 res 9" and h3.overlay is None
+    assert h3.label is None and h3.overlay is None
 
 
 @pytest.mark.parametrize("name, kind, threshold, better", [
@@ -108,7 +108,7 @@ def test_grid_runs_sit_beside_census_runs(tmp_path):
     layers = {u.name: u for u in cat.unit_layers}
     assert list(layers) == ["DIST", "TRACT", "h3_9"]
     grid = layers["h3_9"]
-    assert grid.merged and grid.label == "H3 res 9"
+    assert grid.merged and grid.label is None
     by_module = {s.module: s for s in grid.sources}
     assert by_module["Merge"].path.endswith("T3_30_300_spectral_h3_9.parquet")
     assert by_module["T30"].path.endswith("T30_h3_9/*.csv") and by_module["T30"].columns == {"canopy_cover": "canopy_cover"}
@@ -127,7 +127,7 @@ def test_visibility_and_height_metrics():
     assert describe("visible_trees_50m").threshold == 3
     assert describe("building_height").module == "Heights"
     assert describe("meets_3_visibility").kind == "boolean"
-    assert describe("pct_meets_3_visibility").label == "% of evaluated buildings meeting 3 (trees in view)"
+    assert describe("pct_meets_3_visibility").kind == "percent"
 
 
 def test_rule_gradients_follow_merge_metadata(tmp_path):
@@ -147,12 +147,8 @@ def test_rule_gradients_follow_merge_metadata(tmp_path):
     assert _rule_gradients(tmp_path)["meets_3"] == "tree_count_50m"
 
 
-def test_per_metric_rule_labels():
-    assert describe("meets_3_30_300_visibility").label == "Meets 3-30-300 with 3 = trees in view"
-    assert describe("pct_meets_3_30_300_proximity").label == "% of evaluated buildings meeting 3-30-300 with 3 = trees nearby"
-    assert describe("pct_meets_3_visibility").note and describe("meets_3").note is None
+def test_facts_about_the_rules_two_ways_to_count_the_3():
     m = describe("share_visible_100m")
     assert (m.kind, m.module, m.threshold, m.better) == ("percent", "Visibility", None, "high")
-    assert describe("mean_share_visible_50m").label.startswith("Mean trees within 50 m")
-    assert "pairs" in describe("share_visible_50m", "Merge").note and "pairs" not in m.note
+    assert describe("mean_share_visible_50m").kind == "percent"
     assert describe("criteria_met_visibility").threshold == 3

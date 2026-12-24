@@ -731,8 +731,9 @@ def test_a_run_that_recorded_nothing_claims_nothing(tmp_path):
 
 def test_the_observation_count_is_described_for_a_reader():
     from verdance.viz.catalog import describe
+    from verdance.viz.explain import explain, metric_label
 
     metric = describe(OBSERVATIONS_COLUMN)
-    assert metric.label == "Clear satellite observations"
+    assert metric_label(OBSERVATIONS_COLUMN) == "Clear satellite images"
     assert metric.module == "Spectral"
-    assert "unknown rather than low" in (metric.note or "")
+    assert "values are unknown" in explain(OBSERVATIONS_COLUMN, "Spectral", "area")["read"]

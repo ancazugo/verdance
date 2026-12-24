@@ -1,4 +1,4 @@
-/* The metric list, and the explanation every metric name carries. The text comes from the server. */
+/* The metric list, and the explanation every metric name carries. The words come from the server. */
 "use strict";
 
 /* ---------- explanations ---------- */
@@ -20,7 +20,7 @@ function openTip(anchor, metric, besideOnly = false) {
   const line = (cls, text) => Object.assign(document.createElement("p"), { className: cls, textContent: text });
   const { what, how, source, read } = metric.explain;
   const parts = [line("tip-title", metric.label), line("", what)];
-  for (const [name, text] of [["Measured", how], ["Source", source], ["Reading it", read]]) {
+  for (const [name, text] of [[T("ui.tip.how"), how], [T("ui.tip.source"), source], [T("ui.tip.read"), read]]) {
     if (!text) continue;
     const p = line("tip-part", text);
     p.prepend(Object.assign(document.createElement("b"), { textContent: name }), " ");
@@ -90,7 +90,7 @@ function metricPicker(container, metrics, current, onPick) {
   const offered = metrics.filter(m => !m.hidden);
   const chosen = metrics.find(m => m.name === current);
   const button = Object.assign(document.createElement("button"), { type: "button", className: "picker-button" });
-  button.append(Object.assign(document.createElement("span"), { textContent: chosen ? chosen.label : "No results yet" }));
+  button.append(Object.assign(document.createElement("span"), { textContent: chosen ? chosen.label : T("ui.no_results") }));
   button.setAttribute("aria-haspopup", "listbox");
   button.setAttribute("aria-expanded", "false");
   button.setAttribute("aria-labelledby", "metric-label metric-current");

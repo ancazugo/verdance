@@ -30,8 +30,8 @@ RULE_FLAGS = (
 # per-building number of rule criteria met (0-3), derived in the store from the flags;
 # criteria_met_<metric> counts the "3" of that metric instead of meets_3
 CRITERIA_MET = "criteria_met"
-# how the rule's "3" reads for each metric
-T3_METRIC_LABELS = {"proximity": "trees nearby", "visibility": "trees in view"}
+GRID_NAME = re.compile(rf"({'|'.join(SYSTEM_NAMES)})_(\d+)")
+"""A grid layer's name, such as `h3_9`: the system and its resolution."""
 # columns that are bookkeeping, not metrics — the canopy areas in m² among them:
 # they are what the cover percentage is computed from and what an audit reads,
 # not another thing to map
@@ -45,18 +45,19 @@ _SKIP_COLUMNS = {
 
 @dataclass(frozen=True)
 class Metric:
-    """One mappable column. `better` says which end of the ramp is the good (dark) end."""
+    """One mappable column. `better` says which end of the ramp is the good (dark) end.
+
+    It holds facts only: what a metric is called and how it is explained depends
+    on the reader's language (see `explain`).
+    """
 
     name: str
-    label: str
     module: str
     kind: str  # count, percent, distance, boolean, index, value
     threshold: float | None = None
     better: str | None = None  # "high", "low" or None
     # for a rule flag: the metric it tests, which the map shows as a gradient around the threshold
     gradient: str | None = None
-    # one-line explanation shown under the metric, when the label is not enough
-    note: str | None = None
 
 
 @dataclass
@@ -88,7 +89,7 @@ class UnitLayer:
     """An aggregation geography: a census level or a DGGS grid."""
 
     name: str  # code column, e.g. LSOA21CD or h3_9
-    label: str
+    label: str | None  # from the study's settings; None for a grid, which is named in the reader's language
     boundaries: Path
     overlay: Path | None  # building_id -> code lookup, for building averages
     sources: list[Source] = field(default_factory=list)
@@ -156,148 +157,47 @@ class Catalog:
         return sorted(set(paths))
 
 
-def describe(name: str, module: str = "", t3_metric: str | None = None) -> Metric:
-    """Metric metadata inferred from its column name (rule thresholds, which end is good).
+def describe(name: str, module: str = "") -> Metric:
+    """A metric's facts inferred from its column name (kind, rule threshold, which end is good).
 
-    `mean_<metric>` (a building metric averaged per unit) inherits its metric's
+    `mean_<metric>` (a building metric averaged per area) inherits its metric's
     kind and threshold.
     """
     if name.startswith("mean_"):
-        m = describe(name[len("mean_"):], module, t3_metric)
-        return replace(m, name=name, label="Mean " + m.label[0].lower() + m.label[1:])
-    base = name
-    label = name.replace("_", " ")
-    if base in RULE_FLAGS:
-        return Metric(name, _rule_label(base, t3_metric), module or "Rule", "boolean", better="high",
-                      note=_rule_note(base, t3_metric))
-    if (m := re.fullmatch(rf"pct_({'|'.join(WEIGHT_UNITS)})_(meets_\w+)", base)) and m.group(2) in RULE_FLAGS:
-        unit, flag = m.group(1), m.group(2)
-        criterion = _rule_label(flag, t3_metric).removeprefix("Meets ")
-        return Metric(
-            name, f"% of {unit} meeting {criterion}", module or "Rule", "percent", better="high",
-            note=(
-                f"Weighted by each building's {unit} count, so a block of flats counts for as many as it "
-                f"holds. Over the {unit} of buildings where this criterion is known "
-                f"(`evaluated_{unit}_{flag}`); buildings with no count are in none of it "
-                "(`unweighted_buildings`). " + (_rule_note(flag, t3_metric) or "")
-            ).strip(),
-        )
-    if (m := re.fullmatch(r"pct_(meets_\w+)", base)) and m.group(1) in RULE_FLAGS:
-        criterion = _rule_label(m.group(1), t3_metric).removeprefix("Meets ")
-        # "% of buildings" named the wrong denominator. The mean skips nulls, so
-        # it is the share of buildings where the criterion is *known* — a
-        # district whose T3 run failed reports the rate of the buildings that
-        # survived, not of the district. Saying which is the point of plan
-        # item 1; the counts are published beside it in the unit table.
-        return Metric(name, f"% of evaluated buildings meeting {criterion}", module or "Rule", "percent",
-                      better="high", note=_denominator_note(m.group(1)))
-    if m := re.fullmatch(r"tree_count_(\d+)m", base):
-        return Metric(name, f"Trees within {m.group(1)} m", module or "T3", "count", RULE_MIN_TREES, "high")
-    if base in ("distance_euclidean", "park_distance_euclidean"):
-        return Metric(name, "Park distance, straight line (m)", module or "T300", "distance", RULE_MAX_DISTANCE, "low")
-    if base in ("distance_manhattan", "park_distance_manhattan"):
-        return Metric(name, "Park distance, road network (m)", module or "T300", "distance", RULE_MAX_DISTANCE, "low")
-    if base in ("distance_water", "water_distance"):
-        return Metric(name, "Water distance (m)", module or "T300", "distance", better="low")
-    if base == "canopy_cover":
-        return Metric(name, "Canopy cover (%)", module or "T30", "percent", RULE_MIN_CANOPY, "high")
-    if base == "unit_canopy_cover":
-        return Metric(name, "Canopy cover of the building's unit (%)", module or "Rule", "percent", RULE_MIN_CANOPY, "high")
-    if base == CRITERIA_MET:
-        how = f", 3 = {T3_METRIC_LABELS[t3_metric]}" if t3_metric in T3_METRIC_LABELS else ""
-        return Metric(name, f"3-30-300 criteria met (of 3){how}", module or "Rule", "count", 3, "high")
-    if m := re.fullmatch(rf"{CRITERIA_MET}_({'|'.join(T3_METRICS)})", base):
-        return Metric(name, f"3-30-300 criteria met (of 3), 3 = {T3_METRIC_LABELS[m.group(1)]}", module or "Rule",
-                      "count", 3, "high")
-    if m := re.fullmatch(r"building_canopy_cover_(\d+)m", base):
-        return Metric(name, f"Canopy cover within {m.group(1)} m (%)", module or "T30_buildings", "percent", RULE_MIN_CANOPY, "high")
-    if m := re.fullmatch(r"visible_trees_(\d+)m", base):
-        return Metric(name, f"Trees visible within {m.group(1)} m", module or "Visibility", "count", RULE_MIN_TREES, "high",
-                      note=VISIBILITY_NOTE)
-    if m := re.fullmatch(r"visible_trees_ground_(\d+)m", base):
-        return Metric(name, f"Trees visible from the ground floor within {m.group(1)} m", module or "Visibility",
-                      "count", RULE_MIN_TREES, "high", note="As trees visible, but from ground-floor windows only.")
-    if m := re.fullmatch(r"share_visible_(\d+)m", base):
-        how = ("Over all building-tree pairs in the area." if module == "Merge"
-               else "Buildings with no tree within the buffer have no value.")
-        return Metric(name, f"Trees within {m.group(1)} m that are in view (%)", module or "Visibility", "percent",
-                      better="high", note="Of the trees within the buffer, the share some window sees; the rest are "
-                      f"hidden by buildings, other trees or terrain. {how}")
-    if base == "building_height":
-        return Metric(name, "Building height (m)", module or "Heights", "value",
-                      note="From the heights chain (first source with a valid height); used for Visibility's floors.")
-    if base == "clear_observations":
-        return Metric(
-            name, "Clear satellite observations", module or "Spectral", "count", better="high",
-            note="How many cloud-free and shadow-free observations the unit's spectral indices were measured "
-                 "from, as the median over its pixels. Zero means the unit was never seen clear in the "
-                 "window, so its indices are unknown rather than low. Aggregated to a region as its "
-                 "lowest unit, not its mean.",
-        )
-    if base == "n_buildings":
-        return Metric(name, "Buildings in unit", module or "Other", "count")
-    if base in ("total_trees", "tree_count"):
-        return Metric(name, "Trees in unit", module or "Tree_count", "count", better="high")
-    if base == "NDVI":
-        return Metric(name, "Greenness (NDVI)", module or "Spectral", "index", better="high")
-    if base in ("NDWI", "NDBI"):
-        what = "Open water" if base == "NDWI" else "Built-up ground"
-        return Metric(name, f"{what} ({base})", module or "Spectral", "index")
-    return Metric(name, label, module or "Other", "index" if module == "Spectral" else "value")
-
-
-def _rule_label(flag: str, t3_metric: str | None = None) -> str:
-    """The flag's heading, naming which metric the run's bare `meets_3` followed.
-
-    `meets_3` is whichever of the two the run chose, and the heading used to say
-    only "trees" — so a map of a visibility run and a map of a proximity run
-    carried the same words over different measurements. `t3_metric` comes from
-    Merge's own `verdance_rule` record, so the heading follows the run rather
-    than a guess from which columns happen to be present.
-    """
-    chosen = T3_METRIC_LABELS.get(t3_metric or "", "trees")
-    return {
-        "meets_3": f"Meets 3 ({chosen})",
-        "meets_30": "Meets 30 (canopy)",
-        "meets_300": "Meets 300 (park)",
-        "meets_3_30_300": "Meets 3-30-300" + (f" with 3 = {chosen}" if t3_metric in T3_METRIC_LABELS else ""),
-        **{f"meets_3_{m}": f"Meets 3 ({lbl})" for m, lbl in T3_METRIC_LABELS.items()},
-        **{f"meets_3_30_300_{m}": f"Meets 3-30-300 with 3 = {lbl}" for m, lbl in T3_METRIC_LABELS.items()},
-        # The target's own name lives in the parquet's `verdance_local_target`
-        # record, which a column label cannot carry; what the heading has to say
-        # is that this is not one of the three.
-        "meets_local_target": "Meets the local vegetation target",
-    }[flag]
-
-
-VISIBILITY_NOTE = (
-    "Trees within the buffer whose crown is in a clear line of sight from a window on some floor; "
-    "buildings, other trees and terrain block the view."
-)
-
-
-def _denominator_note(flag: str) -> str:
-    """A rule note with the denominator spelled out, for the percentage metrics."""
-    base = (
-        "Over buildings where this criterion is known, not all eligible buildings. "
-        f"`evaluated_{flag}` is the denominator; `unknown_{flag}` counts the rest."
-    )
-    extra = _rule_note(flag)
-    return f"{base} {extra}" if extra else base
-
-
-def _rule_note(flag: str, t3_metric: str | None = None) -> str | None:
-    if flag == "meets_local_target":
-        return ("A target the study's own city adopted, not part of the 3-30-300 rule and not counted in "
-                "it. What it measures, its threshold and who adopted it are in the table's "
-                "`verdance_local_target` record.")
-    if flag in ("meets_3", "meets_3_30_300") and t3_metric in T3_METRIC_LABELS:
-        return _rule_note(f"{flag}_{t3_metric}")
-    if flag.endswith("_visibility"):
-        return "The rule's 3 counted as trees in view from some window (Visibility), not trees nearby."
-    if flag.endswith("_proximity"):
-        return "The rule's 3 counted as trees within the buffer (T3), whether in view or not."
-    return None
+        return replace(describe(name[len("mean_"):], module), name=name)
+    if name in RULE_FLAGS:
+        return Metric(name, module or "Rule", "boolean", better="high")
+    if re.fullmatch(rf"pct_(({'|'.join(WEIGHT_UNITS)})_)?({'|'.join(RULE_FLAGS)})", name):
+        return Metric(name, module or "Rule", "percent", better="high")
+    if re.fullmatch(rf"{CRITERIA_MET}(_({'|'.join(T3_METRICS)}))?", name):
+        return Metric(name, module or "Rule", "count", 3, "high")
+    if re.fullmatch(r"tree_count_\d+m", name):
+        return Metric(name, module or "T3", "count", RULE_MIN_TREES, "high")
+    if re.fullmatch(r"visible_trees(_ground)?_\d+m", name):
+        return Metric(name, module or "Visibility", "count", RULE_MIN_TREES, "high")
+    if re.fullmatch(r"share_visible_\d+m", name):
+        return Metric(name, module or "Visibility", "percent", better="high")
+    if name == "canopy_cover":
+        return Metric(name, module or "T30", "percent", RULE_MIN_CANOPY, "high")
+    if name == "unit_canopy_cover":
+        return Metric(name, module or "Rule", "percent", RULE_MIN_CANOPY, "high")
+    if re.fullmatch(r"building_canopy_cover_\d+m", name):
+        return Metric(name, module or "T30_buildings", "percent", RULE_MIN_CANOPY, "high")
+    if name in ("distance_euclidean", "park_distance_euclidean", "distance_manhattan", "park_distance_manhattan"):
+        return Metric(name, module or "T300", "distance", RULE_MAX_DISTANCE, "low")
+    if name in ("distance_water", "water_distance"):
+        return Metric(name, module or "T300", "distance", better="low")
+    if name == "building_height":
+        return Metric(name, module or "Heights", "value")
+    if name == "clear_observations":
+        return Metric(name, module or "Spectral", "count", better="high")
+    if name == "n_buildings":
+        return Metric(name, module or "Other", "count")
+    if name in ("total_trees", "tree_count"):
+        return Metric(name, module or "Tree_count", "count", better="high")
+    if name in ("NDVI", "NDWI", "NDBI"):
+        return Metric(name, module or "Spectral", "index", better="high" if name == "NDVI" else None)
+    return Metric(name, module or "Other", "index" if module == "Spectral" else "value")
 
 
 def _expand(path: str) -> list[Path]:
@@ -523,7 +423,7 @@ def _unit_layers(cfg: VerdanceConfig, db: Path, unit_sources: list[Source]) -> l
         system, res = m.group(1), int(m.group(2))
         grid_overlay = db / f"{system}_buildings_overlay_res{res}.parquet"
         layers.append(UnitLayer(
-            f"{system}_{res}", f"{system.upper()} res {res}", path, grid_overlay if grid_overlay.exists() else None,
+            f"{system}_{res}", None, path, grid_overlay if grid_overlay.exists() else None,
         ))
 
     by_name = {u.name: u for u in layers}
