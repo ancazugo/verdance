@@ -91,7 +91,8 @@ def _open(browser, url, **options):
 
 
 def _settle(page):
-    page.wait_for_function("typeof map !== 'undefined' && map && map.loaded() && map.areTilesLoaded()")
+    # until the page's script has run, `map` is the element with that id
+    page.wait_for_function("typeof map !== 'undefined' && map && typeof map.loaded === 'function' && map.loaded() && map.areTilesLoaded()")
 
 
 @pytest.fixture
@@ -362,7 +363,10 @@ def _every_view(page, t):
             if page.locator("#details details summary").count():
                 page.locator("#details details summary").click()
             if page.locator("#details .explained").count():
-                page.locator("#details .explained").first.hover()
+                row = page.locator("#details .explained").first
+                row.scroll_into_view_if_needed()  # scrolling closes an explanation, so let it finish
+                page.evaluate("new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+                row.hover()
                 _tip(page).wait_for()
             yield what, layer
             page.mouse.move(5, 5)
