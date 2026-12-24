@@ -115,3 +115,5 @@
 - 2026-12-24 · Dashboard texts are JSON files, one per language, put together on the server · Alternatives: gettext; translating in the browser · Reason: the server already decides what to say about a metric, a translator can edit the file, and nothing has to be compiled or rebuilt.
 - 2026-12-24 · Counts are written "Buildings: 12" and texts are whole sentences · Alternatives: plural rules per language · Reason: correct in all five languages without any grammar in the code.
 - 2026-12-24 · A dashboard link with `?lang=` does not change the language the reader chose · Alternatives: remember it · Reason: opening someone else's link should not change your own dashboard.
+- 2026-12-24 · Every ColorBrewer palette is offered for every metric, qualitative ones with a note that they have no order · Alternatives: only palettes that suit the metric · Reason: the user asked for all of them; the defaults still suit the metric.
+- 2026-12-24 · The opacity slider sets one opacity at every zoom; areas start at 70% · Alternatives: keep fading areas from 80% to 55% on zooming in and scale that · Reason: the number on the slider is then what is on the map.
