@@ -69,8 +69,10 @@ def browser():
         b.close()
 
 
-def _open(browser, url, **options):
+def _open(browser, url, script=None, **options):
     context = browser.new_context(**{"viewport": {"width": 1440, "height": 900}, "locale": "en-GB", **options})
+    if script:
+        context.add_init_script(script)
     page = context.new_page()
     page.set_default_timeout(10_000)
     page.problems, page.asked = [], []
@@ -423,6 +425,24 @@ def test_a_link_can_name_the_language_without_changing_the_readers_choice(browse
     with page.expect_navigation():
         page.select_option("#language", "it")
     assert "lang=" not in page.url
+    page.context.close()
+
+
+def test_the_language_can_be_changed_when_the_browser_remembers_nothing(browser, site):
+    blocked = "Object.defineProperty(window, 'localStorage', { get() { throw new Error('blocked'); } })"
+    page = _open(browser, site.url, script=blocked)
+    for code in ("es", "it"):  # the second choice replaces the first in the address
+        with page.expect_navigation():
+            page.select_option("#language", code)
+        _settle(page)
+        assert page.locator("#language").input_value() == code
+    page.context.close()
+
+
+def test_a_bar_says_how_many_buildings_meet_that_part(browser, site):
+    page = _open(browser, site.url)
+    title = page.locator("#summary .bar").first.get_attribute("title")
+    assert re.fullmatch(r"Meet it: \d+ of the \d+ buildings with a result", title), title
     page.context.close()
 
 

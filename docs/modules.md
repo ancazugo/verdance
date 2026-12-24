@@ -528,7 +528,7 @@ Merge reads each module's per-region CSVs, and leaves out those of a region whos
 
 ### Counts and denominators
 
-A percentage does not say what it is over, and this one is not over what a reader assumes. `pct_meets_3` is the share of buildings meeting a part of the rule **among those where it is known** — a district whose T3 run failed on half its buildings reports the rate of the half that survived. That is the right denominator (a run that crashed should not drag a district's score down as though it had been measured and failed) but reading it as "% of buildings in the district" overstates how much of the district was looked at, and two runs over the same city can report the same 40% with a thousand buildings behind it and with twelve.
+A percentage does not say what it is over, and this one is not over what a reader assumes. `pct_meets_3` is the share of buildings meeting the 3 **among those where it is known** — a district whose T3 run failed on half its buildings reports the rate of the half that survived. That is the right denominator (a run that crashed should not drag a district's score down as though it had been measured and failed) but reading it as "% of buildings in the district" overstates how much of the district was looked at, and two runs over the same city can report the same 40% with a thousand buildings behind it and with twelve.
 
 So every percentage is published with its own denominator. Per area, for each part of the rule and for the combined rule:
 
@@ -539,7 +539,7 @@ So every percentage is published with its own denominator. Per area, for each pa
 | `pass_<flag>` / `fail_<flag>` | The two measured outcomes |
 | `unknown_<flag>` | `eligible_buildings` − `evaluated_<flag>`: a module that failed on the region, a value no run stands behind, or an identifier that never joined |
 
-`pass + fail + unknown` equals `eligible_buildings` for every part of the rule in every area, and `pct_<flag>` is null rather than 0% where no building has a result. The parquet's `verdance_denominators` metadata maps each `pct_` column to its denominator column, so an export or a map can label a percentage without re-deriving the convention. The map labels these metrics "% of buildings that meet …" and shows the number of buildings with a result beside them.
+`pass + fail + unknown` equals `eligible_buildings` for every part of the rule in every area, and `pct_<flag>` is null rather than 0% where no building has a result. The parquet's `verdance_denominators` metadata maps each `pct_` column to its denominator column, so an export or a map can label a percentage without re-deriving the convention. In the dashboard, the explanation of each percentage says it is over the buildings with a result, and **More figures** gives their number.
 
 ### Buildings, dwellings and residents
 

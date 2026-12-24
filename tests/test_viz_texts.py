@@ -30,7 +30,7 @@ AREA = [
     *(f"pct_{u}{f}" for f in FLAGS for u in ("", *(f"{w}_" for w in WEIGHT_UNITS))),
     *(f"{k}_{u}{f}" for k in ("evaluated", "pass", "fail", "unknown") for f in FLAGS for u in ("", *(f"{w}_" for w in WEIGHT_UNITS))),
 ]
-SPECTRAL = [None, *({"windows": [["2024-01-01", "2024-03-31"]], "composite": c, "sensor": "COPERNICUS/S2_HARMONIZED"} for c in ("max", "median"))]
+SPECTRAL = [None, *({"windows": [["2024-01-01", "2024-03-31"], ["2023-06-01", "2023-08-31"]], "composite": c, "sensor": "COPERNICUS/S2_HARMONIZED"} for c in ("max", "median"))]
 
 
 def _raw(language):

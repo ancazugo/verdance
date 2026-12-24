@@ -166,7 +166,7 @@ class DataPaths:
     `<dir>/<year>/` layouts); `max` takes the per-pixel maximum across them, so a
     tree seen in any survey counts."""
     chm_cache_dir: str | None = None
-    """Where downloaded CHM tiles, raster indices, VRTs and overlap composites go.
+    """Where downloaded CHM tiles, raster index files, VRTs and overlap composites go.
     None uses `$VERDANCE_CACHE_DIR`, else `<output.base_dir>/database/chm_cache`."""
     canopy_height_ee_path: str | None = None
     """Google Earth Engine canopy-height asset, e.g.

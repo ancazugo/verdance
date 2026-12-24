@@ -1136,7 +1136,8 @@ function wantedLanguages() {
 function setLanguage(code) {
   savePref("language", code);
   const url = new URL(location.href);
-  url.searchParams.delete("lang");
+  if (loadPref("language") === code) url.searchParams.delete("lang");
+  else url.searchParams.set("lang", code); // a browser that stores nothing still gets the language asked for
   history.replaceState(null, "", url);
   location.reload();
 }

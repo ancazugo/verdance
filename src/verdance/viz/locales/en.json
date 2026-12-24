@@ -5,6 +5,7 @@
   "date.day": "{day} {month} {year}",
   "date.first_day": "1 {month} {year}",
   "date.range": "{start} to {end}",
+  "date.and": "{first}; {then}",
 
   "ui.language": "Language",
   "ui.show": "Show",
@@ -86,7 +87,7 @@
   "ui.summary.with_proximity": "3-30-300 with trees nearby",
   "ui.summary.with_visibility": "3-30-300 with trees in view",
   "ui.summary.main": "The way this study counts the 3 in its own results",
-  "ui.summary.with_result": "{n} of {total} buildings with a result",
+  "ui.summary.with_result": "Meet it: {n} of the {total} buildings with a result",
   "ui.part.trees": "trees",
   "ui.part.proximity": "trees nearby",
   "ui.part.visibility": "trees in view",

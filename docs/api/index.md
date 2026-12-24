@@ -8,7 +8,7 @@ import verdance
 
 cfg = verdance.load_config("mycity.yaml")
 verdance.run(cfg, "T3", buffer=50)                   # writes T3 CSVs, returns {geo_code: DataFrame | None}
-merged = verdance.run(cfg, "Merge", t3_buffers=[50]) # consolidates and returns the merged unit table
+merged = verdance.run(cfg, "Merge", t3_buffers=[50]) # consolidates and returns the merged area table
 ```
 
 They are imported lazily, so `import verdance` — to read `verdance.__version__`, say —

@@ -29,6 +29,9 @@ WORDS = {
     r"\d %(?!\w)|^ %(?! *\d)": "30%, with no space",  # the second after a formatted number
 }
 
+#: The examples in the repository; a local study beside them is its owner's to word.
+EXAMPLES = ["generic", "osm", "open_buildings", "nairobi", "westminster", "booth_london", "england", "anglesey"]
+
 #: Values written into the output files, which other programs read.
 RECORDED = {"census unit"}
 
@@ -79,6 +82,13 @@ def test_pages_use_the_agreed_words(page):
     if page.name == "development.md":  # the list itself names the words to avoid
         prose = re.sub(r"<!-- words -->.*?<!-- /words -->", "", prose, flags=re.S)
     assert not _found(prose), f"{page}: {_found(prose)}"
+
+
+@pytest.mark.parametrize("example", EXAMPLES)
+def test_example_configs_use_the_agreed_words(example):
+    text = pathlib.Path("examples", f"{example}.yaml").read_text()
+    comments = "\n".join(line.partition("#")[2] for line in text.splitlines())
+    assert not _found(comments), f"{example}: {_found(comments)}"
 
 
 def test_the_dashboard_uses_the_agreed_words():

@@ -6,6 +6,7 @@ building's value and an area's average of it is added from the metric's *basis*.
 """
 
 import re
+from functools import reduce
 
 from ..config.schema import WEIGHT_UNITS
 from .catalog import CRITERIA_MET, GRID_NAME, RULE_FLAGS, T3_METRICS
@@ -185,7 +186,8 @@ def _rule_source(flag: str) -> str:
 def _satellite_how(spectral: dict | None, t: Texts, composite: bool = True) -> list[str]:
     if not spectral or not spectral.get("windows"):
         return []
-    dates = "; ".join(t("date.range", start=t.date(start), end=t.date(end)) for start, end in spectral["windows"])
+    ranges = [t("date.range", start=t.date(start), end=t.date(end)) for start, end in spectral["windows"]]
+    dates = reduce(lambda first, then: t("date.and", first=first, then=then), ranges)
     out = [t("satellite.dates", dates=dates)]
     if composite and spectral.get("composite") in ("max", "median"):
         out.append(t(f"satellite.{spectral['composite']}"))

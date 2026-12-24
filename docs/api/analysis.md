@@ -28,7 +28,7 @@ point, which [`verdance.run`](index.md#verdance.api.run) dispatches to.
     options:
       heading_level: 3
 
-## Tree_count — trees per unit
+## Tree_count — trees per area
 
 ::: verdance.tree_count
     options:
