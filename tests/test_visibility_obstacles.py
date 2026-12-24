@@ -295,10 +295,11 @@ def warnings_during():
 
 
 def test_the_chosen_method_reaches_the_map_heading():
-    from verdance.viz.catalog import describe
+    from verdance.viz.explain import explain, metric_label
+    from verdance.viz.texts import texts
 
-    assert describe("meets_3", "Rule", "visibility").label == "Meets 3 (trees in view)"
-    assert describe("meets_3", "Rule", "proximity").label == "Meets 3 (trees nearby)"
-    assert describe("meets_3", "Rule").label == "Meets 3 (trees)"
-    assert "in view from some window" in describe("meets_3", "Rule", "visibility").note
-    assert describe("criteria_met", "Rule", "visibility").label.endswith("3 = trees in view")
+    assert metric_label("meets_3", "visibility") == "Meets 3 (trees in view)"
+    assert metric_label("meets_3", "proximity") == "Meets 3 (trees nearby)"
+    assert metric_label("meets_3") == "Meets 3 (trees)"
+    assert "in view" in explain("meets_3", "Rule", "building", None, "visibility", texts("en"))["what"]
+    assert metric_label("criteria_met", "visibility").endswith("with trees in view")

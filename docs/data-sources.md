@@ -12,8 +12,8 @@ Used by the [Heights](modules.md#building-heights-heights) process, in the order
 | Source | Dataset | Kind | Coverage | Licence |
 |---|---|---|---|---|
 | `native` | the footprints' own height / floor count | attribute | wherever mapped | that of the footprints |
-| `gba` | [GlobalBuildingAtlas](https://github.com/zhu-xlab/GlobalBuildingAtlas) polygons (GEE sat-io, 5° tiles) | vector | global | **CC BY-NC 4.0 — non-commercial only** |
-| `utglobus` | [UT-GLOBUS](https://www.nature.com/articles/s41597-024-03719-w) (GEE sat-io, one collection per city; `cambridge` is Cambridge, MA) | vector | ~1,100 cities | CC BY 4.0 |
+| `gba` | [GlobalBuildingAtlas](https://github.com/zhu-xlab/GlobalBuildingAtlas) polygons (Earth Engine sat-io, 5° tiles) | vector | global | **CC BY-NC 4.0 — non-commercial only** |
+| `utglobus` | [UT-GLOBUS](https://www.nature.com/articles/s41597-024-03719-w) (Earth Engine sat-io, one collection per city; `cambridge` is Cambridge, MA) | vector | ~1,100 cities | CC BY 4.0 |
 | `open_buildings_temporal` | [Open Buildings 2.5D Temporal](https://developers.google.com/earth-engine/datasets/catalog/GOOGLE_Research_open-buildings-temporal_v1), 2016–2023, fetched at 2 m | raster (~4 m) | Africa, S/SE Asia, Latin America & Caribbean | CC BY 4.0 |
 | `ghs_built_h` | [GHS-BUILT-H R2023A](https://developers.google.com/earth-engine/datasets/catalog/JRC_GHSL_P2023A_GHS_BUILT_H), average net height (2018) | raster (100 m) | global | CC BY 4.0 |
 | `file` | a local vector with a height column, or a raster file / directory (nDSM, GBA.Height 3 m) | either | — | — |
@@ -39,7 +39,7 @@ order and the differences between the Meta/WRI releases are described under
 |---|---|---|---|
 | Local CHM tiles | `data.chm_tiles_dir` | wherever you have them | that of your tiles |
 | [Meta/WRI global canopy height](https://registry.opendata.aws/dataforgood-fb-forests/) | `data.meta_chm` (`v1`/`v2`) | global | CC BY 4.0 |
-| GEE canopy-height asset | `data.canopy_height_ee_path` | depends on the asset | that of the asset |
+| Earth Engine canopy-height asset | `data.canopy_height_ee_path` | depends on the asset | that of the asset |
 | Tree polygons | `data.trees_dir` | wherever segmented | derived from the CHM used |
 
 ## Buildings, parks and roads

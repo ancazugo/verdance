@@ -86,23 +86,23 @@ def run(
     observer_mode: Optional[str] = typer.Option(None, "--observer_mode", help="[deprecated, ignored] Visibility observers are facade points at every floor (see the visibility config section)"),
     low_threshold: int = typer.Option(3, "--low_threshold", help="Min canopy height in metres for T30 / T30_buildings binarisation"),
     high_threshold: int = typer.Option(60, "--high_threshold", help="Max canopy height in metres for T30 / T30_buildings binarisation"),
-    gee_scale: float = typer.Option(1.0, "--gee_scale", help="Download scale in metres for the T30 / T30_buildings GEE canopy source (coarser scales store canopy fraction per pixel)"),
-    start_date: str = typer.Option("2024-01-01", "--start_date", help="GEE imagery start date"),
-    end_date: str = typer.Option("2024-12-31", "--end_date", help="GEE imagery end date"),
-    imagery_ee_path: str = typer.Option("COPERNICUS/S2_HARMONIZED", "--imagery_ee_path", help="GEE imagery collection path"),
+    gee_scale: float = typer.Option(1.0, "--gee_scale", help="Download scale in metres for the T30 / T30_buildings Earth Engine canopy source (coarser scales store canopy fraction per pixel)"),
+    start_date: str = typer.Option("2024-01-01", "--start_date", help="Earth Engine imagery start date"),
+    end_date: str = typer.Option("2024-12-31", "--end_date", help="Earth Engine imagery end date"),
+    imagery_ee_path: str = typer.Option("COPERNICUS/S2_HARMONIZED", "--imagery_ee_path", help="Earth Engine imagery collection path"),
     cloud_coverage: float = typer.Option(10.0, "--cloud_coverage", help="Max cloud coverage percentage"),
     spectral_indexes: list[str] = typer.Option(["NDVI", "NDWI", "NDBI"], "--spectral_indexes", help="Spectral indices to compute"),
     composite: str = typer.Option("max", "--composite", help="Spectral temporal composite over the date range: max (default) or median"),
     spectral_raster: bool = typer.Option(True, "--spectral_raster/--no-spectral_raster", help="Spectral: also save the composite as a 10 m raster (database/spectral_raster.tif) for the dashboard's satellite maps and the grid cells"),
     t3_buffers: list[int] = typer.Option([10, 25, 50, 75, 100], "--t3_buffers", help="T3 buffer sizes for Merge step"),
     rule_t3_buffer: int = typer.Option(50, "--rule_t3_buffer", help="Merge: T3 buffer (m) whose count must be >= 3 for the rule's '3'"),
-    rule_t30_buffer: Optional[int] = typer.Option(None, "--rule_t30_buffer", help="Merge: use T30_buildings canopy within this buffer (m) for the rule's '30' instead of the building's sub-geo unit canopy"),
+    rule_t30_buffer: Optional[int] = typer.Option(None, "--rule_t30_buffer", help="Merge: use T30_buildings canopy within this buffer (m) for the rule's '30' instead of the canopy of the building's census area"),
     rule_distance: str = typer.Option("euclidean", "--rule_distance", help="Merge: park distance for the rule's '300': euclidean (straight line, WHO) or network"),
-    rule_t3_metric: str = typer.Option("proximity", "--rule_t3_metric", help="Merge: the rule's '3' counts T3 trees within --rule_t3_buffer (proximity) or trees visible from some floor (visibility, needs Visibility at that buffer); both flags are reported"),
-    fail_on_partial: bool = typer.Option(False, "--fail_on_partial", help="Merge: exit 2 if any criterion has unmeasured buildings, for callers that must not publish a partial run (the merged table and database/merge_outcome.json are written either way)"),
+    rule_t3_metric: str = typer.Option("proximity", "--rule_t3_metric", help="Merge: the rule's '3' counts T3 trees within --rule_t3_buffer (proximity) or trees in view from some floor (visibility, needs Visibility at that buffer); both flags are reported"),
+    fail_on_partial: bool = typer.Option(False, "--fail_on_partial", help="Merge: exit 2 if any part of the rule has unmeasured buildings, for callers that must not publish a partial run (the merged table and database/merge_outcome.json are written either way)"),
     max_snap_distance: Optional[float] = typer.Option(None, "--max_snap_distance", help="T300: how far (m) a footprint or park entrance may be from the pedestrian network and still be attached to it; beyond it the walk is refused and the reason recorded (0 = no limit); overrides max_snap_distance"),
     rebuild_cache: bool = typer.Option(False, "--rebuild_cache", help="Rebuild database/ from the current inputs instead of reusing the cache; also the way past an inputs-changed refusal (every module then has to be re-run)"),
-    parallel: bool = typer.Option(False, "--parallel", help="Run geo codes in parallel"),
+    parallel: bool = typer.Option(False, "--parallel", help="Run regions in parallel"),
     n_workers: int = typer.Option(2, "--n_workers", help="Number of parallel workers"),
     log_level: str = typer.Option("INFO", "--log_level", help="Logging level"),
     overwrite: bool = typer.Option(True, "--overwrite/--no-overwrite", help="Overwrite existing output files (--no-overwrite resumes, returning cached CSVs)"),
@@ -911,7 +911,7 @@ def validate(
         (f"heights.sources ({sorted(gee_height_sources)})", bool(gee_height_sources)),
     ] if v]
     if gee_sources and not (cfg.gee_project or os.getenv("GEE_PROJECT_NAME")):
-        warnings.append(f"GEE sources configured ({gee_sources}) but no gee_project set — run `earthengine authenticate` and set gee_project")
+        warnings.append(f"Earth Engine sources configured ({gee_sources}) but no gee_project set — run `earthengine authenticate` and set gee_project")
 
     typer.echo(f"\nResolved config for '{cfg.study_area_name}':")
     typer.echo(f"  crs:        {cfg.crs}")
@@ -1032,8 +1032,8 @@ def assess(
     assessment needs no field work at all, and is the part that applies to every
     study — the same buildings read under the settings the rule leaves open.
     With reference observations it adds the component errors, the pass rate
-    corrected for them, and a per-criterion verdict on whether the figure can
-    carry a comparison between cities.
+    corrected for them, and a verdict for each part of the rule on whether the
+    figure can carry a comparison between cities.
     """
     cfg = _load_config_or_exit(config)
     log_dir = Path(cfg.output.base_dir) / "logs"
@@ -1103,7 +1103,7 @@ def assess(
     if span.get("points") is not None:
         typer.echo(
             f"Pass rate across {span['combinations']} setting combinations: "
-            f"{span['lowest']:.1f} % to {span['highest']:.1f} % ({span['points']:.1f} points)"
+            f"{span['lowest']:.1f}% to {span['highest']:.1f}% ({span['points']:.1f} points)"
         )
     if len(sample):
         for flag, result in report["criteria"].items():

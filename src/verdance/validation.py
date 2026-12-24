@@ -302,8 +302,8 @@ def check_projection(cfg: VerdanceConfig) -> list[Finding]:
         return [(
             "warning",
             f"crs {cfg.crs} distorts this study area: a kilometre measures "
-            f"{distortion['east']:+.2f} % east / {distortion['north']:+.2f} % north and a square "
-            f"kilometre {distortion['area']:+.2f} %, so the rule's 300 m and 30 % are measured on a "
+            f"{distortion['east']:+.2f}% east / {distortion['north']:+.2f}% north and a square "
+            f"kilometre {distortion['area']:+.2f}%, so the rule's 300 m and 30% are measured on a "
             "stretched ruler. Use the local UTM zone or national grid.",
         )]
     return []

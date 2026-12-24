@@ -1,7 +1,7 @@
 # Pipeline
 
 Reading the configured inputs into Spark, laying out the outputs, and the discrete
-global grid backends that can replace census units.
+global grid backends that can replace census areas.
 
 ## Input loading and output layout
 

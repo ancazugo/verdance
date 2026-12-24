@@ -431,7 +431,7 @@ def test_both_column_conventions_are_recognised():
     unit_table = available_settings(["park_distance_euclidean", "park_distance_manhattan",
                                      "unit_canopy_cover", "building_canopy_cover_100m", "tree_count_50m"])
     assert unit_table["300"]["walk to a park"] == "park_distance_manhattan"
-    assert unit_table["30"] == {"canopy of the unit": "unit_canopy_cover",
+    assert unit_table["30"] == {"canopy of the area": "unit_canopy_cover",
                                 "canopy within 100 m of the building": "building_canopy_cover_100m"}
 
 
@@ -441,9 +441,9 @@ def test_the_same_buildings_give_different_answers_under_different_settings():
     rates = {tuple(row["labels"].values()): row["pass_rate"] for row in report["combinations"]}
     # Trees nearby + straight line: b0, b1, b2 and b6 pass (b3's canopy is 20 %,
     # b5's 29 %, b4 has two trees, b7 has one).
-    assert rates[("trees within 50 m", "canopy of the unit", "straight line to a park")] == pytest.approx(50.0)
+    assert rates[("trees within 50 m", "canopy of the area", "straight line to a park")] == pytest.approx(50.0)
     # The same buildings, judged on trees in view and a walk: only b0.
-    assert rates[("trees in view within 50 m", "canopy of the unit", "walk to a park")] == pytest.approx(12.5)
+    assert rates[("trees in view within 50 m", "canopy of the area", "walk to a park")] == pytest.approx(12.5)
     assert report["span"]["points"] == pytest.approx(37.5)
     assert report["span"]["combinations"] == 4
 
@@ -507,7 +507,7 @@ def test_a_sample_that_misses_part_of_the_study_cannot_speak_for_it():
         {"available": True, "examined": 200, "corrected_pass_rate": {"value": 0.3, "half_width": 0.02},
          "coverage": 0.6}, EvidenceRule(),
     )
-    assert not verdict["sufficient"] and "60 %" in verdict["reasons"][0]
+    assert not verdict["sufficient"] and "60%" in verdict["reasons"][0]
 
 
 def test_a_figure_with_no_interval_is_never_comparable():
@@ -754,9 +754,7 @@ def test_the_published_table_records_whose_target_it_is(tmp_path):
 
 
 def test_a_reader_is_told_the_target_is_not_the_rule():
-    from verdance.viz.catalog import describe
+    from verdance.viz.explain import explain, metric_label
 
-    metric = describe("meets_local_target")
-    assert metric.label == "Meets the local vegetation target"
-    assert "not part of the 3-30-300 rule" in (metric.note or "")
-    assert "verdance_local_target" in metric.note
+    assert metric_label("meets_local_target") == "Meets the local vegetation target"
+    assert "not part of 3-30-300" in explain("meets_local_target", "Rule", "building")["what"]

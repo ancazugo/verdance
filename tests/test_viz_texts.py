@@ -91,6 +91,8 @@ def test_no_text_is_missing_or_left_over():
     page = "".join((STATIC / f).read_text() for f in ("index.html", "app.js", "metric-picker.js"))
     asked |= set(re.findall(r"""["'`](ui\.[\w.]+)["'`]""", page))
     asked |= {k for k in t.keys() if any(k.startswith(p) for p in re.findall(r"`(ui\.[\w.]+)\$\{", page))}
+    server = Path(texts_module.__file__).with_name("server.py").read_text()
+    asked |= set(re.findall(r'\bt\("([\w.]+)"\)', server))
     asked |= {"language.name", "language.region", "date.months", "date.day"}
     assert asked == set(t.keys())
 

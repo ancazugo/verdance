@@ -44,4 +44,4 @@ stage directly.
 - [Pipeline](pipeline.md) — input loading, output layout and the DGGS backends
 - [Data sources](data-sources.md) — OSM, Overture, Open Buildings, building heights, terrain
 - [Optional modules](optional.md) — canopy sources, spectral indices, tree segmentation, visibility
-- [Utilities](utils.md) — Spark/Sedona setup, caching, run manifests and the map viewer
+- [Utilities](utils.md) — Spark/Sedona setup, caching, run manifests and the dashboard

@@ -687,25 +687,25 @@ def build_store(catalog: Catalog, path: Path, include_trees: bool = True) -> Non
     con = connect(tmp)
     ok = False
     try:
-        logger.info("viz: loading buildings and building metrics")
+        logger.info("dashboard: loading buildings and building figures")
         building_metrics = _build_buildings(con, catalog)
         layers = {"buildings": {"label": None, "table": "buildings", "metrics": building_metrics}}
         for layer in catalog.unit_layers:
-            logger.info(f"viz: loading unit layer {layer.name}")
+            logger.info(f"dashboard: loading area layer {layer.name}")
             metrics = _build_units(con, catalog, layer, building_metrics)
             layers[layer.name] = {"label": layer.label, "table": unit_table(layer.name), "metrics": metrics}
 
         parks = None
         if catalog.parks:
-            logger.info("viz: loading parks")
+            logger.info("dashboard: loading parks")
             parks = _build_parks(con, catalog)
 
         trees = None
         if include_trees and catalog.trees:
-            logger.info(f"viz: loading trees from {len(catalog.trees.paths)} file(s)")
+            logger.info(f"dashboard: loading trees from {len(catalog.trees.paths)} file(s)")
             trees = _build_trees(con, catalog)
 
-        logger.info("viz: computing metric statistics")
+        logger.info("dashboard: computing the statistics")
         con.execute("CREATE TABLE metric_stats (layer VARCHAR, metric VARCHAR, stats JSON)")
         for name, info in layers.items():
             for m in info["metrics"]:
@@ -713,7 +713,7 @@ def build_store(catalog: Catalog, path: Path, include_trees: bool = True) -> Non
 
         satellite = None
         if catalog.satellite:
-            logger.info("viz: loading the satellite raster")
+            logger.info("dashboard: loading the satellite raster")
             bands = _load_satellite(con, catalog.satellite)
             for m in bands:
                 con.execute("INSERT INTO metric_stats VALUES (?, ?, ?)", [SATELLITE, m, _dumps_json(metric_stats(con, SATELLITE, m))])
@@ -784,11 +784,11 @@ def ensure_store(catalog: Catalog, rebuild: bool = False, include_trees: bool = 
             finally:
                 con.close()
             if current == fingerprint(catalog, include_trees):
-                logger.info(f"viz: using cached store {path}")
+                logger.info(f"dashboard: using cached store {path}")
                 return path
-            logger.info("viz: outputs changed since the store was built — rebuilding")
+            logger.info("dashboard: outputs changed since the store was built — rebuilding")
         except (duckdb.Error, KeyError) as e:
-            logger.warning(f"viz: unreadable store ({e}) — rebuilding")
+            logger.warning(f"dashboard: unreadable store ({e}) — rebuilding")
     build_store(catalog, path, include_trees)
-    logger.info(f"viz: store written to {path}")
+    logger.info(f"dashboard: store written to {path}")
     return path

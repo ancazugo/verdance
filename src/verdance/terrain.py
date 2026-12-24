@@ -106,7 +106,7 @@ def _gee_dem(cfg: VerdanceConfig, source: str, bounds: tuple) -> list[Path]:
             first = col.first()
             if first is None or (hasattr(col, "size") and col.size().getInfo() == 0):
                 raise FileNotFoundError(
-                    f"GEE terrain source {source!r} ({asset}) has no DEM tiles covering {b4326}"
+                    f"Earth Engine terrain source {source!r} ({asset}) has no DEM tiles covering {b4326}"
                 )
             img = col.mosaic().setDefaultProjection(first.projection())
         else:

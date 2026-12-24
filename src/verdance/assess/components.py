@@ -64,7 +64,7 @@ CRITERIA: dict[str, CriterionSpec] = {
         "trees in view from the home's windows, counted on site or from street-level imagery", "trees",
     ),
     "meets_30": CriterionSpec(
-        "meets_30", "30 % canopy cover", "ref_canopy_pct", RULE_MIN_CANOPY, "ge", 5.0,
+        "meets_30", "30% canopy cover", "ref_canopy_pct", RULE_MIN_CANOPY, "ge", 5.0,
         "the neighbourhood's canopy share, interpreted from imagery or measured from local lidar", "% cover",
     ),
     "meets_300": CriterionSpec(
@@ -242,7 +242,7 @@ def assess_criterion(
 #: that caused it.
 COMBINED = CriterionSpec(
     "meets_3_30_300", "the whole rule", "", float("nan"), "ge", 0.0,
-    "all three criteria observed on the same building", "",
+    "all three parts of the rule observed on the same building", "",
 )
 
 
@@ -356,5 +356,5 @@ def class_population(flags: pd.Series) -> dict[str, int]:
     counts = classes.value_counts().to_dict()
     population = {name: int(counts.get(name, 0)) for name in (PASS, FAIL, UNKNOWN)}
     if population[UNKNOWN]:
-        logger.debug(f"{population[UNKNOWN]} units are unknown for this criterion and form a stratum of their own")
+        logger.debug(f"{population[UNKNOWN]} units are unknown for this part of the rule and form a stratum of their own")
     return population

@@ -55,14 +55,14 @@ name, before Spark starts (`T300 cannot run: this config does not set …`), and
 `verdance validate` lists which processes the config is ready for and what each of the
 others still wants.
 
-- **Census boundaries** (required, always a file) — one polygon per unit of the *finest*
+- **Census boundaries** (required, always a file) — one polygon per area of the *finest*
   geography, with a column for every level of the hierarchy (e.g. district and tract
   codes). They define the study area, including where remote layers are fetched.
 - **Buildings** — footprint polygons with a unique id column (`columns.building_id`).
   Instead of a file, `data.buildings` also accepts `osm` (OpenStreetMap; `height` and
   `building:levels` tags are kept where mapped), `overture` (Overture Maps, global;
   `height` and `num_floors` are kept but sparse outside major cities), or
-  `open_buildings` (Google Open Buildings v3 via GEE, needs `gee_project`; no heights,
+  `open_buildings` (Google Open Buildings v3 via Earth Engine, needs `gee_project`; no heights,
   and covers Africa, South/Southeast Asia and Latin America & the Caribbean only —
   **not** Europe or North America). Visibility also needs building heights, which the
   `Heights` process attaches from global datasets when the footprints have none — see
@@ -76,12 +76,12 @@ others still wants.
   `data.trees_crs` — see [Reading someone else's tree inventory](modules.md#reading-someone-elses-tree-inventory).
   Where the inventory covers
   only part of the city, declare it with `tree_survey_extent` (a polygon file) and
-  `tree_survey_includes_private`; without them every unit is taken to be fully
+  `tree_survey_includes_private`; without them every area is taken to be fully
   surveyed — see [How much of the area was observed](modules.md#how-much-of-the-area-was-observed).
 - **Canopy for T30** — one of: a directory of canopy raster tiles (`.tif`,
   `chm_tiles_dir`, with `canopy_product` saying whether they hold heights, a 0/1 mask or
   fractional cover); the Meta/WRI global canopy height model from AWS (`meta_chm: v1` or
-  `v2`, no account needed); a GEE canopy-height asset (`canopy_height_ee_path`, needs
+  `v2`, no account needed); an Earth Engine canopy-height asset (`canopy_height_ee_path`, needs
   `gee_project`); or the tree polygons above. See
   [Canopy cover source](modules.md#canopy-cover-source-t30-t30_buildings).
 - **Parks** — green-space polygons, plus access points (can be the same file), or
@@ -109,7 +109,7 @@ pass `--rebuild_cache` to rebuild it. See
 
 ## Grids
 
-`grids` lists the grids `verdance run-all` adds to the census-unit results, each a system
+`grids` lists the grids `verdance run-all` adds to the census-area results, each a system
 and a resolution:
 
 ```yaml
@@ -118,7 +118,7 @@ grids: [h3_8, h3_9]   # the default; [] for none
 
 H3 resolution 8 cells cover about 0.7 km² and resolution 9 cells about 0.1 km². The other
 systems are `s2`, `geohash`, `a5` and `rhealpix`. `dggs` and `dggs_resolution` are
-different: they switch a single `verdance run` from census units to one grid.
+different: they switch a single `verdance run` from census areas to one grid.
 
 ## Reference
 

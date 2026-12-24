@@ -13,17 +13,17 @@ states that every home should:
 
 1. **See at least 3 trees** — the number of trees within a buffer of each building
    (**T3**), or the number visible from its windows (**Visibility**),
-2. **Sit in a neighbourhood with at least 30 % canopy cover** (**T30**),
+2. **Sit in a neighbourhood with at least 30% canopy cover** (**T30**),
 3. **Be within 300 m of a public green space** (**T300**).
 
-verdance computes each metric per building and per census unit from standard geospatial
+verdance computes each metric per building and per census area from standard geospatial
 inputs — or from global open data (Overture Maps, OpenStreetMap, the Meta/WRI canopy
 height model) where local data is missing — evaluates the rule for every building,
 merges everything into one analysis-ready table, and serves an interactive map of the
-results.
+results, in English, Spanish, French, Italian or Portuguese.
 
 Every figure it publishes carries the evidence behind it: the count each percentage is
-over, whether a criterion was measured or merely absent, and — where dwelling counts
+over, whether a part of the rule was measured or merely absent, and — where dwelling counts
 exist — the same rule counted in homes rather than in buildings.
 
 ---
@@ -41,7 +41,7 @@ image.
 ## A city in one config file
 
 A study area is described by one YAML file. The smallest useful config needs only census
-boundaries of your own — one polygon per unit, with a column for each level of the
+boundaries of your own — one polygon per area, with a column for each level of the
 hierarchy — and takes everything else from global open data:
 
 ```yaml
@@ -82,8 +82,8 @@ verdance viz -c mycity.yaml                           # interactive map at local
 
 The results are `database/T3_30_300_buildings.parquet` (one row per building, with
 `meets_3`, `meets_30`, `meets_300` and `meets_3_30_300`, each beside the status of the
-module that produced it) and `database/T3_30_300_spectral.parquet` (one row per unit,
-with the share of buildings meeting each criterion and the counts that share is over).
+module that produced it) and `database/T3_30_300_spectral.parquet` (one row per area,
+with the share of buildings meeting each part of the rule and the counts that share is over).
 
 A pass rate hides how much of the city it rests on and which of the rule's open settings
 produced it. [Assessing a run](assessment.md) covers both: `verdance assess` needs no

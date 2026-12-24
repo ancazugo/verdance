@@ -68,7 +68,7 @@ def test_an_average_says_it_was_measured_at_each_building():
 
 def test_the_view_share_is_not_described_as_an_average_of_buildings_in_merge():
     # Merge takes it over all building-tree pairs, so a building with many trees counts for more
-    assert "pairs" in explain("share_visible_50m", "Merge", "building_mean")["how"]
+    assert "every pair of a building and a tree" in explain("share_visible_50m", "Merge", "building_mean")["how"]
 
 
 def test_satellite_explanation_names_the_runs_dates_and_composite():

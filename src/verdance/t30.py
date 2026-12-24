@@ -145,7 +145,7 @@ def canopy_fraction_tiles(
             )
         if ram and est_bytes > ram / 2:
             logger.warning(
-                f"CHM mosaic for this unit is ~{est_bytes / 2**30:.1f} GB against {ram / 2**30:.1f} GB "
+                f"CHM mosaic for this region is ~{est_bytes / 2**30:.1f} GB against {ram / 2**30:.1f} GB "
                 "of RAM; reprojection may double it. Consider a finer geo_level."
             )
         try:

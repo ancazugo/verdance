@@ -766,7 +766,7 @@ def _build_overlay(buildings_gdf: gpd.GeoDataFrame, boundaries_gdf: gpd.GeoDataF
     unplaced = len(points_gdf) - placed
     if unplaced:
         logger.warning(
-            f"{unplaced} of {len(points_gdf)} buildings fall in no {'/'.join(code_cols)} unit and are "
+            f"{unplaced} of {len(points_gdf)} buildings fall in no {'/'.join(code_cols)} area and are "
             "excluded from the overlay, so they appear in no output and in no denominator. Check that the "
             "boundary file covers the buildings' extent and shares their CRS."
         )
@@ -778,8 +778,8 @@ def _build_overlay(buildings_gdf: gpd.GeoDataFrame, boundaries_gdf: gpd.GeoDataF
     ambiguous = len(overlay_gdf) - placed
     if ambiguous:
         logger.warning(
-            f"{ambiguous} buildings lie on a boundary between two {'/'.join(code_cols)} units and were "
-            "assigned to the first match. Their unit is arbitrary; if that share matters for your study, "
+            f"{ambiguous} buildings lie on a boundary between two {'/'.join(code_cols)} areas and were "
+            "assigned to the first match. Their area is arbitrary; if that share matters for your study, "
             "disambiguate the boundaries or the footprints."
         )
     _write_parquet_atomic(overlay_df, out_path)
@@ -946,7 +946,7 @@ def attach_building_weights(buildings_gdf: gpd.GeoDataFrame, cfg: VerdanceConfig
         )
     else:
         logger.info(
-            f"{known}/{total} buildings ({100 * known / total:.1f} %) have a {w.unit} count, "
+            f"{known}/{total} buildings ({100 * known / total:.1f}%) have a {w.unit} count, "
             f"{out[WEIGHT_COLUMN].sum():.0f} {w.unit} in all"
         )
     return out

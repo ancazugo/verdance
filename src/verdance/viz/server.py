@@ -79,7 +79,7 @@ def make_handler(store: TileStore) -> type[BaseHTTPRequestHandler]:
         server_version = "verdance-viz"
 
         def log_message(self, fmt, *args):  # route access logs through loguru at debug level
-            logger.debug("viz: " + fmt % args)
+            logger.debug("dashboard: " + fmt % args)
 
         def _send(self, status: int, body: bytes = b"", ctype: str = "application/json", extra: dict | None = None):
             self.send_response(status)
@@ -135,7 +135,7 @@ def make_handler(store: TileStore) -> type[BaseHTTPRequestHandler]:
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
             except Exception as e:  # keep serving other requests
-                logger.exception(f"viz: error serving {raw_path}: {e}")
+                logger.exception(f"dashboard: error serving {raw_path}: {e}")
                 self._send(500)
 
         def _tile(self, layer, metric, z, x, y):
@@ -169,7 +169,7 @@ def serve(store: TileStore, host: str = "127.0.0.1", port: int = 8765, open_brow
         httpd = ThreadingHTTPServer((host, port), make_handler(store))
     except OSError as e:
         raise SystemExit(
-            f"viz: cannot bind {host}:{port} ({e}) — choose another with --port, or --port 0 to auto-pick a free one"
+            f"dashboard: cannot bind {host}:{port} ({e}) — choose another with --port, or --port 0 to auto-pick a free one"
         ) from e
     httpd.daemon_threads = True
     url = f"http://{'localhost' if host in ('127.0.0.1', '0.0.0.0') else host}:{httpd.server_address[1]}/"
@@ -181,7 +181,7 @@ def serve(store: TileStore, host: str = "127.0.0.1", port: int = 8765, open_brow
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
-        logger.info("viz: stopped")
+        logger.info("dashboard: stopped")
     finally:
         if timer is not None:
             timer.cancel()

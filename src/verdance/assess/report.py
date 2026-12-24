@@ -74,8 +74,8 @@ def evidence_verdict(result: dict, rule: EvidenceRule) -> dict:
     coverage = result.get("coverage")
     if coverage is not None and coverage == coverage and coverage < rule.min_coverage:
         reasons.append(
-            f"the sampled strata hold {100 * coverage:.0f} % of the published units, "
-            f"under the {100 * rule.min_coverage:.0f} % asked for"
+            f"the sampled strata hold {100 * coverage:.0f}% of the published units, "
+            f"under the {100 * rule.min_coverage:.0f}% asked for"
         )
     return {"sufficient": not reasons, "reasons": reasons}
 
@@ -221,7 +221,7 @@ def assess_run(
 def _pct(value) -> str:
     if value is None or value != value:
         return "—"
-    return f"{100 * value:.1f} %"
+    return f"{100 * value:.1f}%"
 
 
 def _interval(estimate: dict | None) -> str:
@@ -259,7 +259,7 @@ def render_markdown(report: dict) -> str:
             )
 
     lines += ["", "## Components", "",
-              "| Criterion | Examined | False pass | False fail | Unknown | User's accuracy | "
+              "| Part of the rule | Examined | False pass | False fail | Unknown | User's accuracy | "
               "Producer's accuracy | Published | Corrected | Comparable |",
               "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     for flag, result in report["criteria"].items():
@@ -280,7 +280,7 @@ def render_markdown(report: dict) -> str:
               for r in report["criteria"].values() if r.get("available") and r.get("value_errors")]
     if errors:
         lines += ["## Measurement error", "",
-                  "| Criterion | Column | n | Bias | MAE | RMSE |", "| --- | --- | --- | --- | --- | --- |"]
+                  "| Part of the rule | Column | n | Bias | MAE | RMSE |", "| --- | --- | --- | --- | --- | --- |"]
         for label, stats, column, units in errors:
             def fmt(value, signed=False):
                 if value is None or value != value:
@@ -310,22 +310,22 @@ def render_markdown(report: dict) -> str:
     if span.get("points") is not None:
         lines.append(
             f"Across {span['combinations']} combinations of settings this table supports, the combined pass "
-            f"rate runs from **{span['lowest']:.1f} %** to **{span['highest']:.1f} %** — a span of "
+            f"rate runs from **{span['lowest']:.1f}%** to **{span['highest']:.1f}%** — a span of "
             f"**{span['points']:.1f} points**."
         )
     else:
-        lines.append("The table does not carry all three criteria, so no combined rate can be varied.")
+        lines.append("The table does not carry all three parts of the rule, so no combined rate can be varied.")
     not_varied = report["sensitivity"].get("not_varied") or []
     not_measured = report["sensitivity"].get("not_measured") or []
     if not_varied:
-        lines.append(f"Criteria the run published only one setting for, and so could not be varied: "
+        lines.append(f"Parts of the rule the run published only one setting for, and so could not be varied: "
                      f"{', '.join(not_varied)}.")
     if not_measured:
-        lines.append(f"Criteria absent from the table altogether: {', '.join(not_measured)}.")
+        lines.append(f"Parts of the rule absent from the table altogether: {', '.join(not_measured)}.")
     lines += ["", report["sensitivity"]["note"], ""]
     for criterion, options in report["sensitivity"]["per_criterion"].items():
-        lines.append(f"- Criterion {criterion}: " + ", ".join(
-            f"{o['setting']} {o['pass_rate']:.1f} %" if o["pass_rate"] is not None else f"{o['setting']} —"
+        lines.append(f"- The {criterion}: " + ", ".join(
+            f"{o['setting']} {o['pass_rate']:.1f}%" if o["pass_rate"] is not None else f"{o['setting']} —"
             for o in options
         ))
     lines.append("")
@@ -356,12 +356,12 @@ def render_markdown(report: dict) -> str:
 
     if report.get("cities"):
         lines += ["## Per-city summary", "",
-                  "| City | Published units | Examined | Settings span | Comparable criteria |",
+                  "| City | Published units | Examined | Settings span | Comparable parts of the rule |",
                   "| --- | --- | --- | --- | --- |"]
         for city, info in report["cities"].items():
             city_span = (info.get("sensitivity") or {}).get("span") or {}
             span_txt = (
-                f"{city_span['lowest']:.1f}–{city_span['highest']:.1f} % ({city_span['points']:.1f} pts)"
+                f"{city_span['lowest']:.1f}–{city_span['highest']:.1f}% ({city_span['points']:.1f} pts)"
                 if city_span.get("points") is not None else "—"
             )
             city_comp = sorted(
@@ -379,16 +379,16 @@ def render_markdown(report: dict) -> str:
                    if not result.get("evidence", {}).get("sufficient")}
     lines += ["## Where the evidence runs out", ""]
     if not unsupported:
-        lines.append("Every criterion assessed here meets the stated evidence rule.")
+        lines.append("Every part of the rule assessed here meets the stated evidence rule.")
     for flag, reasons in unsupported.items():
         lines.append(f"- **{flag}** — " + "; ".join(reasons) + ".")
     for criterion in report["sensitivity"].get("not_varied") or []:
         lines.append(
-            f"- **criterion {criterion}** — the run published one setting for it, so this study cannot say "
+            f"- **the {criterion}** — the run published one setting for it, so this study cannot say "
             "how much of its figure that choice is worth. Re-running Merge under the alternative settles it."
         )
     for criterion in report["sensitivity"].get("not_measured") or []:
-        lines.append(f"- **criterion {criterion}** — absent from the table: the run did not measure it at all.")
+        lines.append(f"- **the {criterion}** — absent from the table: the run did not measure it at all.")
     lines += ["", "A figure listed here should not be used to compare this study with another one.", ""]
     return "\n".join(lines)
 
