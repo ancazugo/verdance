@@ -1,24 +1,17 @@
 /* verdance viz — map front end. Plain JS on MapLibre GL; all data comes from the local server. */
 "use strict";
 
-// Sequential palettes run low → high. Greens are kept for the tree layer and purples for
-// parks, so metric colours never read as canopy or green space.
-const SEQUENTIAL = {
-  Blues: ["#f7fbff", "#deebf7", "#c6dbef", "#9ecae1", "#6baed6", "#4292c6", "#2171b5", "#08519c", "#08306b"],
-  YlGnBu: ["#ffffd9", "#edf8b1", "#c7e9b4", "#7fcdbb", "#41b6c4", "#1d91c0", "#225ea8", "#253494", "#081d58"],
-  YlOrBr: ["#ffffe5", "#fff7bc", "#fee391", "#fec44f", "#fe9929", "#ec7014", "#cc4c02", "#993404", "#662506"],
-  OrRd: ["#fff7ec", "#fee8c8", "#fdd49e", "#fdbb84", "#fc8d59", "#ef6548", "#d7301f", "#b30000", "#7f0000"],
+// Every ColorBrewer palette, with its own colours for each number of classes, and three that are not
+// ColorBrewer's. Sequential ones run low → high; diverging ones fail → pass, split at the rule's threshold.
+const NINE = {
   Viridis: ["#440154", "#472d7b", "#3b528b", "#2c728e", "#21918c", "#28ae80", "#5ec962", "#addc30", "#fde725"],
   Magma: ["#000004", "#1c1044", "#4f127b", "#812581", "#b5367a", "#e55064", "#fb8761", "#fec287", "#fcfdbf"],
   Cividis: ["#00224e", "#123570", "#3b496c", "#575d6d", "#707173", "#8a8779", "#a69d75", "#c4b56c", "#e4cf5b"],
-  Greys: ["#f7f7f7", "#e5e5e5", "#cccccc", "#b0b0b0", "#969696", "#737373", "#525252", "#333333", "#141414"],
 };
-// Diverging palettes run fail → pass; the rule view splits them at the 3-30-300 threshold
-const DIVERGING = {
-  RdBu: ["#b2182b", "#ef8a62", "#fddbc7", "#d1e5f0", "#67a9cf", "#2166ac"],
-  PuOr: ["#b35806", "#f1a340", "#fee0b6", "#d8daeb", "#998ec3", "#542788"],
-  BrBG: ["#8c510a", "#d8b365", "#f6e8c3", "#c7eae5", "#5ab4ac", "#01665e"],
-  RdYlBu: ["#d73027", "#fc8d59", "#fee090", "#e0f3f8", "#91bfdb", "#4575b4"],
+const PALETTES = { // name -> the heading it is listed under
+  ...Object.fromEntries([...colorbrewer.schemeGroups.singlehue, ...colorbrewer.schemeGroups.sequential, ...Object.keys(NINE)].map(p => [p, "sequential"])),
+  ...Object.fromEntries(colorbrewer.schemeGroups.diverging.map(p => [p, "diverging"])),
+  ...Object.fromEntries(colorbrewer.schemeGroups.qualitative.map(p => [p, "qualitative"])),
 };
 const METHODS = ["quantile", "equal", "jenks", "log", "rank", "rule"];
 const NODATA = "#c9c4b8", FILTERED = "#e4dfd3";
@@ -52,11 +45,12 @@ const BASEMAPS = {
   },
 };
 
-const target = () => ({
+const target = opacity => ({
   metric: null, stats: null, flagStats: null, range: null, hidden: new Set(),
   // view: a rule flag is drawn as a "gradient" of the value it tests, or as plain pass/fail ("flag")
   view: "gradient",
-  method: "quantile", k: 7, palette: null, diverging: "RdBu", reverse: false,
+  // the rule's threshold colours remember a palette of their own, so both keep a fitting one
+  method: "quantile", k: 7, palette: null, diverging: "RdBu", reverse: false, opacity,
 });
 // what the Show switch offers, and the target each choice colours
 const SHOW = {
@@ -69,9 +63,9 @@ const state = {
   region: "en-GB", // how numbers are written
   basemap: "osm",
   show: "areas", // the one layer that is coloured
-  buildings: target(),
-  units: { ...target(), layer: null },
-  satellite: target(),
+  buildings: target(1),
+  units: { ...target(0.7), layer: null },
+  satellite: target(0.85),
   coloursOpen: false,
   trees: { visible: false },
   parks: { visible: false },
@@ -149,17 +143,33 @@ function rampAt(ramp, f) {
   return hexMix(ramp[i], ramp[i + 1], x - i);
 }
 
-/** The target's sequential ramp, oriented so the "good" end is darkest. */
-function sequentialRamp(s, info) {
-  const name = s.palette || (info.better ? "Blues" : "YlOrBr");
-  let ramp = SEQUENTIAL[name] || SEQUENTIAL.Blues;
-  if (info.better === "low") ramp = ramp.slice().reverse();
-  return s.reverse ? ramp.slice().reverse() : ramp;
+/** The most classes a palette has colours for: some qualitative ones stop at eight. */
+const mostClasses = name => Math.min(9, name in NINE ? 9 : Math.max(...Object.keys(colorbrewer[name])));
+
+/** `n` colours of a palette: ColorBrewer's own choice for that many classes where it has one. */
+function paletteColors(name, n) {
+  const lists = colorbrewer[name];
+  if (lists && lists[n]) return lists[n].slice();
+  const all = NINE[name] || lists[Math.max(...Object.keys(lists))];
+  return PALETTES[name] === "qualitative" ? all.slice(0, n) : sample(all, n);
 }
 
-function divergingRamp(s) {
-  const ramp = DIVERGING[s.diverging] || DIVERGING.RdBu;
-  return s.reverse ? ramp.slice().reverse() : ramp;
+/** Whether a target is coloured by the rule's threshold, or by yes and no. */
+const byRule = (s, info) => info.kind === "boolean" || s.method === "rule";
+
+/** The palette in use: the reader's choice, else one that suits the metric. */
+const paletteOf = (s, info) => (byRule(s, info) ? s.diverging : s.palette || (info.better ? "Blues" : "YlOrBr"));
+
+/** `n` colours from low to high, turned so that the "good" end is the palette's last colour. */
+function sequentialRamp(s, info, n, name = paletteOf(s, info)) {
+  const ramp = paletteColors(name, n);
+  return (info.better === "low") !== s.reverse ? ramp.reverse() : ramp;
+}
+
+/** Six colours from fail to pass. */
+function divergingRamp(s, name = s.diverging) {
+  const ramp = paletteColors(name, 6);
+  return s.reverse ? ramp.reverse() : ramp;
 }
 
 const passColor = s => divergingRamp(s)[5];
@@ -253,8 +263,8 @@ function classify(info, stats, s) {
     return { breaks, colors, threshold: t };
   }
 
-  const ramp = sequentialRamp(s, info);
   if (s.method === "rank") {
+    const ramp = sequentialRamp(s, info, mostClasses(paletteOf(s, info)));
     // stops every 5th percentile; colour position = rank, so skewed data still spans the ramp
     const p = pcts(stats);
     const stops = [], colors = [];
@@ -265,12 +275,12 @@ function classify(info, stats, s) {
     }
     return stops.length > 1 ? { stops, colors, continuous: true } : { breaks: [], colors: [ramp[ramp.length - 1]] };
   }
-  const k = Math.max(2, Math.min(9, s.k));
+  const k = Math.max(2, Math.min(mostClasses(paletteOf(s, info)), s.k));
   const breaks = s.method === "equal" ? cleanBreaks(Array.from({ length: k - 1 }, (_, i) => lo + ((hi - lo) * (i + 1)) / k), stats)
     : s.method === "log" ? logBreaks(stats, k)
       : s.method === "jenks" ? jenksBreaks(stats, k)
         : quantileBreaks(stats, k);
-  return { breaks, colors: sample(ramp, breaks.length + 1) };
+  return { breaks, colors: sequentialRamp(s, info, breaks.length + 1) };
 }
 
 function colorForValue(v, cls) {
@@ -373,6 +383,17 @@ function treeRadius() {
   return ["interpolate", ["exponential", 2], ["zoom"], 14, ["max", 1, ["*", r, k(14)]], 22, ["*", r, k(22)]];
 }
 
+/** The paint that makes a target as opaque as its slider says: layer id -> properties. */
+function opacityPaint(t) {
+  const o = state[t].opacity;
+  const line = Math.min(1, 2 * o); // the thin edges stay until the colours are nearly gone
+  return {
+    buildings: { "gp-buildings": { "fill-opacity": o }, "gp-buildings-line": { "line-opacity": 0.35 * line } },
+    units: { "gp-units-fill": { "fill-opacity": o }, "gp-units-line": { "line-opacity": line } },
+    satellite: { "gp-satellite": { "raster-opacity": o } },
+  }[t];
+}
+
 function dataLayers() {
   const vis = on => (on ? "visible" : "none");
   const u = state.units;
@@ -381,7 +402,7 @@ function dataLayers() {
   if (state.catalog.satellite) {
     layers.push({
       id: "gp-satellite", type: "raster", source: "satellite", layout: { visibility: vis(state.show === "satellite") },
-      paint: { "raster-resampling": "nearest", "raster-opacity": 0.85, "raster-fade-duration": 0 },
+      paint: { "raster-resampling": "nearest", "raster-fade-duration": 0, ...opacityPaint("satellite")["gp-satellite"] },
     });
   }
   if (state.units.layer) {
@@ -391,8 +412,7 @@ function dataLayers() {
       layout: { visibility: vis(showAreas) },
       paint: {
         "fill-color": u.stats && d.info ? colorExpression(d.info, u.stats, u) : NODATA,
-        // lighter close in, where the streets under it matter
-        "fill-opacity": ["interpolate", ["linear"], ["zoom"], 12, 0.8, 16, 0.55],
+        ...opacityPaint("units")["gp-units-fill"],
       },
     });
   }
@@ -419,19 +439,22 @@ function dataLayers() {
     {
       id: "gp-buildings", type: "fill", source: "buildings", "source-layer": "features",
       layout: { visibility: vis(showBuildings) },
-      paint: { "fill-color": state.buildings.stats && b.info ? colorExpression(b.info, state.buildings.stats, state.buildings) : NODATA },
+      paint: {
+        "fill-color": state.buildings.stats && b.info ? colorExpression(b.info, state.buildings.stats, state.buildings) : NODATA,
+        ...opacityPaint("buildings")["gp-buildings"],
+      },
     },
     {
       id: "gp-buildings-line", type: "line", source: "buildings", "source-layer": "features", minzoom: 16,
       layout: { visibility: vis(showBuildings) },
-      paint: { "line-color": INK, "line-opacity": 0.35, "line-width": 0.5 },
+      paint: { "line-color": INK, "line-width": 0.5, ...opacityPaint("buildings")["gp-buildings-line"] },
     },
   );
   if (state.units.layer) {
     layers.push({
       id: "gp-units-line", type: "line", source: "units", "source-layer": "features",
       layout: { visibility: vis(showAreas) },
-      paint: { "line-color": PAPER, "line-width": 0.8 },
+      paint: { "line-color": PAPER, "line-width": 0.8, ...opacityPaint("units")["gp-units-line"] },
     });
   }
   // boundary lines: census levels solid (coarser = heavier), grids thin and dashed
@@ -600,10 +623,34 @@ function rampPreview(colors) {
   return bar;
 }
 
+/** How opaque the coloured layer is. Moving it repaints the map only, so the slider keeps its place. */
+function opacityControl(t) {
+  const s = state[t];
+  const row = el("div", { class: "opacity" });
+  const shown = el("output", { for: "opacity" });
+  const slider = el("input", { type: "range", id: "opacity", min: 0, max: 100, step: 5, value: Math.round(100 * s.opacity) });
+  const tell = () => {
+    shown.textContent = percent(+slider.value, 0);
+    slider.setAttribute("aria-valuetext", shown.textContent);
+  };
+  slider.oninput = () => {
+    s.opacity = slider.value / 100;
+    tell();
+    for (const [id, paint] of Object.entries(opacityPaint(t))) {
+      if (map.getLayer(id)) for (const [k, v] of Object.entries(paint)) map.setPaintProperty(id, k, v);
+    }
+  };
+  slider.onchange = saveView;
+  tell();
+  row.append(el("label", { class: "label", for: "opacity" }, T("ui.opacity")), slider, shown);
+  return row;
+}
+
 /** The legend and colour controls of the layer being shown. */
 function renderPanel() {
   const t = shownTarget();
   const panel = $("panel");
+  const focused = panel.contains(document.activeElement) && document.activeElement.id;
   panel.innerHTML = "";
   const s = state[t];
   const { base, flag, info } = drawn(t);
@@ -630,32 +677,34 @@ function renderPanel() {
   colours.open = state.coloursOpen;
   colours.ontoggle = () => { state.coloursOpen = colours.open; };
   colours.append(el("summary", {}, T("ui.colours_and_classes")), styleControls(t, info));
-  panel.append(legend, colours);
+  panel.append(legend, opacityControl(t), colours);
+  if (focused) $(focused)?.focus(); // drawing the panel again must not lose the keyboard's place
 }
 
 function styleControls(t, info) {
   const s = state[t];
   const grid = el("div", { class: "style-grid" });
   const boolean = info.kind === "boolean";
-  const rule = boolean || s.method === "rule";
+  const rule = byRule(s, info), current = paletteOf(s, info), most = mostClasses(current);
 
-  grid.append(el("span", { class: "label" }, T("ui.colours")));
-  const palettes = rule ? Object.keys(DIVERGING) : Object.keys(SEQUENTIAL);
-  const current = rule ? s.diverging : s.palette || (info.better ? "Blues" : "YlOrBr");
-  const pal = selectOf(palettes.map(p => [p, p]), current, v => { rule ? (s.diverging = v) : (s.palette = v); restyle(t); }, { "aria-label": T("ui.palette") });
-  const flip = el("button", { type: "button", class: "flip" + (s.reverse ? " on" : ""), title: T("ui.reverse.title"), onclick: () => { s.reverse = !s.reverse; restyle(t); } }, T("ui.reverse"));
-  grid.append(pal, flip);
-  const preview = rule ? divergingRamp(s) : sequentialRamp(s, info);
-  const pv = rampPreview(boolean ? [failColor(s), passColor(s)] : preview);
-  pv.style.gridColumn = "1 / -1";
-  grid.append(pv);
+  grid.append(el("span", { class: "label", id: "palette-label" }, T("ui.palette")));
+  const picker = el("div", { id: "palette-picker" });
+  // shown the way they would be drawn: turned round for a metric where low is good
+  const drawnAs = p => (rule ? divergingRamp(s, p) : sequentialRamp(s, info, mostClasses(p), p));
+  listPicker(picker, Object.entries(PALETTES).map(([p, group]) => ({ name: p, label: p, group: T(`ui.palette.${group}`), colors: drawnAs(p) })), current, p => {
+    if (rule) s.diverging = p; else s.palette = p;
+    restyle(t);
+  }, "palette");
+  const flip = el("button", { type: "button", id: "flip", class: "flip" + (s.reverse ? " on" : ""), "aria-pressed": s.reverse, title: T("ui.reverse.title"), onclick: () => { s.reverse = !s.reverse; restyle(t); } }, T("ui.reverse"));
+  grid.append(picker, flip);
+  if (PALETTES[current] === "qualitative" && !boolean) grid.append(el("p", { class: "method-note" }, T("ui.palette.qualitative.note")));
 
   if (!boolean) {
     grid.append(el("span", { class: "label" }, T("ui.classes")));
     const methods = METHODS.filter(m => m !== "rule" || info.threshold !== null);
-    grid.append(selectOf(methods.map(m => [m, T(`ui.method.${m}`)]), s.method, v => { s.method = v; s.range = null; restyle(t); }, { "aria-label": T("ui.classification") }));
-    const ks = [3, 4, 5, 6, 7, 8, 9].map(k => [String(k), `${k}`]);
-    const ksel = selectOf(ks, String(s.k), v => { s.k = +v; restyle(t); }, { class: "k", "aria-label": T("ui.class_count"), title: T("ui.class_count") });
+    grid.append(selectOf(methods.map(m => [m, T(`ui.method.${m}`)]), s.method, v => { s.method = v; s.range = null; restyle(t); }, { id: "classification", "aria-label": T("ui.classification") }));
+    const ks = [3, 4, 5, 6, 7, 8, 9].filter(k => k <= most).map(k => [String(k), `${k}`]);
+    const ksel = selectOf(ks, String(Math.min(s.k, most)), v => { s.k = +v; restyle(t); }, { id: "class-count", class: "k", "aria-label": T("ui.class_count"), title: T("ui.class_count") });
     ksel.disabled = s.method === "rule" || s.method === "rank";
     grid.append(ksel);
     grid.append(el("p", { class: "method-note" }, s.method === "rule"
@@ -1092,7 +1141,7 @@ function buildControls() {
 /* ---------- persistence (per browser; best effort) ---------- */
 
 const VIEW_KEY = "verdance-viz-view-2"; // -2: views from before the Show switch are not carried over
-const STYLE_KEYS = ["method", "k", "palette", "diverging", "reverse", "view"];
+const STYLE_KEYS = ["method", "k", "palette", "diverging", "reverse", "view", "opacity"];
 
 function readStore() {
   try { return JSON.parse(localStorage.getItem(VIEW_KEY) || "null") || {}; } catch (_) { return {}; }
@@ -1160,8 +1209,9 @@ async function main() {
     if (!st) return;
     if (METHODS.includes(st.method)) s.method = st.method;
     if (st.k >= 3 && st.k <= 9) s.k = st.k;
-    if (SEQUENTIAL[st.palette]) s.palette = st.palette;
-    if (DIVERGING[st.diverging]) s.diverging = st.diverging;
+    if (Object.hasOwn(PALETTES, st.palette)) s.palette = st.palette;
+    if (Object.hasOwn(PALETTES, st.diverging)) s.diverging = st.diverging;
+    if (typeof st.opacity === "number" && st.opacity >= 0 && st.opacity <= 1) s.opacity = st.opacity;
     s.reverse = !!st.reverse;
     s.view = st.view === "flag" ? "flag" : "gradient";
   };

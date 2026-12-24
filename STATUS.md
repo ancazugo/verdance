@@ -4,7 +4,8 @@
 
 - **0.5.0 is released** (2026-12-22). `master` also has the `T30_buildings` fix (PR #38), which is not in a release yet.
 - The dashboard redesign and `verdance run-all` are merged (PR #39), also not in a release yet.
-- **Branch `feature/viz-languages`** (pull request to open): the dashboard in English, Spanish, French, Italian and Portuguese, and one word per idea in all English text. Design: `docs/superpowers/specs/2026-12-24-viz-languages-design.md`; word list and how to add a language: `docs/development.md`.
+- **Branch `feature/viz-opacity-palettes`** (pull request to open): an opacity slider and every ColorBrewer palette in the dashboard.
+- The languages are merged (PR #40), not in a release yet: the dashboard in English, Spanish, French, Italian and Portuguese, and one word per idea in all English text. Design: `docs/superpowers/specs/2026-12-24-viz-languages-design.md`; word list and how to add a language: `docs/development.md`.
 - Cambridge and Bogotá have run end to end on live data (Meta CHM v2, Overture, Earth Engine), so the Overture and Earth Engine readers are no longer untested. Both now have satellite maps and H3 8 and 9 results; `run-all` itself was run in full on Cambridge (21 steps, 35 minutes), not on Bogotá.
 - All nine sections of the [review plan](docs/superpowers/plans/2026-11-28-global-3-30-300-review.md) are merged. Section 7's boxes stay open: the apparatus is built, the field observations are not collected.
 
@@ -25,6 +26,6 @@
 
 ## Next steps
 
-1. Merge `feature/viz-languages`, then release it with the redesign and the `T30_buildings` fix.
+1. Merge `feature/viz-opacity-palettes`, then release it with the languages, the redesign and the `T30_buildings` fix.
 2. Run the October studies again with `verdance run-all`.
 3. Bound T3 and Visibility for trees with no recorded height, as T30 now is, and collect field observations with `verdance sample`.

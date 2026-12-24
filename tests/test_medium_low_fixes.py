@@ -186,7 +186,8 @@ def test_m3_and_l5_app_js_classify_brush_and_layer_highlight():
         script = f"""
         const fs = require('fs');
         const src = fs.readFileSync({json.dumps(str(app_js_path))}, 'utf8');
-        const start = src.indexOf('const SEQUENTIAL =');
+        const colorbrewer = require({json.dumps(str(app_js_path.parent / "vendor/colorbrewer.js"))});
+        const start = src.indexOf('const NINE =');
         const end = src.indexOf('/* ---------- map ---------- */');
         if (start < 0 || end < 0) throw new Error('Could not slice colour/classify block');
         eval(src.slice(start, end));

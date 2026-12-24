@@ -266,10 +266,107 @@ def test_satellite_palette_change_requests_new_colours(page):
     _show(page, "Satellite")
     asked = [u for u in page.asked if "/raster/NDVI/" in u]
     assert asked and "10 m squares" in page.locator("#panel .legend").inner_text()
-    page.locator("#panel summary", has_text="Colours and classes").click()
     with page.expect_response(lambda r: "/raster/NDVI/" in r.url and "440154" in r.url) as r:
-        page.get_by_label("Palette").select_option("Viridis")
+        _pick_palette(page, "Viridis")
     assert r.value.status in (200, 204)
+
+
+BREWER = {
+    "Sequential": "Blues Greens Greys Oranges Purples Reds BuGn BuPu GnBu OrRd PuBu PuBuGn PuRd RdPu YlGn YlGnBu YlOrBr YlOrRd".split(),
+    "Diverging": "BrBG PiYG PRGn PuOr RdBu RdGy RdYlBu RdYlGn Spectral".split(),
+    "Qualitative": "Accent Dark2 Paired Pastel1 Pastel2 Set1 Set2 Set3".split(),
+}
+
+
+def _open_palettes(page):
+    if not page.locator("#palette-button").is_visible():
+        page.locator("#panel summary", has_text="Colours and classes").click()
+    page.locator("#palette-button").click()
+    return page.get_by_role("listbox", name="Palette")
+
+
+def _pick_palette(page, name):
+    _open_palettes(page).get_by_role("option", name=name, exact=True).click()
+
+
+def test_every_colorbrewer_palette_is_offered_with_its_colours(page):
+    box = _open_palettes(page)
+    offered = {g.get_attribute("aria-label"): g.get_by_role("option").all_inner_texts() for g in box.get_by_role("group").all()}
+    offered["Sequential"] = [n for n in offered["Sequential"] if n not in ("Viridis", "Magma", "Cividis")]
+    assert offered == BREWER
+    assert box.locator(".picker-option .ramp-preview").count() == 38
+
+
+def test_every_palette_has_a_colour_for_every_class(page):
+    """ColorBrewer has a list of its own for each number of classes, and some stop at eight."""
+    wrong = page.evaluate("""() => {
+        const stats = { domain: [0, 100], pcts: Array.from({ length: 101 }, (_, i) => i), quantile: [], n: 101, null: 0 };
+        const wrong = [];
+        for (const name of Object.keys(PALETTES)) for (const better of ["high", "low", null]) for (const reverse of [false, true]) {
+            const s = { ...target(1), palette: name, diverging: name, reverse };
+            for (let k = 3; k <= 9; k++) for (const method of ["quantile", "equal", "jenks", "log"]) {
+                const c = classify({ better, threshold: null }, stats, { ...s, method, k });
+                const asked = Math.min(k, mostClasses(name));
+                const own = colorbrewer[name] && colorbrewer[name][asked];
+                const flipped = (better === "low") !== reverse;
+                if (c.colors.length !== c.breaks.length + 1 || new Set(c.colors).size !== c.colors.length
+                    || (method === "equal" && (c.colors.length !== asked || (own && String(flipped ? own.slice().reverse() : own) !== String(c.colors))))) wrong.push([name, better, reverse, k, method]);
+            }
+            for (const threshold of [1, 30, 99]) {
+                const c = classify({ better, threshold }, stats, { ...s, method: "rule" });
+                if (c.colors.length !== c.breaks.length + 1 || c.colors.some(x => !/^#[0-9a-f]{6}$/.test(x))) wrong.push([name, better, reverse, threshold]);
+            }
+            const c = classify({ better, threshold: null }, stats, { ...s, method: "rank" });
+            if (c.stops.length !== c.colors.length) wrong.push([name, "rank"]);
+        }
+        return wrong;
+    }""")
+    assert wrong == []
+
+
+def test_a_chosen_palette_colours_the_map_and_is_remembered(page):
+    _pick(page, page.evaluate("metricInfo('TRACT', 'canopy_cover').label"))
+    page.get_by_text("Colours and classes").click()
+    page.get_by_label("How values are split into classes").select_option("equal")
+    _pick_palette(page, "Set2")
+    colours = page.evaluate("JSON.stringify(map.getPaintProperty('gp-units-fill', 'fill-color'))")
+    assert page.evaluate("colorbrewer.Set2[3][0]") in colours
+    assert page.evaluate("document.activeElement.id") == "palette-button"  # the keyboard stays where it was
+    assert "no order" in page.locator("#panel").inner_text()
+    assert page.get_by_label("Number of classes").locator("option").all_inner_texts()[-1] == "8"
+    page.reload()
+    _settle(page)
+    assert page.evaluate("state.units.palette") == "Set2"
+
+
+def test_opacity_is_set_and_remembered_for_each_layer(page):
+    def set_to(value):
+        page.get_by_role("slider", name="Opacity").evaluate("(e, v) => { e.value = v; e.dispatchEvent(new Event('input')); e.dispatchEvent(new Event('change')); }", value)
+
+    painted = {"Areas": ("gp-units-fill", "fill-opacity"), "Buildings": ("gp-buildings", "fill-opacity"), "Satellite": ("gp-satellite", "raster-opacity")}
+    values = {"Areas": 25, "Buildings": 50, "Satellite": 0}
+    for show, value in values.items():
+        _show(page, show)
+        assert page.evaluate("([id, p]) => map.getPaintProperty(id, p)", painted[show]) == page.evaluate("state[shownTarget()].opacity")
+        set_to(value)
+        assert page.locator("#panel output").inner_text() == f"{value}%"
+        assert page.evaluate("([id, p]) => map.getPaintProperty(id, p)", painted[show]) == value / 100
+    page.reload()
+    _settle(page)
+    for show, value in values.items():
+        _show(page, show)
+        assert page.get_by_role("slider", name="Opacity").input_value() == str(value)
+        assert page.evaluate("([id, p]) => map.getPaintProperty(id, p)", painted[show]) == value / 100
+    assert page.problems == []
+
+
+def test_the_opacity_slider_works_from_the_keyboard(page):
+    slider = page.get_by_role("slider", name="Opacity")
+    before = int(slider.input_value())
+    slider.focus()
+    page.keyboard.press("ArrowLeft")
+    page.keyboard.press("ArrowLeft")
+    assert int(slider.input_value()) == before - 10 and page.evaluate("state[shownTarget()].opacity") == (before - 10) / 100
 
 
 @pytest.mark.parametrize("method", ["quantile", "equal", "jenks", "log", "rank"])
@@ -357,6 +454,9 @@ def _every_view(page, t):
         page.locator("#panel summary").click() if what == "ui.buildings" else None
         _open_picker(page)
         yield what, "list"
+        page.keyboard.press("Escape")
+        page.locator("#palette-button").click()
+        yield what, "palettes"
         page.keyboard.press("Escape")
         for layer in layers or ["pixel"]:
             page.evaluate("""l => l === "pixel" ? showPixel({lng: -0.126, lat: 51.504})

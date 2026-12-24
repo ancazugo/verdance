@@ -44,7 +44,15 @@ The counts behind a percentage (buildings that meet it, do not meet it, or have 
 
 The legend shows the classes and a histogram; drag across it to show only part of the range. Rule results are drawn as a gradient of the value they test (trees nearby, canopy, distance to a park, or how many of the three parts are met) with how many buildings meet it beside them; switch to **Yes / no** for two colours.
 
-**Colours and classes** holds the palette (ColorBrewer, viridis, magma, cividis; reversible) and the classes: quantile, equal interval, natural breaks, logarithmic, continuous by rank, or **rule threshold**, which splits the colours at 3 trees, 30% or 300 m.
+**Opacity**, under the legend, sets how much of the basemap shows through the coloured layer. Buildings, Areas and Satellite each keep their own.
+
+**Colours and classes** holds the palette and the classes. Every [ColorBrewer](https://colorbrewer2.org/) palette is there, plus Viridis, Magma and Cividis, and each can be reversed:
+
+- **Sequential**: light to dark, for low to high.
+- **Diverging**: two colours that meet in the middle, for values either side of the rule's threshold.
+- **Qualitative**: colours with no order, to tell classes apart. Some have eight colours at most, which then limits the number of classes.
+
+The rule's threshold colours remember a palette of their own, separate from the other ways to split values. The classes are: quantile, equal interval, natural breaks, logarithmic, continuous by rank, or **rule threshold**, which splits the colours at 3 trees, 30% or 300 m.
 
 ### Map layers
 

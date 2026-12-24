@@ -1,4 +1,4 @@
-/* The metric list, and the explanation every metric name carries. The words come from the server. */
+/* The lists of metrics and palettes, and the explanation every metric name carries. The words come from the server. */
 "use strict";
 
 /* ---------- explanations ---------- */
@@ -83,25 +83,41 @@ document.addEventListener("keydown", e => {
   e.stopPropagation(); // the first Escape closes the explanation, the next one what is under it
 }, true);
 
-/* ---------- metric list ---------- */
+/* ---------- lists ---------- */
 
-/** A button naming the current metric, which opens the list of them under their group headings. */
+/** The metric list: hidden metrics can be the current one but are not offered. */
 function metricPicker(container, metrics, current, onPick) {
-  const offered = metrics.filter(m => !m.hidden);
   const chosen = metrics.find(m => m.name === current);
-  const button = Object.assign(document.createElement("button"), { type: "button", className: "picker-button" });
-  button.append(Object.assign(document.createElement("span"), { textContent: chosen ? chosen.label : T("ui.no_results") }));
-  button.setAttribute("aria-haspopup", "listbox");
-  button.setAttribute("aria-expanded", "false");
-  button.setAttribute("aria-labelledby", "metric-label metric-current");
-  button.firstChild.id = "metric-current";
-  button.disabled = !offered.length;
-  const hadFocus = container.contains(document.activeElement); // picking a metric draws the button again
-  container.replaceChildren(button);
+  const button = listPicker(container, metrics, current, onPick, "metric");
   if (chosen && chosen.basis !== "pixel") { // satellite figures are all of one kind
     container.append(Object.assign(document.createElement("p"), { id: "metric-kind", className: "hint", textContent: chosen.group }));
     button.setAttribute("aria-describedby", "metric-kind");
   }
+}
+
+/** A name with, for a palette, a strip of its colours. */
+function namedItem(element, item) {
+  element.textContent = item.label;
+  if (item.colors) element.append(rampPreview(item.colors));
+  return element;
+}
+
+/**
+ * A button naming the current item, which opens the list of them under their group headings.
+ * An item has a `name`, `label` and `group`, and may have an explanation (`explain`) or `colors`.
+ * The element with the id `<id>-label` names the list.
+ */
+function listPicker(container, items, current, onPick, id) {
+  const offered = items.filter(m => !m.hidden);
+  const chosen = items.find(m => m.name === current);
+  const button = Object.assign(document.createElement("button"), { type: "button", id: `${id}-button`, className: "picker-button" });
+  button.append(namedItem(Object.assign(document.createElement("span"), { id: `${id}-current` }), chosen || { label: T("ui.no_results") }));
+  button.setAttribute("aria-haspopup", "listbox");
+  button.setAttribute("aria-expanded", "false");
+  button.setAttribute("aria-labelledby", `${id}-label ${id}-current`);
+  button.disabled = !offered.length;
+  const hadFocus = container.contains(document.activeElement); // picking a metric draws the button again
+  container.replaceChildren(button);
   if (hadFocus) button.focus();
 
   let list = null, options = [], active = -1;
@@ -112,7 +128,7 @@ function metricPicker(container, metrics, current, onPick) {
     const option = options[active];
     list.setAttribute("aria-activedescendant", option.id);
     if (scroll) option.scrollIntoView({ block: "nearest" });
-    openTip(option, offered[active], true);
+    if (offered[active].explain) openTip(option, offered[active], true);
   }
 
   function close(refocus) {
@@ -137,7 +153,7 @@ function metricPicker(container, metrics, current, onPick) {
   function open() {
     list = Object.assign(document.createElement("div"), { className: "picker-list", tabIndex: -1 });
     list.setAttribute("role", "listbox");
-    list.setAttribute("aria-labelledby", "metric-label");
+    list.setAttribute("aria-labelledby", `${id}-label`);
     options = [];
     let group = null;
     offered.forEach((m, i) => {
@@ -149,7 +165,7 @@ function metricPicker(container, metrics, current, onPick) {
         group.append(Object.assign(document.createElement("div"), { className: "picker-group", textContent: m.group }));
         list.append(group);
       }
-      const option = Object.assign(document.createElement("div"), { id: `metric-option-${i}`, className: "picker-option", textContent: m.label });
+      const option = namedItem(Object.assign(document.createElement("div"), { id: `${id}-option-${i}`, className: "picker-option" }), m);
       option.setAttribute("role", "option");
       option.setAttribute("aria-selected", String(m.name === current));
       // moving the mouse highlights; a list scrolling under a still mouse does not
@@ -161,7 +177,7 @@ function metricPicker(container, metrics, current, onPick) {
     document.body.append(list);
     const b = button.getBoundingClientRect();
     const below = innerHeight - b.bottom - 8, above = b.top - 8;
-    const up = below < 220 && above > below;
+    const up = below < 320 && above > below;
     Object.assign(list.style, {
       left: `${b.left}px`, width: `${b.width}px`, maxHeight: `${up ? above : below}px`,
       ...(up ? { bottom: `${innerHeight - b.top}px` } : { top: `${b.bottom - 1}px` }),
@@ -189,4 +205,5 @@ function metricPicker(container, metrics, current, onPick) {
     e.preventDefault();
     open();
   });
+  return button;
 }

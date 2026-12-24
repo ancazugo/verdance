@@ -87,6 +87,15 @@ select:disabled { color: var(--ink-2); border-color: var(--rule); }
 .style-grid .label { grid-column: 1 / -1; margin-bottom: 0; }
 .ramp-preview { display: flex; height: 8px; margin-top: 4px; border: 1px solid var(--rule); }
 .ramp-preview span { flex: 1; }
+#palette-picker { min-width: 0; }
+.picker-option:has(.ramp-preview) { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.picker-option .ramp-preview { flex: 0 0 62%; margin: 0; }
+#palette-current { flex: 1; min-width: 0; }
+
+.opacity { display: grid; grid-template-columns: auto 1fr 3em; gap: 8px; align-items: center; margin: 0 0 10px; }
+.opacity .label { margin: 0; }
+.opacity input { width: 100%; min-width: 0; margin: 0; accent-color: var(--ink); cursor: pointer; }
+.opacity output { text-align: right; white-space: nowrap; }
 .flip {
   padding: 2px 7px; background: var(--paper); border: 1px solid var(--ink); border-radius: 0; cursor: pointer; white-space: nowrap;
 }
