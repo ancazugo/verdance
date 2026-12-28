@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 2026-12-28 · `verdance validate` asks for an Earth Engine project and boundaries for `Spectral` only when its images come from there (`validation.py`, `cli.py`).
 - 2026-12-28 · Another satellite filter makes `run-all` measure only `Spectral` and what reads it again (`run_all.py`).
 
 ### Fixed

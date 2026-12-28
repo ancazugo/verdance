@@ -310,6 +310,7 @@ def test_c5_cli_spectral_reads_existing_census_parquet_without_geometry(tmp_path
 study_area_name: "Test"
 crs: "{CRS}"
 gee_boundaries_asset: "projects/test/assets/bounds"
+spectral: {{source: earth_engine}}
 data:
   census_boundaries: "{db / 'census_boundaries.parquet'}"
 columns:

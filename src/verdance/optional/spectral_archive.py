@@ -83,6 +83,7 @@ class Problems:
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def add(self, scene: str, why: str) -> None:
+        """Note an image that is left out, and why; it is reported once."""
         with self._lock:
             if scene not in self.unread:
                 logger.warning(f"Spectral: image {scene} could not be read and is left out: {why}")

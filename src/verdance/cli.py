@@ -1019,12 +1019,14 @@ def validate(
     if not has_java:
         warnings.append("No Java found (JAVA_HOME unset/invalid and `java` not on PATH) — Spark processes will fail. Install JDK 17.")
 
-    # GEE-backed sources need authentication + a project
+    # Earth Engine sources need authentication and a project
+    from .optional.spectral_settings import resolve
+
     gee_height_sources = {s.source for s in cfg.heights.sources} & {"gba", "utglobus", "open_buildings_temporal", "ghs_built_h"}
     gee_sources = [n for n, v in [
         ("data.buildings: open_buildings", is_open_buildings(cfg.data.buildings)),
         ("data.canopy_height_ee_path", bool(cfg.data.canopy_height_ee_path)),
-        ("gee_boundaries_asset (Spectral)", bool(cfg.gee_boundaries_asset)),
+        ("satellite images", resolve(cfg.spectral).source == "earth_engine"),
         (f"heights.sources ({sorted(gee_height_sources)})", bool(gee_height_sources)),
     ] if v]
     if gee_sources and not (cfg.gee_project or os.getenv("GEE_PROJECT_NAME")):

@@ -79,3 +79,20 @@ def test_validate_flags_missing_file(tmp_path):
     result = runner.invoke(app, ["validate", "-c", str(path)])
     assert result.exit_code == 1
     assert "data.buildings" in result.output
+
+
+def test_validate_asks_for_earth_engine_only_when_the_images_come_from_it(tmp_path, monkeypatch):
+    monkeypatch.setattr("os.getenv", lambda name, default=None: default)
+    _write_inputs(tmp_path)
+    path = _cfg(tmp_path)
+    base = path.read_text()
+
+    def said(extra):
+        path.write_text(base + extra)
+        return runner.invoke(app, ["validate", "-c", str(path)]).output
+
+    open_archive = said("gee_boundaries_asset: a/b\n")
+    assert "satellite images" not in open_archive and "Spectral: needs" not in open_archive
+    without_boundaries = said("spectral: {source: earth_engine}\n")
+    assert "Spectral: needs gee_boundaries_asset" in without_boundaries
+    assert "satellite images" in without_boundaries and "no gee_project set" in without_boundaries
