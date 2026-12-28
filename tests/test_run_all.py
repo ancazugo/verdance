@@ -36,7 +36,7 @@ def _raw(tmp_path, **changes):
         "gee_project": "a-project", "gee_boundaries_asset": "projects/x/assets/y",
     }
     for key, value in changes.items():
-        raw[key] = {**raw[key], **value} if isinstance(value, dict) else value
+        raw[key] = {**raw.get(key, {}), **value} if isinstance(value, dict) else value
     return raw
 
 
@@ -123,7 +123,7 @@ def test_canopy_from_trees_waits_for_the_trees(tmp_path):
 
 
 def test_unsupported_steps_are_skipped_with_the_reason(tmp_path):
-    cfg, path = _config(tmp_path, data={"roads": None}, gee_boundaries_asset=None)
+    cfg, path = _config(tmp_path, data={"roads": None}, gee_boundaries_asset=None, spectral={"source": "earth_engine"})
     steps = _plan(cfg)
     assert "data.roads" in steps["T300"].skip
     assert "T300" in steps["Merge"].skip and "T300" in steps["Merge_h3_8"].skip
@@ -134,7 +134,7 @@ def test_unsupported_steps_are_skipped_with_the_reason(tmp_path):
 
 
 def test_steps_needing_earth_engine_are_skipped_without_a_project(tmp_path, monkeypatch):
-    cfg, _ = _config(tmp_path, gee_project=None)
+    cfg, _ = _config(tmp_path, gee_project=None, spectral={"source": "earth_engine"})
     steps = _plan(cfg)
     assert "gee_project" in steps["Spectral"].skip
     assert "gee_project" in steps["Visibility_50m"].skip  # its default terrain is on Earth Engine
@@ -167,7 +167,7 @@ def test_rule_choices_reach_every_merge(tmp_path):
 
 
 def test_counting_trees_in_view_needs_visibility(tmp_path, monkeypatch):
-    monkeypatch.setattr("verdance.run_all._why_unsupported", lambda cfg, p: "no heights" if p == "Visibility" else None)
+    monkeypatch.setattr("verdance.run_all._why_unsupported", lambda cfg, p, source: "no heights" if p == "Visibility" else None)
     cfg, _ = _config(tmp_path)
     assert "Visibility_50m" in _plan(cfg, rule_t3_metric="visibility")["Merge"].skip
     assert _plan(cfg)["Merge"].skip is None

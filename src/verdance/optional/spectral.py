@@ -96,6 +96,23 @@ def season_windows(season_start: str, season_end: str, years: list[int]) -> list
     return windows
 
 
+def _month_windows(start: str, end: str, months: list[int] | tuple[int, ...]) -> list[tuple[str, str]]:
+    """The parts of `start`..`end` (end excluded) that fall in `months`, months in a row joined."""
+    opens, closes = date.fromisoformat(start), date.fromisoformat(end)
+    windows: list[tuple[date, date]] = []
+    first = opens.replace(day=1)
+    while first < closes:
+        after = date(first.year + first.month // 12, first.month % 12 + 1, 1)
+        if first.month in months:
+            part = max(first, opens), min(after, closes)
+            if windows and windows[-1][1] == part[0]:
+                windows[-1] = (windows[-1][0], part[1])
+            else:
+                windows.append(part)
+        first = after
+    return [(a.isoformat(), b.isoformat()) for a, b in windows]
+
+
 def date_windows(
     start_date: str,
     end_date: str,
@@ -103,18 +120,24 @@ def date_windows(
     season_start: str | None = None,
     season_end: str | None = None,
     years: list[int] | tuple[int, ...] = (),
+    months: list[int] | tuple[int, ...] = (),
 ) -> list[tuple[str, str]]:
-    """The date ranges to query: the configured season per year, or the plain range.
+    """The date ranges to query, from the most specific of a season, years and a plain period.
 
-    The seasonal window wins where one is configured, because it is the more
-    specific statement of the same thing. Note that `season_end` is inclusive
-    (extended by one day for Earth Engine's half-open `filterDate`), whereas
-    a plain `(start_date, end_date)` range is passed directly to Earth Engine
-    with `end_date` exclusive.
+    `months` narrows years or a period to those calendar months; a stretch of
+    months across the new year is a season instead. Every range excludes its
+    end: `season_end` is inclusive as written and extended by one day, whereas
+    a plain `end_date` is passed on as it is.
     """
     if season_start and season_end:
         return season_windows(season_start, season_end, list(years))
-    return [(start_date, end_date)]
+    periods = [(f"{y}-01-01", f"{y + 1}-01-01") for y in sorted(set(years))] or [(start_date, end_date)]
+    if not months:
+        return periods
+    windows = [w for start, end in periods for w in _month_windows(start, end, months)]
+    if not windows:
+        raise ValueError(f"spectral.months {sorted(months)} do not fall between {start_date} and {end_date}")
+    return windows
 
 
 def _window_filter(windows: list[tuple[str, str]]) -> "ee.Filter":
@@ -260,8 +283,8 @@ def composite_indices(
     """Composite each index over the collection, with a clear-observation count band.
 
     Each index is composited independently per pixel with `composite`: "max"
-    (default; the greenest-pixel style composite used by earlier verdance
-    results) or "median". Bands are scaled to reflectance via `scaleAndOffset()`
+    (the greenest-pixel style composite used by earlier verdance results),
+    "median", "mean" or a percentile such as "p90". Bands are scaled to reflectance via `scaleAndOffset()`
     before calling `spectralIndices()` (required by eemont for indices with
     additive or scale constants such as EVI/SAVI, and for Landsat C2 SR). The
     extra `clear_observations` band counts how many screened observations each
@@ -269,8 +292,9 @@ def composite_indices(
     glimpse — and is 0 where the pixel was never seen clear (including when 0
     scenes matched the region), which is how "unknown" is told from "low".
     """
-    if composite not in ("max", "median"):
-        raise ValueError(f"composite must be 'max' or 'median', got {composite!r}")
+    from .spectral_settings import parse_composite
+
+    quantile = parse_composite(composite)
     if not spectral_indexes:
         raise ValueError("Spectral: no spectral index requested")
     import ee
@@ -282,7 +306,10 @@ def composite_indices(
         collection = collection.scaleAndOffset()
 
     indices = collection.spectralIndices(spectral_indexes).select(spectral_indexes)
-    image = indices.max() if composite == "max" else indices.median()
+    if composite in ("max", "median", "mean"):
+        image = getattr(indices, composite)()
+    else:  # Earth Engine names the result NDVI_p90
+        image = indices.reduce(ee.Reducer.percentile([round(quantile * 100)])).rename(spectral_indexes)
     counts = indices.select([spectral_indexes[0]]).count().rename(OBSERVATIONS_COLUMN).unmask(0)
     non_empty = image.addBands(counts)
     # Empty collections return a 0-band image from `.count()`, which fails

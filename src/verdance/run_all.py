@@ -19,6 +19,7 @@ from pathlib import Path
 from .config.requirements import missing_inputs
 from .config.schema import VerdanceConfig, is_open_buildings
 from .dggs import parse_grid
+from .optional.spectral_settings import SpectralSettings, resolve
 from .utils import provenance
 from .utils.manifest import BUFFERED_PROCESSES, manifest_path, read_module_status
 from .utils.run_status import region_output_path
@@ -89,14 +90,14 @@ def _holds_other_trees(cfg: VerdanceConfig) -> bool:
     return not started_here and not manifest_path(Path(cfg.data.trees_dir)).exists()
 
 
-def _earth_engine_need(cfg: VerdanceConfig, process: str) -> str | None:
+def _earth_engine_need(cfg: VerdanceConfig, process: str, spectral_source: str) -> str | None:
     """What `process` would read from Earth Engine under this config, or None."""
     from .terrain import DEM_SOURCES
 
     if process == "Trees":
         return None
     if process == "Spectral":
-        return "satellite images"
+        return "spectral.source earth_engine" if spectral_source == "earth_engine" else None
     if is_open_buildings(cfg.data.buildings):
         return "data.buildings: open_buildings"
     if process in ("T30", "T30_buildings") and str(provenance._canopy_source_id(cfg)).startswith("gee:"):
@@ -109,12 +110,14 @@ def _earth_engine_need(cfg: VerdanceConfig, process: str) -> str | None:
     return None
 
 
-def _why_unsupported(cfg: VerdanceConfig, process: str) -> str | None:
+def _why_unsupported(cfg: VerdanceConfig, process: str, spectral_source: str) -> str | None:
     from .utils.constants import get_gee_project_name
 
     if missing := missing_inputs(cfg, process):
         return "the config does not set " + "; ".join(missing)
-    need = _earth_engine_need(cfg, process)
+    if process == "Spectral" and spectral_source == "earth_engine" and not cfg.gee_boundaries_asset:
+        return "the config does not set gee_boundaries_asset, which Spectral needs with Earth Engine"
+    need = _earth_engine_need(cfg, process, spectral_source)
     if need and not (cfg.gee_project or get_gee_project_name()):
         return f"{need} needs Google Earth Engine, and gee_project is not set"
     if process == "Trees" and _holds_other_trees(cfg):
@@ -131,6 +134,7 @@ def plan_steps(
     rule_t3_metric: str = "proximity",
     rule_distance: str = "euclidean",
     grids: list[str] | None = None,
+    spectral: SpectralSettings | None = None,
     spectral_args: tuple[str, ...] = (),
     geo_level: str | None = None,
     n_workers: int = 1,
@@ -138,8 +142,10 @@ def plan_steps(
     """The steps of a full run in order, census units first and then each grid.
 
     `grids` defaults to the config's, with any grid the config names with
-    `dggs` added. Raises ValueError for options that cannot produce the rule.
+    `dggs` added. `spectral` is what the config and `spectral_args` together
+    come to. Raises ValueError for options that cannot produce the rule.
     """
+    spectral_source = (spectral or resolve(cfg.spectral)).source
     buffers = tuple(dict.fromkeys(buffers))
     if not buffers or min(buffers) < 0:
         raise ValueError(f"buffers must be one or more distances >= 0, got {list(buffers)}")
@@ -164,7 +170,7 @@ def plan_steps(
         cells = ("--dggs", grid[0], "--dggs_resolution", str(grid[1])) if grid else ("--dggs", "none")
         distance = ("--buffer", str(buffer)) if buffer is not None else ()
         steps[name] = Step(name, process, ("-p", process, *level, *distance, *cells, *args), tuple(after),
-                           skip or _why_unsupported(cfg, process))
+                           skip or _why_unsupported(cfg, process, spectral_source))
         return name
 
     canopy_after = ("Trees",) if _canopy_from_trees(cfg) else ()
@@ -220,6 +226,8 @@ class _Finished:
             settings.pop(name, None)
         for name in ("geo_level_labels", "geo_level_names"):
             settings["columns"].pop(name, None)
+        # read by the Spectral step alone, so another satellite filter does not repeat the rest
+        self._satellite = [settings.pop("spectral"), settings.pop("gee_boundaries_asset")]
         self._common = [settings, provenance.inputs_key(cfg), __version__]
         self._chm: list | None = None
 
@@ -247,7 +255,8 @@ class _Finished:
         if "--n_workers" in args:  # speed, not results
             i = args.index("--n_workers")
             args = [a for a in args[:i] + args[i + 2:] if a != "--parallel"]
-        return provenance._key([*self._common, args, self._files(step.process)])
+        satellite = self._satellite if step.process == "Spectral" and not step.grid else []
+        return provenance._key([*self._common, *satellite, args, self._files(step.process)])
 
     def output(self, step: Step) -> Path | None:
         """The file a step writes last, or None if it is not there."""

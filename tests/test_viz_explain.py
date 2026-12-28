@@ -87,6 +87,36 @@ def test_the_yearly_peak_is_not_read_as_water():
         assert "bare or wet" not in explain(index, "Spectral", "pixel", record | {"composite": "median"})["read"]
 
 
+@pytest.mark.parametrize("composite, says", [
+    ("mean", "keeps its average value"), ("p90", "the value that 90% of its values stay below"),
+])
+def test_satellite_explanation_names_the_other_composites(composite, says):
+    e = explain("NDVI", "Spectral", "pixel", {"windows": [["2024-01-01", "2024-12-31"]], "composite": composite})
+    assert says in e["how"] and "greenest" not in e["read"]
+
+
+def test_satellite_explanation_says_where_the_images_came_from():
+    record = {"windows": [["2024-01-01", "2024-12-31"]], "sensor": "Sentinel-2 L2A", "source": "aws"}
+    source = explain("NDVI", "Spectral", "pixel", record)["source"]
+    assert "Sentinel-2" in source and "Amazon" in source and "Earth Engine" not in source
+    old = explain("NDVI", "Spectral", "pixel", {"sensor": "COPERNICUS/S2_HARMONIZED", "windows": []})["source"]
+    assert "Earth Engine" in old
+
+
+def test_satellite_explanation_names_the_cloud_filter():
+    record = {"windows": [["2024-01-01", "2024-12-31"]], "scene_cloud_coverage": 60.0, "cloud_mask": "scl"}
+    assert "more than 60% cloudy were left out" in explain("NDVI", "Spectral", "pixel", record)["how"]
+    everything = explain("NDVI", "Spectral", "pixel", record | {"scene_cloud_coverage": 100.0, "cloud_mask": "none"})["how"]
+    assert "cloudy were left out" not in everything
+    assert "cloud-free" not in everything and "Clouds were not removed" in everything
+
+
+def test_a_period_ends_on_its_last_day():
+    """The record keeps the day after the period: June is 1 June up to, not including, 1 July."""
+    how = explain("NDVI", "Spectral", "pixel", {"windows": [["2024-06-01", "2024-07-01"]]})["how"]
+    assert "1 June 2024 to 30 June 2024" in how
+
+
 def test_satellite_explanation_without_a_record_claims_no_dates():
     e = explain("NDVI", "Spectral", "area")
     assert "None" not in " ".join(e.values()) and "period" not in e["how"]

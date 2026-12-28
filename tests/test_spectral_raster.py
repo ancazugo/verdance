@@ -30,7 +30,7 @@ CRS = "EPSG:27700"
 X0, Y0 = 530000, 180000
 BANDS = ("NDVI", "NDWI", "NDBI", "clear_observations")
 PARAMS = {
-    "windows": [["2024-01-01", "2024-12-31"]], "imagery_ee_path": "COPERNICUS/S2_HARMONIZED",
+    "source": "earth_engine", "windows": [["2024-01-01", "2024-12-31"]], "imagery_ee_path": "COPERNICUS/S2_HARMONIZED",
     "cloud_coverage": 60.0, "spectral_indexes": ["NDVI", "NDWI", "NDBI"], "composite": "max",
     "cloud_mask": "cloud_score_plus", "cloud_score_band": "cs_cdf", "cloud_score_threshold": 0.6,
     "mask_shadows": True, "min_observations": 1,
@@ -272,7 +272,7 @@ def _study(tmp_path):
                      crs=CRS).to_parquet(db / "census_boundaries.parquet")
     cfg = tmp_path / "cfg.yaml"
     cfg.write_text(
-        f"study_area_name: T\ncrs: {CRS}\ngee_boundaries_asset: a/b\n"
+        f"study_area_name: T\ncrs: {CRS}\ngee_boundaries_asset: a/b\nspectral: {{source: earth_engine}}\n"
         f"data: {{census_boundaries: {db / 'census_boundaries.parquet'}}}\ncolumns: {{geo_levels: [LSOA]}}\n"
         f"output: {{base_dir: {tmp_path}}}\n"
     )
