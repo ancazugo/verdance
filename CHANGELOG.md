@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading from 0.6.0
+
+- **`Spectral` now reads images from the open archive on Amazon**, with no account, and keeps
+  each pixel's median instead of its maximum. Its numbers are not comparable with earlier
+  ones. To go on as before, set `spectral.source: earth_engine`; a config with
+  `cloud_mask: cloud_score_plus` or a run with `--imagery_ee_path` does so by itself.
+- **Dates on the command line now win over a season in the config.** Before, the config's
+  season was used and the dates were ignored.
+
+### Added
+
+- 2026-12-28 · Satellite images from the open Sentinel-2 archive on Amazon, the new default for `Spectral` and `run-all`: no account and no quota (`optional/spectral_archive.py`, `optional/spectral_settings.py`, `optional/spectral_raster.py`, `cli.py`, `run_all.py`).
+- 2026-12-28 · More control over the images, in the config's `spectral` section and as options of `run` and `run-all`: `--spectral_source`, `--years`, `--months`, `--season_start`, `--season_end`, `--max_cloud` (`--cloud_coverage` still works), `--cloud_mask`, `--min_observations`; `--composite` also takes `mean` and percentiles such as `p90`, with either source (`config/schema.py`, `config/loader.py`, `cli.py`, `optional/spectral.py`).
+- 2026-12-28 · `run-all --dry_run` says how many satellite images match, and from which days (`cli.py`).
+- 2026-12-28 · The results' `verdance_spectral` record gains `source`, and the dashboard says where the images came from, the cloud limit and the new composites, in all five languages (`merge.py`, `viz/explain.py`, `viz/store.py`, `viz/locales/`).
+
+### Changed
+
+- 2026-12-28 · Another satellite filter makes `run-all` measure only `Spectral` and what reads it again (`run_all.py`).
+
+### Fixed
+
+- 2026-12-28 · The dashboard gives the last day of a season, not the day after it, and no longer calls images cloud-free when clouds were not removed (`viz/explain.py`).
+
 ## [0.6.0] - 2026-12-24
 
 A simpler dashboard in five languages, one command for a whole study, and a fix to the

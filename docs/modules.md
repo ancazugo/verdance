@@ -10,7 +10,7 @@
 | `Tree_count` | Total tree count per census area, each tree counted once in the area containing its centroid (no size filter, unlike T3) | area code, `tree_count` |
 | `Heights` | A height for every building footprint from an ordered chain of sources (footprint attributes, GlobalBuildingAtlas, UT-GLOBUS, Open Buildings 2.5D Temporal, GHS-BUILT-H, local files) | `database/building_heights_<key>.parquet`: `building_id`, `building_height`, `height_source`, `height_quality`, `height_res_m` |
 | `Visibility` *(optional)* | Trees within `--buffer` metres that can be seen from some window of each building, with buildings and trees blocking the view | `building_id`, `visible_trees`, `visible_trees_ground`, `candidate_trees`, `n_floors`, `building_height`, `height_source`, area code |
-| `Spectral` *(optional)* | Spectral indices (NDVI, NDWI, …) per census area via Google Earth Engine: a per-pixel temporal composite of the observations screened clear of cloud and shadow (`--composite max`, the default, or `median`), then the spatial median over each area | area code, one column per index, `clear_observations`; the composite itself as `database/spectral_raster.tif` |
+| `Spectral` *(optional)* | Spectral indices (NDVI, NDWI, …) per census area from Sentinel-2 images, read from the open archive on Amazon (no account) or Google Earth Engine: each 10 m pixel's cloud-free values over the period are combined into one (`--composite`, the median unless set), then the spatial median is taken over each area | area code, one column per index, `clear_observations`; the composite itself as `database/spectral_raster.tif` |
 | `Merge` | Evaluates the 3-30-300 rule per building and consolidates all module outputs into `database/T3_30_300_buildings.parquet` and `database/T3_30_300_spectral.parquet` | one row per building and one row per area (see [Merge](#merge-and-the-3-30-300-rule)) |
 
 
@@ -31,7 +31,7 @@ It measures T3, T30_buildings and Visibility at 50 m and 100 m (`--buffers`), de
 - The first full run on a study made step by step with `verdance run` measures everything again, trees included, and replaces those results, because the settings that made them are only partly recorded. To only add grids to such a study, run `T30`, `Tree_count`, `Spectral` and `Merge` with `--dggs` instead (see below).
 - If the inputs changed, `database/` is rebuilt without asking.
 - Files of regions that are no longer measured, for example from a run split by another `--geo_level`, are moved to an `earlier` folder inside the module's own, so that they are not counted twice.
-- `--geo_level` splits the work by a finer level when a region is too large for memory. The satellite options are those of `Spectral`: `--start_date`, `--end_date`, `--cloud_coverage`.
+- `--geo_level` splits the work by a finer level when a region is too large for memory. Every satellite option of `Spectral` works here too (see [Choosing the images](#choosing-the-images)), and `--dry_run` says how many images match before anything is downloaded.
 
 To run one module at a time instead, run `Merge` last. `verdance run --help` lists every option.
 
@@ -44,7 +44,7 @@ verdance run -c config.yaml -p T300
 verdance run -c config.yaml -p Tree_count
 verdance run -c config.yaml -p Heights         # building heights (Visibility builds them if missing)
 verdance run -c config.yaml -p Visibility --buffer 50   # optional: trees in view
-verdance run -c config.yaml -p Spectral        # optional, needs Earth Engine
+verdance run -c config.yaml -p Spectral        # optional, no account needed
 verdance run -c config.yaml -p Merge --t3_buffers 100 --rule_t3_buffer 100
 verdance viz -c config.yaml
 ```
@@ -65,7 +65,7 @@ Useful options:
 - `--vis_engine raster|vector` — Visibility engine (default `visibility.engine`, i.e. `raster`; see [Tree visibility](#tree-visibility-visibility-optional))
 - `--low_threshold` / `--high_threshold` — canopy-height band in metres for T30/T30_buildings binarisation (default 3–60)
 - `--gee_scale` — download resolution in metres for the T30/T30_buildings Earth Engine canopy source (default `1.0`; raise to e.g. `10` for faster, lighter downloads over large regions — canopy is still thresholded at native resolution and each coarse pixel stores its canopy fraction, so cover stays unbiased)
-- `--composite max|median`, `--start_date`, `--end_date`, `--imagery_ee_path`, `--cloud_coverage`, `--spectral_indexes` — Spectral temporal composite, Sentinel-2 date window, Earth Engine collection, scene-level cloud filter and indices to compute. Per-pixel cloud screening, the observation floor and a seasonal window that may cross the new year are config-only, in the [`spectral` block](#spectral-indices-spectral-optional)
+- `--spectral_source`, `--years`, `--months`, `--season_start`, `--season_end`, `--max_cloud`, `--cloud_mask`, `--composite`, … — which satellite images Spectral uses and how it combines them (see [Choosing the images](#choosing-the-images))
 - `--rule_t3_buffer`, `--rule_t3_metric`, `--rule_t30_buffer`, `--rule_distance` — how Merge evaluates the rule per building (see [Merge](#merge-and-the-3-30-300-rule))
 - `--log_level` — console log verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`)
 
@@ -368,21 +368,90 @@ These runs used flat ground and no context ring. With FABDEM terrain and the 100
 
 ## Spectral indices (Spectral, optional)
 
-A spectral index is an average of what a satellite saw. Two things decide
-whether that average means anything: which pixels were looking at the ground,
-and which part of the year they were looking in.
+A spectral index summarises what a satellite saw. What it means depends on where
+the images come from, which part of the year they were taken in, and which
+pixels were looking at the ground.
+
+### Where the images come from
+
+| `source` | What it is | What it needs |
+| --- | --- | --- |
+| `aws` *(default)* | The [open Sentinel-2 archive on Amazon](https://registry.opendata.aws/sentinel-2-l2a-cogs/): surface reflectance (Level-2A), found through the [Earth Search](https://element84.com/earth-search/) catalogue. Only the part of each image over the study area is downloaded | An internet connection. No account, and nothing to pay |
+| `earth_engine` | Any Sentinel-2 or Landsat collection on Google Earth Engine (`--imagery_ee_path`; `COPERNICUS/S2_HARMONIZED` unless set) | `gee_project`, and the boundaries uploaded as `gee_boundaries_asset`. Free use has a [monthly quota](https://developers.google.com/earth-engine/guides/noncommercial_tiers) |
+
+Set it as `spectral.source` or `--spectral_source`. A config that sets
+`cloud_mask: cloud_score_plus`, or a run with `--imagery_ee_path`, uses Earth
+Engine without being asked to, because only Earth Engine has those.
+
+With their own defaults the two do not give the same numbers, so use one source for all the areas and
+years you compare. They differ in three defaults, shown below, and in the images:
+Amazon's are corrected for the atmosphere, while the default collection on Earth
+Engine is not, which makes vegetation look less green.
+
+With the same settings and the same kind of image they agree. Over Cambridge's
+426 output areas in 2024, Amazon and Earth Engine's `COPERNICUS/S2_SR_HARMONIZED`
+(both `scl`, median, at most 60% cloudy) differ by 0.001 NDVI at the median and by
+less than 0.015 in nine areas out of ten. With each source's defaults for cloud
+masking and compositing, Earth Engine's default collection, and images at most 60%
+cloudy from both, Amazon's NDVI was
+0.04 lower in Cambridge and 0.06 lower in Bogotá, with the areas in nearly the same
+order (rank correlation 0.95 and 0.99).
+
+`clear_observations` also counts differently: from Amazon, all images of one day
+are one look; from Earth Engine, every image counts, so ground where two images
+overlap counts twice.
+
+The archive on Amazon is good from 2018. In 2017 it has fewer images, and before
+that next to none: six cities on six continents had 23 to 88 usable days in every
+year since 2018, but 18 to 52 in 2017. A period with no image is an error that
+says so.
+
+### Choosing the images
+
+Every setting goes in the config's `spectral` section or on the command line,
+for `verdance run -p Spectral` and `verdance run-all` alike. The command line
+wins.
+
+| Config | Option | What it does | Unless set |
+| --- | --- | --- | --- |
+| `years` | `--years 2023 --years 2024` | Whole calendar years, or the part of each that `months` or a season picks | — |
+| `months` | `--months 6 --months 7` | Only these months of each year, or of the period | every month |
+| `season_start`, `season_end` | `--season_start 10-01 --season_end 03-31` | A season in each of the `years`; it may cross the new year | — |
+| `start_date`, `end_date` | `--start_date`, `--end_date` | One period, when no `years` are given | 2024-01-01 to 2024-12-31 |
+| `max_cloud` | `--max_cloud 40` | Leaves out images with more than this percentage of cloud | 60 (`aws`), 10 (`earth_engine`) |
+| `cloud_mask` | `--cloud_mask scl` | How cloudy pixels are found in the images that are left | `scl` (`aws`), `cloud_score_plus` (`earth_engine`) |
+| `mask_shadows` | — | Also leaves out cloud shadow | `true` |
+| `composite` | `--composite p90` | What each pixel keeps of its clear values: `median`, `max`, `mean`, or a percentile such as `p90` | `median` (`aws`), `max` (`earth_engine`) |
+| `min_observations` | `--min_observations 3` | Fewest clear images an area may be measured from | 1 |
+| `indexes` | `--spectral_indexes EVI` | Any index of the [Awesome Spectral Indices](https://github.com/awesome-spectral-indices/awesome-spectral-indices) list that Sentinel-2 can give; repeat per index | NDVI, NDWI, NDBI |
+
+For example, the summers of three years, from images at most 40% cloudy:
+
+```yaml
+spectral:
+  years: [2022, 2023, 2024]
+  months: [6, 7, 8]
+  max_cloud: 40
+```
+
+`verdance run-all --dry_run` then says how many images match, before
+downloading any.
+
+A `median` or `mean` describes the period as a whole. A `max` keeps each pixel's
+greenest moment, which one missed cloud or a flooded field can decide; a
+percentile such as `p90` is close to it but steadier.
 
 ### Which pixels were looking at the ground
 
-Filtering scenes by `--cloud_coverage` keeps or drops a whole image. A scene
+`max_cloud` keeps or drops a whole image. A scene
 that is 6% cloudy passes a 10% filter and brings its clouds and their shadows
 into the composite with it, pixel for pixel. So `spectral.cloud_mask` screens
 each pixel instead:
 
 | `cloud_mask` | What it reads | When to use it |
 | --- | --- | --- |
-| `cloud_score_plus` *(default)* | Google's [Cloud Score+](https://developers.google.com/earth-engine/datasets/catalog/GOOGLE_CLOUD_SCORE_PLUS_V1_S2_HARMONIZED) `cs_cdf` band, linked to each Sentinel-2 scene: a per-pixel clear-sky score that accounts for clouds and the shadows they cast | Anything Sentinel-2, top-of-atmosphere or surface reflectance |
-| `scl` | Sentinel-2 L2A's own scene classification: medium and high cloud probability, cirrus, and (with `mask_shadows`) cloud shadow | A surface-reflectance collection where you want the classification's verdict, not Cloud Score+'s |
+| `cloud_score_plus` *(default for `earth_engine`)* | Google's [Cloud Score+](https://developers.google.com/earth-engine/datasets/catalog/GOOGLE_CLOUD_SCORE_PLUS_V1_S2_HARMONIZED) `cs_cdf` band, linked to each Sentinel-2 scene: a per-pixel clear-sky score that accounts for clouds and the shadows they cast. Only on Earth Engine | Anything Sentinel-2, top-of-atmosphere or surface reflectance |
+| `scl` *(default for `aws`)* | Sentinel-2 L2A's own scene classification: medium and high cloud probability, cirrus, and (with `mask_shadows`) cloud shadow. On Amazon also defective pixels | Surface reflectance, from either source |
 | `none` | Nothing — scene-level filtering only | Reproducing a study published before per-pixel screening existed |
 
 `cloud_score_threshold` is the `cs_cdf` value at or above which a pixel counts
@@ -404,7 +473,7 @@ indistinguishable in the output from bare ground.
 ### How many clear looks the number rests on
 
 Every run writes `clear_observations` beside the indices: the number of
-screened observations behind each area's value, as the median over its pixels.
+clear images behind each area's value, as the median over its pixels.
 An area backed by forty clear days and one backed by a single lucky glimpse no
 longer read alike, and an area whose count is `0` was never seen clear at all —
 its indices are **unknown**, not low. `spectral.min_observations` sets the
@@ -416,7 +485,7 @@ clear days in one area cover for none in the next.
 
 ### Which part of the year
 
-`--start_date` and `--end_date` are absolute, so they cannot express a growing
+`years` with `months` picks parts of calendar years, so it cannot express a growing
 season that crosses the new year — which is every growing season south of the
 equator. `spectral.season_start` and `season_end` are written as `MM-DD` and
 `spectral.years` lists the calendar years each season *begins* in:
@@ -432,11 +501,12 @@ That queries 1 October 2022 – 31 March 2023 and 1 October 2023 – 31 March 20
 and nothing in between. Both boundaries are inclusive. Where the closing
 boundary falls later in the year than the opening one the window stays inside
 one calendar year, so a northern-hemisphere season needs no special handling.
-A season set here wins over `--start_date`/`--end_date`.
+A season or `years` on the command line replaces the dates in the config, and the
+other way round.
 
 ### What the figure was measured from
 
-The run manifest records the sensor, the resolved windows, the compositing
+The run manifest records the source and sensor, the resolved windows, the compositing
 method, the cloud mask and its threshold, and `min_observations` — and, beside
 them, the dates and scene count that actually came back, which is not the same
 thing as the window that was asked for. `Merge` copies that record onto
@@ -580,9 +650,9 @@ would make two cities' "30" mean different things under the same name. See
 
 A `Spectral` run also saves the composite its averages are taken from, as `database/spectral_raster.tif`: one band per index plus `clear_observations`, at 10 m, in the UTM zone of the study area. The map shows it under **Satellite**. `--no-overwrite` keeps a file made with the same settings and boundary, and `--no-spectral_raster` skips the download.
 
-The census averages still come from Earth Engine, so saving the raster does not change them. Grid cells get the median of the raster's pixels instead, the same measure Earth Engine applies to census areas, because sending tens of thousands of cells to Earth Engine is slow. The two ways give nearly the same value: over Bogotá's 112 UPZ areas they differ by 0.001 at the median and 0.004 at most, and over Cambridge's 426 much smaller output areas by 0.005 NDVI at the median and 0.03 at most.
+With images from Amazon, areas and grid cells are both measured from this file: each gets the median of the pixels whose centre falls inside it.
 
-When a region is too large for Earth Engine to average in one request, its areas are sent in smaller groups. The values are the same.
+With Earth Engine, the census averages come from Earth Engine itself, so saving the raster does not change them. Grid cells get the median of the raster's pixels, because sending tens of thousands of cells to Earth Engine is slow. The two ways give nearly the same value: over Bogotá's 112 UPZ areas they differ by 0.001 at the median and 0.004 at most, and over Cambridge's 426 much smaller output areas by 0.005 NDVI at the median and 0.03 at most. When a region is too large for Earth Engine to average in one request, its areas are sent in smaller groups. The values are the same.
 
 ### How far the settings move the answer
 
