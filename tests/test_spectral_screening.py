@@ -663,7 +663,7 @@ def test_spectral_defaults_screen_per_pixel(tmp_path):
     # Left unset in the config: each source has its own way of finding cloud.
     assert cfg.spectral.cloud_mask is None
     assert [resolve(cfg.spectral, source=s).cloud_mask for s in ("aws", "earth_engine")] == ["scl", "cloud_score_plus"]
-    assert cfg.spectral.cloud_score_threshold == 0.6
+    assert resolve(cfg.spectral, source="earth_engine").cloud_score_threshold == 0.6
     assert cfg.spectral.mask_shadows is True
     assert cfg.spectral.min_observations == 1
     assert cfg.spectral.season_start is None and cfg.spectral.years == []

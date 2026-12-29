@@ -201,15 +201,11 @@ def _satellite_how(spectral: dict | None, t: Texts, composite: bool = True) -> l
 
 
 def _last_day(end: str) -> str:
-    """The last day of a period recorded as ending on the first of the next month.
-
-    A plain end date is recorded as it was typed, so any other day stays as it is.
-    """
+    """The last day of a period, whose record gives the day after it."""
     try:
-        day = date.fromisoformat(end)
+        return (date.fromisoformat(end) - timedelta(days=1)).isoformat()
     except ValueError:
         return end
-    return (day - timedelta(days=1)).isoformat() if day.day == 1 else end
 
 
 def _satellite_source(spectral: dict | None, t: Texts) -> str:

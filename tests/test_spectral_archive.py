@@ -91,6 +91,20 @@ def test_images_from_before_the_offset_existed_have_none(item):
     assert ndvi == pytest.approx(_ndvi(0.05, 0.45), abs=1e-3)
 
 
+@pytest.mark.parametrize("day, written, stored", [
+    ("2022-02-10", "2022-02-10", 0.1),  # as delivered, with the offset still in it
+    ("2022-02-10", "2022-06-08", 0.0),  # reached the archive after it began to correct images
+    ("2022-07-10", None, 0.0),  # flagged like the first two, although corrected
+])
+def test_the_offset_of_early_2022_goes_by_when_the_file_was_written(item, monkeypatch, day, written, stored):
+    image = item(day, c1=False, applied=False, baseline="04.00", offset=stored)
+    monkeypatch.setattr(archive, "_post", _Catalogue([image]))
+    monkeypatch.setattr(archive, "_written", lambda url: written or pytest.fail("no need to ask"))
+    scenes = archive.search_scenes(box(-3, 52, -2, 53), [("2022-01-01", "2023-01-01")], 60)
+    out = archive.block_composite(archive.by_day(scenes), GRID, ALL, ["NDVI"], "max", problems=archive.Problems(expected=1))
+    assert out[0] == pytest.approx(_ndvi(0.05, 0.45), abs=1e-3)
+
+
 def test_brightness_below_zero_does_not_leave_the_range_of_the_index(item):
     (ndvi, _), _ = _block([item("2024-06-01", red=-0.02, nir=0.3)], composite="max")
     assert np.isfinite(ndvi).all() and (ndvi <= 1).all()
@@ -216,6 +230,31 @@ def test_too_many_unreadable_images_stop_the_run():
         problems.check()
 
 
+def test_a_run_without_one_readable_image_is_not_a_result():
+    problems = archive.Problems(expected=1)
+    problems.add("a", "gone")
+    with pytest.raises(RuntimeError, match="1 of 1"):
+        problems.check()
+
+
+def test_only_a_missing_file_is_not_asked_for_again(monkeypatch):
+    monkeypatch.setattr(archive, "RETRY_WAIT_S", 0)
+    tries = []
+
+    def fail(message):
+        def opened(address):
+            tries.append(address)
+            raise rasterio.errors.RasterioIOError(message)
+        return opened
+
+    for message, expected in (("HTTP response code: 404", 1), ("S2A_20240412.tif: not recognised", archive.TRIES)):
+        tries.clear()
+        monkeypatch.setattr(archive.rasterio, "open", fail(message))
+        with pytest.raises(rasterio.errors.RasterioError):
+            archive._read("x.tif", GRID, ALL)
+        assert len(tries) == expected
+
+
 # ------------------------------------------------------------------ the catalogue
 
 
@@ -244,11 +283,49 @@ def test_every_page_of_every_window_is_searched(item, monkeypatch):
     assert sorted(s.day for s in found) == [f"2022-06-{d:02d}" for d in (1, 6, 11, 16, 21)] + [f"2023-06-{d:02d}" for d in (1, 6, 11, 16)]
 
 
-def test_the_cloud_limit_is_part_of_the_search(item, monkeypatch):
+def test_images_over_the_cloud_limit_are_not_used(item, monkeypatch):
+    clear, cloudy = item("2024-06-01"), item("2024-06-11")
+    cloudy["properties"]["eo:cloud_cover"] = 36
+    monkeypatch.setattr(archive, "_post", _Catalogue([clear, cloudy]))
+    found = archive.search_scenes(box(-3, 52, -2, 53), [("2024-01-01", "2025-01-01")], 35)
+    assert [s.id for s in found] == [clear["id"]]
+
+
+def test_an_image_too_cloudy_once_reprocessed_does_not_come_back_in_its_older_version(item, monkeypatch):
+    new, old = item("2024-06-01"), item("2024-06-01", c1=False, applied=True, offset=0.0)
+    new["properties"]["eo:cloud_cover"], old["properties"]["eo:cloud_cover"] = 61, 59
+    monkeypatch.setattr(archive, "_post", _Catalogue([new, old]))
+    assert archive.search_scenes(box(-3, 52, -2, 53), [("2024-01-01", "2025-01-01")], 60) == []
+
+
+def test_a_reply_too_large_for_the_service_is_asked_for_in_smaller_pages(item, monkeypatch):
+    monkeypatch.setattr(archive, "RETRY_WAIT_S", 0)
+    catalogue = _Catalogue([item("2024-06-01")])
+
+    def post(url, body):
+        if body["limit"] > 30:
+            reply = archive.requests.Response()
+            reply.status_code = 502
+            reply.raise_for_status()
+        return catalogue(url, body)
+
+    monkeypatch.setattr(archive, "_post", post)
+    assert len(archive.search_scenes(box(-3, 52, -2, 53), [("2024-01-01", "2025-01-01")], 60)) == 1
+
+
+def test_an_area_across_the_180th_meridian_is_not_searched_around_the_globe(item, monkeypatch):
+    import geopandas as gpd
+
+    from verdance.optional.spectral_raster import find_scenes, raster_grid
+
+    islands = gpd.GeoDataFrame(geometry=[box(179.6, -17.2, 179.95, -16.7), box(-179.98, -17.2, -179.8, -16.7)], crs=4326).to_crs(3832)
     catalogue = _Catalogue([item("2024-06-01")])
     monkeypatch.setattr(archive, "_post", catalogue)
-    archive.search_scenes(box(-3, 52, -2, 53), [("2024-01-01", "2025-01-01")], 35)
-    assert all(b["query"] == {"eo:cloud_cover": {"lte": 35}} for b in catalogue.asked)
+    assert len(find_scenes(islands, _settings().params())) == 1
+    boxes = {tuple(b["bbox"]) for b in catalogue.asked}
+    assert len(boxes) == 2 and all(east - west < 1 for west, _, east, _ in boxes)
+    grid = raster_grid(islands)
+    assert grid.crs in ("EPSG:32760", "EPSG:32701") and grid.width < 10_000
 
 
 def test_images_beside_the_study_area_are_not_used(item, monkeypatch):
@@ -343,6 +420,28 @@ def test_a_raster_of_the_same_settings_is_kept_without_asking_the_archive(city, 
     catalogue.asked.clear()
     download_spectral_raster(boundary, tmp_path / "s.tif", _settings().params(), overwrite=False)
     assert catalogue.asked == []
+
+
+def test_a_failed_download_leaves_the_raster_the_areas_were_measured_from(city, tmp_path):
+    from verdance.optional.spectral_raster import download_spectral_raster, raster_params
+
+    path = download_spectral_raster(city[0], tmp_path / "s.tif", _settings().params())
+    with pytest.raises(ValueError):
+        download_spectral_raster(city[0], path, _settings(months=[1]).params())
+    assert raster_params(path) == _settings().params()
+
+
+def test_an_area_whose_outline_crosses_itself_is_still_measured(city, tmp_path):
+    import geopandas as gpd
+    from shapely.geometry import Polygon
+
+    from verdance.optional.spectral_raster import download_spectral_raster, measure_areas
+
+    path = download_spectral_raster(city[0], tmp_path / "s.tif", _settings().params())
+    x, y = LEFT, TOP - 160
+    bow = Polygon([(x, y), (x + 80, y + 160), (x + 80, y), (x, y + 160)])
+    areas = gpd.GeoDataFrame({"area": ["west"] * 2}, geometry=[bow, box(x, y, x + 80, y + 100)], crs=UTM)
+    assert measure_areas(path, areas, "area")["NDVI"].iloc[0] == pytest.approx(_ndvi(0.05, 0.45), abs=1e-3)
 
 
 def test_blocks_get_smaller_as_the_number_of_days_grows():

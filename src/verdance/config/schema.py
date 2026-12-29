@@ -423,15 +423,17 @@ class SpectralConfig:
 
     A spectral index summarises whatever the satellite saw, so which pixels were
     looking at the ground, and in which part of the year, decide what it means.
-    Each setting has a `verdance run` and `run-all` option of the same name,
-    which wins over the config. A setting left out takes its source's default.
+    Most settings have a `verdance run` and `run-all` option, which wins over the
+    config: `source` is `--spectral_source`, `indexes` is `--spectral_indexes`, and
+    the others have their own name. `mask_shadows` and the two `cloud_score_*` are
+    set here only. A setting left out takes its source's default.
     """
 
     source: str | None = None
     """Where images are read from. `aws`, the default, is the open Sentinel-2 archive
     on Amazon: free, with no account. `earth_engine` needs `gee_project` and
     `gee_boundaries_asset`, and is chosen by itself when `cloud_mask` is
-    `cloud_score_plus`, which only it has."""
+    `cloud_score_plus` or a `cloud_score_*` setting is given, which only it has."""
     years: list[int] = field(default_factory=list)
     """Calendar years to use: whole, or only their `months` or season. With a season,
     the years each one *begins* in. Unset, `start_date` to `end_date` is used."""
@@ -447,7 +449,8 @@ class SpectralConfig:
     start_date: str | None = None
     """First day of the period, as `YYYY-MM-DD` (default 2024-01-01). Not used with `years`."""
     end_date: str | None = None
-    """The day after the last one, as `YYYY-MM-DD` (default 2024-12-31). Not used with `years`."""
+    """The day after the last one, as `YYYY-MM-DD` (default 2025-01-01 for `aws`,
+    2024-12-31 for `earth_engine`). Not used with `years`."""
     max_cloud: float | None = None
     """Leave out images with more than this percentage of cloud (default 60 for `aws`,
     10 for `earth_engine`)."""
@@ -466,10 +469,10 @@ class SpectralConfig:
     (the default for `earth_engine`), `mean`, or a percentile such as `p90`."""
     indexes: list[str] = field(default_factory=lambda: ["NDVI", "NDWI", "NDBI"])
     """Indices to compute, by their name in the Awesome Spectral Indices list."""
-    cloud_score_threshold: float = 0.6
-    """Cloud Score+ `cs_cdf` at or above which a pixel counts as clear. Google's
+    cloud_score_threshold: float | None = None
+    """Cloud Score+ value at or above which a pixel counts as clear (default 0.6). Google's
     documented working range is 0.50-0.65; higher keeps less and cleaner."""
-    cloud_score_band: str = "cs_cdf"
+    cloud_score_band: str | None = None
     """Cloud Score+ band: `cs_cdf` (the default, a cumulative distribution score) or
     `cs` (the direct score)."""
 

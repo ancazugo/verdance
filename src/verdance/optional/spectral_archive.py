@@ -11,9 +11,10 @@ import json
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import Executor
-from dataclasses import dataclass, field
+from concurrent.futures import Executor, ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -25,7 +26,7 @@ from loguru import logger
 from rasterio.enums import Resampling
 from rasterio.vrt import WarpedVRT
 from rasterio.windows import Window
-from shapely.geometry import shape
+from shapely.geometry import box, shape
 from shapely.geometry.base import BaseGeometry
 
 from .spectral import SCL_CLOUD_CLASSES, SCL_DEFECTIVE_CLASSES, SCL_SHADOW_CLASSES
@@ -37,6 +38,9 @@ if TYPE_CHECKING:
 SEARCH_URL = "https://earth-search.aws.element84.com/v1/search"
 #: Reprocessed images first; the older collection fills the tiles and days it still lacks.
 COLLECTIONS = ("sentinel-2-c1-l2a", "sentinel-2-l2a")
+PAGE = 100
+#: From this day on, files were written to the older collection with the offset already taken off.
+CORRECTED_FROM = "2022-02-28"
 MAX_UNREAD = 0.05
 TRIES = 4
 RETRY_WAIT_S = 2.0
@@ -72,6 +76,9 @@ class Scene:
     assets: dict[str, tuple[str, float, float]]
     """Per band, its address and the scale and offset from stored number to reflectance."""
     footprint: BaseGeometry
+    cloud: float = 0.0
+    offset_unsure: bool = False
+    """Whether only the day its files were written tells if the offset is still in the pixels."""
 
 
 @dataclass
@@ -93,7 +100,7 @@ class Problems:
         """Stop when so many are missing that the composite would describe another period."""
         with self._lock:
             count, why = len(self.unread), next(iter(self.unread.values()), "")
-        if count > max(1, MAX_UNREAD * self.expected):
+        if count > max(1, MAX_UNREAD * self.expected) or 0 < self.expected <= count:
             raise RuntimeError(
                 f"Spectral: {count} of {self.expected} satellite images could not be read ({why}). "
                 "Check the connection and run it again"
@@ -107,6 +114,13 @@ def _post(url: str, body: dict) -> dict:
     response = requests.post(url, json=body, timeout=60)
     response.raise_for_status()
     return response.json()
+
+
+def _written(address: str) -> str:
+    """The day a file was written to the archive."""
+    response = requests.head(address, timeout=60)
+    response.raise_for_status()
+    return parsedate_to_datetime(response.headers["Last-Modified"]).date().isoformat()
 
 
 def _again(call: Callable, what: str):
@@ -125,10 +139,13 @@ def parse_scene(item: dict) -> Scene:
     """A catalogue entry as a `Scene`."""
     properties, reprocessed = item["properties"], item["collection"] == COLLECTIONS[0]
     baseline = str(properties.get("s2:processing_baseline", ""))
-    # Images from processing baseline 04.00 on are stored 1000 too high, which the
-    # listed offset corrects. The older collection lists it on every image, also on
-    # those already corrected and those from before, where it must not be applied.
-    has_offset = reprocessed or (not properties.get("earthsearch:boa_offset_applied") and baseline >= "04.00")
+    # Images from processing baseline 04.00 on (January 2022) are delivered 1000 too
+    # high, which the listed offset corrects. The older collection lists it on every
+    # image, but took it off the pixels itself from CORRECTED_FROM on. Its flag for
+    # that is wrong for many images, so `_settle_offsets` looks at the files' dates.
+    unsure = not reprocessed and baseline >= "04.00" and not properties.get("earthsearch:boa_offset_applied") \
+        and properties["datetime"] < CORRECTED_FROM
+    has_offset = reprocessed or unsure
     assets = {}
     for name in (*BANDS.values(), "scl"):
         if asset := item["assets"].get(name):
@@ -139,7 +156,25 @@ def parse_scene(item: dict) -> Scene:
     # The local day: one pass over the Pacific can straddle midnight UTC
     taken = datetime.fromisoformat(properties["datetime"].replace("Z", "+00:00"))
     day = (taken + timedelta(hours=footprint.centroid.x / 15)).date().isoformat()
-    return Scene(item["id"], day, properties.get("grid:code", ""), reprocessed, baseline, assets, footprint)
+    return Scene(
+        item["id"], day, properties.get("grid:code", ""), reprocessed, baseline, assets, footprint,
+        cloud=float(properties.get("eo:cloud_cover") or 0), offset_unsure=unsure,
+    )
+
+
+def _settle_offsets(scenes: list[Scene]) -> list[Scene]:
+    """The scenes, without the offset where their files were written already corrected."""
+
+    def settled(scene: Scene) -> Scene:
+        if not scene.offset_unsure:
+            return scene
+        address = scene.assets[next(b for b in scene.assets if b != "scl")][0]
+        if _again(lambda: _written(address), "the date of a satellite image") < CORRECTED_FROM:
+            return scene
+        return replace(scene, assets={name: (href, scale, 0.0) for name, (href, scale, _) in scene.assets.items()})
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        return list(pool.map(settled, scenes))
 
 
 def choose_scenes(scenes: list[Scene]) -> list[Scene]:
@@ -149,22 +184,53 @@ def choose_scenes(scenes: list[Scene]) -> list[Scene]:
     return sorted(kept.values(), key=lambda s: (s.day, s.tile, s.id))
 
 
+def _pages(body: dict):
+    """The catalogue's entries for a search, page by page."""
+    url, size = SEARCH_URL, PAGE
+
+    def ask():
+        # The service answers 502 to a reply over about 6 MB, however often it is asked
+        nonlocal size
+        try:
+            return _post(url, body | {"limit": size})
+        except requests.HTTPError as exc:
+            if getattr(exc.response, "status_code", None) == 502:
+                size = max(size // 2, 5)
+            raise
+
+    while url:
+        page = _again(ask, "the search for satellite images")
+        yield from page["features"]
+        following = next((link for link in page.get("links", []) if link["rel"] == "next"), None)
+        url, body = (following["href"], following.get("body", body)) if following else (None, body)
+
+
+def _boxes(area: BaseGeometry) -> list[list[float]]:
+    """The bounds to search: two where the area lies on both sides of the 180th meridian."""
+    west, south, east, north = area.bounds
+    if east - west <= 180:
+        return [[west, south, east, north]]
+    halves = (area.intersection(box(-180, -90, 0, 90)), area.intersection(box(0, -90, 180, 90)))
+    return [list(half.bounds) for half in halves if not half.is_empty]
+
+
 def search_scenes(area: BaseGeometry, windows: list[tuple[str, str]], max_cloud: float) -> list[Scene]:
-    """The images over `area` (in longitude and latitude) taken in the windows, up to `max_cloud` percent cloudy."""
+    """The images over `area` (in longitude and latitude) taken in the windows, up to `max_cloud` percent cloudy.
+
+    Reprocessed images are asked for whatever their cloud, so that one over the
+    limit also keeps out its older version.
+    """
     found = []
     for start, end in windows:
         last = date.fromisoformat(end) - timedelta(days=1)
-        for collection in COLLECTIONS:
-            url, body = SEARCH_URL, {
-                "collections": [collection], "bbox": list(area.bounds), "limit": 200,
-                "datetime": f"{start}T00:00:00Z/{last}T23:59:59Z", "query": {"eo:cloud_cover": {"lte": max_cloud}},
-            }
-            while url:
-                page = _again(lambda: _post(url, body), "the search for satellite images")
-                found += [parse_scene(i) for i in page["features"]]
-                following = next((link for link in page.get("links", []) if link["rel"] == "next"), None)
-                url, body = (following["href"], following.get("body", body)) if following else (None, body)
-    return choose_scenes([s for s in found if s.footprint.intersects(area)])
+        for bounds in _boxes(area):
+            for collection in COLLECTIONS:
+                body = {"collections": [collection], "bbox": bounds, "datetime": f"{start}T00:00:00Z/{last}T23:59:59Z"}
+                if collection != COLLECTIONS[0]:
+                    body["query"] = {"eo:cloud_cover": {"lte": max_cloud}}
+                found += [parse_scene(i) for i in _pages(body)]
+    chosen = choose_scenes([s for s in found if s.footprint.intersects(area)])
+    return _settle_offsets([s for s in chosen if s.cloud <= max_cloud])
 
 
 def by_day(scenes: list[Scene]) -> list[list[Scene]]:
@@ -245,7 +311,7 @@ def _read(address: str, grid: "RasterGrid", window: Window) -> np.ndarray:
             ) as block:
                 return block.read(1)
         except rasterio.errors.RasterioError as exc:
-            if attempt == TRIES or "404" in str(exc) or "No such file" in str(exc):
+            if attempt == TRIES or "response code: 404" in str(exc) or "No such file" in str(exc):
                 raise
             time.sleep(RETRY_WAIT_S * attempt)
 

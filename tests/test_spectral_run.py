@@ -76,7 +76,7 @@ def test_years_and_months_can_be_chosen_in_the_config_or_on_the_command(study):
     assert _ward(out, "W1")["clear_observations"] == 2
     catalogue.asked.clear()
     _run(config(), "--max_cloud", "35")
-    assert catalogue.asked[0]["query"]["eo:cloud_cover"]["lte"] == 35
+    assert [b["query"]["eo:cloud_cover"]["lte"] for b in catalogue.asked if "query" in b] == [35]
 
 
 def test_no_matching_image_is_one_clear_line(study):
@@ -97,6 +97,29 @@ def test_one_region_is_measured_without_reading_the_images_again(study):
     (out / "Spectral" / "Spectral_D2.csv").unlink()
     _run(config(), "--geo_code", "D2")
     assert catalogue.asked == [] and _ward(out, "W3", "D2")["clear_observations"] == 1
+
+
+def test_no_overwrite_never_keeps_numbers_of_other_settings(study):
+    config, out, _ = study
+    _run(config(), "--years", "2023")
+    _run(config(), "--years", "2024", "--no-overwrite")
+    assert _ward(out, "W1")["NDVI"] == pytest.approx(_ndvi(0.05, 0.45), abs=1e-3)
+
+
+def test_a_filter_that_leaves_no_image_keeps_the_last_results(study):
+    config, out, _ = study
+    _run(config())
+    _run(config(), "--years", "2020", code=1)
+    assert (out / "database" / "spectral_raster.tif").exists() and _ward(out, "W1")["clear_observations"] == 1
+
+
+def test_a_grid_run_does_not_ignore_other_satellite_options(study):
+    config, _, _ = study
+    _run(config())
+    grid = ("--dggs", "h3", "--dggs_resolution", "9")
+    assert "composite" in _run(config(), *grid, "--composite", "typical", code=1)
+    output = _run(config(), *grid, "--years", "2023", code=1)
+    assert "without --dggs" in output and "Traceback" not in output
 
 
 def test_earth_engine_still_needs_its_boundaries_and_says_there_is_another_way(study):

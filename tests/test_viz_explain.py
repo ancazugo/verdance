@@ -73,7 +73,7 @@ def test_the_view_share_is_not_described_as_an_average_of_buildings_in_merge():
 
 def test_satellite_explanation_names_the_runs_dates_and_composite():
     e = explain("NDVI", "Spectral", "pixel", {"windows": [["2024-01-01", "2024-12-31"]], "composite": "max"})
-    assert "1 January 2024 to 31 December 2024" in e["how"] and "highest" in e["how"]
+    assert "1 January 2024 to 30 December 2024" in e["how"] and "highest" in e["how"]
     assert "greenest" in e["read"]
     median = explain("NDVI", "Spectral", "pixel", {"windows": [["2024-01-01", "2024-12-31"]], "composite": "median"})
     assert "highest" not in median["how"] and "greenest" not in median["read"]
@@ -115,6 +115,8 @@ def test_a_period_ends_on_its_last_day():
     """The record keeps the day after the period: June is 1 June up to, not including, 1 July."""
     how = explain("NDVI", "Spectral", "pixel", {"windows": [["2024-06-01", "2024-07-01"]]})["how"]
     assert "1 June 2024 to 30 June 2024" in how
+    season = explain("NDVI", "Spectral", "pixel", {"windows": [["2024-04-01", "2024-09-16"]]})["how"]
+    assert "to 15 September 2024" in season
 
 
 def test_satellite_explanation_without_a_record_claims_no_dates():

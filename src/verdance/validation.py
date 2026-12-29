@@ -70,7 +70,7 @@ PROJECTION_TOLERANCE_PCT = 0.5
 def runnable_processes(cfg: VerdanceConfig) -> dict[str, list[str]]:
     """Per process, the inputs this config is missing for it (empty list = ready)."""
     missing = {process: missing_inputs(cfg, process) for process in sorted(PROCESS_INPUTS)}
-    if resolve(cfg.spectral).source == "earth_engine" and not cfg.gee_boundaries_asset:
+    if resolve(cfg.spectral, loading=True).source == "earth_engine" and not cfg.gee_boundaries_asset:
         missing["Spectral"].append("gee_boundaries_asset (needed when satellite images come from Earth Engine)")
     return missing
 

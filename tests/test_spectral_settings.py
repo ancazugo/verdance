@@ -15,7 +15,7 @@ PERIOD = ("2024-01-01", "2024-12-31")
 def test_the_open_archive_is_the_default_and_screens_each_pixel():
     s = resolve(SpectralConfig())
     assert (s.source, s.max_cloud, s.cloud_mask, s.composite) == ("aws", 60.0, "scl", "median")
-    assert s.windows == [PERIOD]
+    assert s.windows == [("2024-01-01", "2025-01-01")]  # the whole of 2024
     assert s.indexes == ["NDVI", "NDWI", "NDBI"]
 
 
@@ -23,10 +23,13 @@ def test_earth_engine_keeps_the_defaults_earlier_studies_were_made_with():
     s = resolve(SpectralConfig(source="earth_engine"))
     assert (s.max_cloud, s.cloud_mask, s.composite) == (10.0, "cloud_score_plus", "max")
     assert s.imagery_ee_path == "COPERNICUS/S2_HARMONIZED"
+    assert s.windows == [PERIOD] and (s.cloud_score_threshold, s.cloud_score_band) == (0.6, "cs_cdf")
 
 
 def test_settings_only_earth_engine_has_select_it_when_no_source_is_named():
     assert resolve(SpectralConfig(cloud_mask="cloud_score_plus")).source == "earth_engine"
+    assert resolve(SpectralConfig(cloud_score_threshold=0.5)).source == "earth_engine"
+    assert resolve(SpectralConfig(cloud_score_band="cs")).source == "earth_engine"
     assert resolve(SpectralConfig(), imagery_ee_path="LANDSAT/LC09/C02/T1_L2").source == "earth_engine"
 
 
@@ -100,6 +103,20 @@ def test_years_on_the_command_keep_the_season_of_the_config():
     assert resolve(spec, years=[2021]).windows == [("2021-04-01", "2021-10-01")]
 
 
+def test_years_and_dates_cannot_both_be_given_on_the_command():
+    with pytest.raises(ValueError, match="years.*start_date"):
+        resolve(SpectralConfig(), years=[2023], start_date="2024-01-01")
+
+
+def test_years_before_sentinel_2_load_until_a_source_without_them_is_used():
+    """A Landsat study names its collection on the command, which the config cannot know."""
+    spec = SpectralConfig(years=[2010])
+    assert resolve(spec, loading=True).windows == [("2010-01-01", "2011-01-01")]
+    assert resolve(spec, imagery_ee_path="LANDSAT/LT05/C02/T1_L2").source == "earth_engine"
+    with pytest.raises(ValueError, match="2010"):
+        resolve(spec)
+
+
 def test_months_on_the_command_replace_the_season_of_the_config():
     spec = SpectralConfig(season_start="04-01", season_end="09-30", years=[2022])
     assert resolve(spec, months=[1]).windows == [("2022-01-01", "2022-02-01")]
@@ -138,7 +155,7 @@ def test_a_setting_that_cannot_be_used_is_refused_by_name(field, value, message)
 
 def test_the_record_says_what_was_used_and_leaves_out_what_was_not():
     aws = resolve(SpectralConfig()).params()
-    assert aws["source"] == "aws" and aws["cloud_coverage"] == 60.0 and aws["windows"] == [list(PERIOD)]
+    assert aws["source"] == "aws" and aws["cloud_coverage"] == 60.0 and aws["windows"] == [["2024-01-01", "2025-01-01"]]
     assert "imagery_ee_path" not in aws and "cloud_score_threshold" not in aws
     gee = resolve(SpectralConfig(source="earth_engine")).params()
     assert gee["source"] == "earth_engine" and gee["imagery_ee_path"] == "COPERNICUS/S2_HARMONIZED"

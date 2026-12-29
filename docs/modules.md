@@ -380,7 +380,7 @@ pixels were looking at the ground.
 | `earth_engine` | Any Sentinel-2 or Landsat collection on Google Earth Engine (`--imagery_ee_path`; `COPERNICUS/S2_HARMONIZED` unless set) | `gee_project`, and the boundaries uploaded as `gee_boundaries_asset`. Free use has a [monthly quota](https://developers.google.com/earth-engine/guides/noncommercial_tiers) |
 
 Set it as `spectral.source` or `--spectral_source`. A config that sets
-`cloud_mask: cloud_score_plus`, or a run with `--imagery_ee_path`, uses Earth
+`cloud_mask: cloud_score_plus` or a `cloud_score_*` value, or a run with `--imagery_ee_path`, uses Earth
 Engine without being asked to, because only Earth Engine has those.
 
 With their own defaults the two do not give the same numbers, so use one source for all the areas and
@@ -408,16 +408,16 @@ says so.
 
 ### Choosing the images
 
-Every setting goes in the config's `spectral` section or on the command line,
-for `verdance run -p Spectral` and `verdance run-all` alike. The command line
-wins.
+Settings go in the config's `spectral` section or, where there is an option, on
+the command line, for `verdance run -p Spectral` and `verdance run-all` alike.
+The command line wins.
 
 | Config | Option | What it does | Unless set |
 | --- | --- | --- | --- |
 | `years` | `--years 2023 --years 2024` | Whole calendar years, or the part of each that `months` or a season picks | — |
 | `months` | `--months 6 --months 7` | Only these months of each year, or of the period | every month |
 | `season_start`, `season_end` | `--season_start 10-01 --season_end 03-31` | A season in each of the `years`; it may cross the new year | — |
-| `start_date`, `end_date` | `--start_date`, `--end_date` | One period, when no `years` are given | 2024-01-01 to 2024-12-31 |
+| `start_date`, `end_date` | `--start_date`, `--end_date` | One period, when no `years` are given. `end_date` is the day after the last one | 2024-01-01 to 2025-01-01 (`aws`) or 2024-12-31 (`earth_engine`) |
 | `max_cloud` | `--max_cloud 40` | Leaves out images with more than this percentage of cloud | 60 (`aws`), 10 (`earth_engine`) |
 | `cloud_mask` | `--cloud_mask scl` | How cloudy pixels are found in the images that are left | `scl` (`aws`), `cloud_score_plus` (`earth_engine`) |
 | `mask_shadows` | — | Also leaves out cloud shadow | `true` |
@@ -451,7 +451,7 @@ each pixel instead:
 | `cloud_mask` | What it reads | When to use it |
 | --- | --- | --- |
 | `cloud_score_plus` *(default for `earth_engine`)* | Google's [Cloud Score+](https://developers.google.com/earth-engine/datasets/catalog/GOOGLE_CLOUD_SCORE_PLUS_V1_S2_HARMONIZED) `cs_cdf` band, linked to each Sentinel-2 scene: a per-pixel clear-sky score that accounts for clouds and the shadows they cast. Only on Earth Engine | Anything Sentinel-2, top-of-atmosphere or surface reflectance |
-| `scl` *(default for `aws`)* | Sentinel-2 L2A's own scene classification: medium and high cloud probability, cirrus, and (with `mask_shadows`) cloud shadow. On Amazon also defective pixels | Surface reflectance, from either source |
+| `scl` *(default for `aws`)* | Sentinel-2 L2A's own scene classification: medium and high cloud probability, cirrus, defective pixels, and (with `mask_shadows`) cloud shadow | Surface reflectance, from either source |
 | `none` | Nothing — scene-level filtering only | Reproducing a study published before per-pixel screening existed |
 
 `cloud_score_threshold` is the `cs_cdf` value at or above which a pixel counts
@@ -650,7 +650,9 @@ would make two cities' "30" mean different things under the same name. See
 
 A `Spectral` run also saves the composite its averages are taken from, as `database/spectral_raster.tif`: one band per index plus `clear_observations`, at 10 m, in the UTM zone of the study area. The map shows it under **Satellite**. `--no-overwrite` keeps a file made with the same settings and boundary, and `--no-spectral_raster` skips the download.
 
-With images from Amazon, areas and grid cells are both measured from this file: each gets the median of the pixels whose centre falls inside it.
+With images from Amazon, areas and grid cells are both measured from this file: each gets the median of the pixels whose centre falls inside it. A run that finds no image, or cannot read them, leaves the last file and results as they were.
+
+A grid run (`--dggs`) only reads the file, so it refuses satellite options that differ from those the file was made with.
 
 With Earth Engine, the census averages come from Earth Engine itself, so saving the raster does not change them. Grid cells get the median of the raster's pixels, because sending tens of thousands of cells to Earth Engine is slow. The two ways give nearly the same value: over Bogotá's 112 UPZ areas they differ by 0.001 at the median and 0.004 at most, and over Cambridge's 426 much smaller output areas by 0.005 NDVI at the median and 0.03 at most. When a region is too large for Earth Engine to average in one request, its areas are sent in smaller groups. The values are the same.
 

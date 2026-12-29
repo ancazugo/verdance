@@ -18,7 +18,7 @@ FIRST_YEAR = {"aws": 2015, "earth_engine": 1972}  # Sentinel-2's launch and Land
 _DEFAULTS = {
     # Pixels are screened one by one, so a half-cloudy image still helps, and
     # one missed cloud cannot decide a median as it can a maximum.
-    "aws": {"max_cloud": 60.0, "cloud_mask": "scl", "composite": "median"},
+    "aws": {"max_cloud": 60.0, "cloud_mask": "scl", "composite": "median", "end_date": "2025-01-01"},
     # What Spectral used before there was a choice of source: earlier studies depend on it.
     "earth_engine": {"max_cloud": 10.0, "cloud_mask": "cloud_score_plus", "composite": "max"},
 }
@@ -81,7 +81,8 @@ def _source(spec: SpectralConfig, imagery_ee_path: str | None) -> str:
         else "--imagery_ee_path" if imagery_ee_path else None
     )
     if spec.source is None:
-        return "earth_engine" if only_earth_engine else "aws"
+        tuned = spec.cloud_score_threshold is not None or spec.cloud_score_band is not None
+        return "earth_engine" if only_earth_engine or tuned else "aws"
     if spec.source not in SOURCES:
         raise ValueError(f"spectral.source must be one of {list(SOURCES)}, got {spec.source!r}")
     if spec.source == "aws" and only_earth_engine:
@@ -89,7 +90,7 @@ def _source(spec: SpectralConfig, imagery_ee_path: str | None) -> str:
     return spec.source
 
 
-def _check(spec: SpectralConfig, source: str) -> None:
+def _check(spec: SpectralConfig, source: str, first_year: int) -> None:
     """Refuse a setting that cannot be used, by its config name."""
     if spec.cloud_mask not in CLOUD_MASKS:
         raise ValueError(f"spectral.cloud_mask must be one of {list(CLOUD_MASKS)}, got {spec.cloud_mask!r}")
@@ -111,8 +112,8 @@ def _check(spec: SpectralConfig, source: str) -> None:
 
     if not isinstance(spec.years, list) or any(not _is_int(y) for y in spec.years):
         raise ValueError(f"spectral.years must be a list of whole years, got {spec.years!r}")
-    if early := [y for y in spec.years if not FIRST_YEAR[source] <= y <= 9998]:
-        raise ValueError(f"spectral.years: there are no images from {early[0]} (the first are from {FIRST_YEAR[source]})")
+    if early := [y for y in spec.years if not first_year <= y <= 9998]:
+        raise ValueError(f"spectral.years: there are no images from {early[0]} (the first are from {first_year})")
     if not isinstance(spec.months, list) or any(not _is_int(m) or not 1 <= m <= 12 for m in spec.months):
         raise ValueError(f"spectral.months must be a list of month numbers from 1 to 12, got {spec.months!r}")
     for name in ("season_start", "season_end"):
@@ -139,17 +140,23 @@ def _check(spec: SpectralConfig, source: str) -> None:
         )
 
 
-def resolve(spec: SpectralConfig, *, imagery_ee_path: str | None = None, **options) -> SpectralSettings:
+def resolve(
+    spec: SpectralConfig, *, imagery_ee_path: str | None = None, loading: bool = False, **options
+) -> SpectralSettings:
     """The settings of a run: command `options` over the config over the source's defaults.
 
     `options` are named as in the config; None or an empty list means not given.
     Saying *when* on the command replaces the config's answer: dates replace
-    its years and season, and months and season replace each other.
+    its years and season, and months and season replace each other. `loading`
+    is for a config on its own, when the command may still choose a source
+    with earlier images.
     """
     unknown = set(options) - {f.name for f in fields(SpectralConfig)}
     if unknown:
         raise TypeError(f"unknown spectral options {sorted(unknown)}")
     given = {k: v for k, v in options.items() if v is not None and v != []}
+    if "years" in given and {"start_date", "end_date"} & given.keys():
+        raise ValueError("--years and --start_date or --end_date both say when; give one of them")
     dropped: dict = {}
     if {"start_date", "end_date"} & given.keys():
         dropped |= {"years": [], "season_start": None, "season_end": None}
@@ -160,9 +167,12 @@ def resolve(spec: SpectralConfig, *, imagery_ee_path: str | None = None, **optio
     spec = replace(spec, **(dropped | given))
 
     source = _source(spec, imagery_ee_path)
-    defaults = _DEFAULTS[source] | {"start_date": DEFAULT_PERIOD[0], "end_date": DEFAULT_PERIOD[1]}
+    defaults = {
+        "start_date": DEFAULT_PERIOD[0], "end_date": DEFAULT_PERIOD[1], "cloud_score_threshold": 0.6, "cloud_score_band": "cs_cdf",
+    } | _DEFAULTS[source]
+    first_year = min(FIRST_YEAR.values()) if loading and spec.source is None else FIRST_YEAR[source]
     spec = replace(spec, **{k: v for k, v in defaults.items() if getattr(spec, k) is None})
-    _check(spec, source)
+    _check(spec, source, first_year)
     windows = date_windows(
         spec.start_date, spec.end_date,
         season_start=spec.season_start, season_end=spec.season_end, years=spec.years, months=spec.months,

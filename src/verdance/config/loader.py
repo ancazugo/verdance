@@ -301,7 +301,7 @@ def _parse_spectral_section(s_raw: dict) -> SpectralConfig:
 
     _reject_unknown(s_raw, {f.name for f in fields(SpectralConfig)}, "spectral")
     cfg = SpectralConfig(**{k: str(v) if isinstance(v, date) else v for k, v in s_raw.items()})
-    resolve(cfg)
+    resolve(cfg, loading=True)
     return cfg
 
 

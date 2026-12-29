@@ -18,7 +18,9 @@ from typing import TYPE_CHECKING
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+import pyproj
 import rasterio
+import shapely
 from affine import Affine
 from loguru import logger
 from rasterio.enums import Resampling
@@ -60,6 +62,16 @@ class RasterGrid:
     height: int
 
 
+def _study_utm(boundary: gpd.GeoDataFrame) -> pyproj.CRS:
+    """The UTM zone of the study area's middle, also where it lies across the 180th meridian."""
+    lonlat = shapely.get_coordinates(boundary.to_crs(4326).geometry.values)
+    if np.ptp(lonlat[:, 0]) <= 180:
+        return boundary.estimate_utm_crs()
+    east = lonlat[:, 0] % 360
+    middle = ((east.min() + east.max()) / 2 + 180) % 360  # degrees from the start of zone 1
+    return pyproj.CRS.from_epsg((32600 if lonlat[:, 1].mean() >= 0 else 32700) + int(middle // 6) + 1)
+
+
 def raster_grid(boundary: gpd.GeoDataFrame, pad_m: float = 1000) -> RasterGrid:
     """10 m grid over the study area and `pad_m` around it, in its UTM zone.
 
@@ -67,7 +79,7 @@ def raster_grid(boundary: gpd.GeoDataFrame, pad_m: float = 1000) -> RasterGrid:
     are copied rather than resampled. The margin keeps grid cells on the edge
     of the study area whole.
     """
-    utm = boundary.estimate_utm_crs()
+    utm = _study_utm(boundary)
     minx, miny, maxx, maxy = boundary.to_crs(utm).total_bounds
     left, top = math.floor((minx - pad_m) / PIXEL_M) * PIXEL_M, math.ceil((maxy + pad_m) / PIXEL_M) * PIXEL_M
     width = math.ceil((maxx + pad_m - left) / PIXEL_M)
@@ -223,9 +235,14 @@ def find_scenes(boundary: gpd.GeoDataFrame, params: dict) -> list:
     """The open archive's images of the study area that pass the run's filters."""
     from .spectral_archive import search_scenes
 
-    utm = boundary.to_crs(boundary.estimate_utm_crs())
+    utm = boundary.to_crs(_study_utm(boundary))
     area = utm.geometry.buffer(max(PAD_M, 1)).union_all().simplify(100)
     area = gpd.GeoSeries([area], crs=utm.crs).to_crs(4326).iloc[0]
+    west, _, east, _ = area.bounds
+    if east - west > 180:  # across the 180th meridian: a part on each side of it
+        whole = shapely.transform(area, lambda xy: np.column_stack([xy[:, 0] % 360, xy[:, 1]]))
+        beyond = whole.intersection(box(180, -90, 360, 90))
+        area = shapely.union_all([whole.intersection(box(0, -90, 180, 90)), shapely.affinity.translate(beyond, -360)])
     return search_scenes(area, [tuple(w) for w in params["windows"]], params["cloud_coverage"])
 
 
@@ -278,7 +295,8 @@ def download_spectral_raster(
     stored in the file. A pixel never seen clear has no index value and a count
     of 0; ground outside the study area has no value in any band. With
     `overwrite=False` a raster of the same settings and area is kept. If the
-    download fails, an existing raster stays only when it matches the settings.
+    download fails, an existing raster stays, unless areas were already measured
+    with other settings, as Earth Engine does before this is called.
     """
     path = Path(path)
     grid = raster_grid(boundary, PAD_M)
@@ -291,7 +309,7 @@ def download_spectral_raster(
         else:
             _from_earth_engine(boundary, path, params, grid, n_workers)
     except BaseException:
-        if path.exists() and not _matches(path, params, grid):
+        if params.get("source") != "aws" and path.exists() and not _matches(path, params, grid):
             path.unlink()
             logger.warning(f"Spectral: removed {path.name}, which was made with other settings")
         raise
@@ -350,5 +368,6 @@ def aggregate_to_cells(raster: Path, cells: gpd.GeoDataFrame, id_col: str, min_o
 
 def measure_areas(raster: Path, areas: gpd.GeoDataFrame, id_col: str, min_observations: int = 1) -> pd.DataFrame:
     """Median satellite values of each area, as `aggregate_to_cells` gives; an area in several rows is one."""
-    whole = areas[[id_col, areas.geometry.name]].dissolve(by=id_col).reset_index()
+    parts = areas[[id_col, areas.geometry.name]]
+    whole = parts.set_geometry(parts.geometry.make_valid()).dissolve(by=id_col).reset_index()
     return aggregate_to_cells(raster, whole, id_col, min_observations)

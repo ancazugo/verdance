@@ -30,7 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- 2026-12-28 · The dashboard gives the last day of a season, not the day after it, and no longer calls images cloud-free when clouds were not removed (`viz/explain.py`).
+- 2026-12-29 · `--no-overwrite` no longer keeps satellite results of other settings under the new settings' record (`cli.py`).
+- 2026-12-29 · A grid run of `Spectral` refuses satellite options its raster was not made with, instead of ignoring them (`cli.py`).
+- 2026-12-29 · Satellite maps of a study across the 180th meridian use the right UTM zone (`optional/spectral_raster.py`).
+- 2026-12-28 · The dashboard gives the last day of a period, not the day after it, and no longer calls images cloud-free when clouds were not removed (`viz/explain.py`).
 
 ## [0.6.0] - 2026-12-24
 
