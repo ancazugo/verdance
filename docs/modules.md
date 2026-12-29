@@ -399,7 +399,9 @@ order (rank correlation 0.95 and 0.99).
 
 `clear_observations` also counts differently: from Amazon, all images of one day
 are one look; from Earth Engine, every image counts, so ground where two images
-overlap counts twice.
+overlap counts twice. That also raises a `max` there: in Cambridge, over February
+and July 2022, Earth Engine's maximum NDVI was 0.03 higher, and only 0.006 higher
+once Amazon's overlapping images were counted separately too.
 
 The archive on Amazon is good from 2018. In 2017 it has fewer images, and before
 that next to none: six cities on six continents had 23 to 88 usable days in every
