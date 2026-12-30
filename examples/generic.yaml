@@ -209,13 +209,13 @@ park_min_area_ha: null
 # areas where homes genuinely stand a long way off any mapped way; 0 means no limit.
 max_snap_distance: 100
 
-# Google Earth Engine project, needed for: Spectral, canopy_height_ee_path,
+# Google Earth Engine project, needed for: spectral.source earth_engine, canopy_height_ee_path,
 # data.buildings: open_buildings, the remote heights sources (gba, utglobus,
 # open_buildings_temporal, ghs_built_h) and terrain (fabdem, the default for
 # Visibility — set terrain.source: null to run Visibility without Earth Engine).
 # Authenticate once with `earthengine authenticate`.
 gee_project: null
-# Earth Engine table asset of the census boundaries — Spectral only
+# Earth Engine table asset of the census boundaries — spectral.source earth_engine only
 gee_boundaries_asset: null
 
 # Aggregate to uniform DGGS cells instead of the finest geo level.
@@ -325,19 +325,24 @@ weights:
   year: null            # reference year of the counts
   source: null          # where they came from, in words
 
-# Optional Spectral module: which observations count, and when. A scene-level
-# cloud filter (--cloud_coverage) keeps whole images, clouds and shadows
-# included, so pixels are screened individually; and a growing season south of
-# the equator crosses the new year, which --start_date/--end_date cannot say.
+# Optional Spectral module: which satellite images to use, and how to combine them.
+# Most have a command-line option too, which wins over the one here (see docs/modules.md).
 spectral:
-  cloud_mask: cloud_score_plus   # cloud_score_plus | scl | none (scene-level only)
-  cloud_score_threshold: 0.6     # cs_cdf at or above which a pixel is clear (0.50-0.65)
-  cloud_score_band: cs_cdf       # cs_cdf | cs
-  mask_shadows: true             # also drop SCL cloud shadow, where the band exists
-  season_start: null             # "10-01": with an earlier season_end the window wraps
+  source: aws                    # aws (open archive, no account) | earth_engine (needs the two keys above)
+  years: []                      # e.g. [2022, 2023]: whole years, or the months or season below in each
+  months: []                     # e.g. [6, 7, 8]
+  season_start: null             # "10-01": a season may cross the new year
   season_end: null               # "03-31"
-  years: []                      # calendar years each season begins in, e.g. [2022, 2023]
-  min_observations: 1            # below this many clear looks an area is reported unknown
+  start_date: null               # one period instead of years (default: 2024)
+  end_date: null                 # the day after the last one
+  max_cloud: null                # leave out images cloudier than this, in % (default 60 aws, 10 earth_engine)
+  cloud_mask: null               # scl (default aws) | cloud_score_plus (earth_engine only, its default) | none
+  mask_shadows: true             # also leave out cloud shadow
+  min_observations: 1            # with fewer clear images an area is reported unknown
+  composite: null                # median (default aws) | max (default earth_engine) | mean | p90
+  indexes: [NDVI, NDWI, NDBI]
+  cloud_score_threshold: null    # cloud_score_plus only: at or above this a pixel is clear (0.50-0.65; default 0.6)
+  cloud_score_band: null         # cloud_score_plus only: cs_cdf (default) | cs
 
 # A locally adopted vegetation target, published beside the rule and never
 # inside it: in a dry city a municipality may adopt a vegetation-cover target

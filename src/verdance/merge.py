@@ -20,6 +20,7 @@ from pyspark.sql.session import SparkSession
 
 from .config.schema import VerdanceConfig
 from .optional.spectral import OBSERVATIONS_COLUMN
+from .optional.spectral_settings import sensor_name
 from .pipeline import (
     WEIGHT_COLUMN,
     build_buildings_overlay,
@@ -819,8 +820,17 @@ def spectral_record(
     params = status.params
     if not params:
         return None
-    record = {
-        "sensor": params.get("imagery_ee_path"),
+    record = spectral_facts(params)
+    if status.observed_dates:
+        record["observed_dates"] = status.observed_dates
+    return record
+
+
+def spectral_facts(params: dict) -> dict:
+    """What a Spectral run's own parameters say about its images, under the names results publish."""
+    return {
+        "source": params.get("source", "earth_engine"),  # runs from before there was a choice
+        "sensor": sensor_name(params),
         "indexes": params.get("spectral_indexes"),
         "windows": params.get("windows"),
         "composite": params.get("composite"),
@@ -832,9 +842,6 @@ def spectral_record(
         "min_observations": params.get("min_observations"),
         "observations_col": OBSERVATIONS_COLUMN,
     }
-    if status.observed_dates:
-        record["observed_dates"] = status.observed_dates
-    return record
 
 
 def _canopy_area_select(sedona: SparkSession, table: str, alias: str) -> str:

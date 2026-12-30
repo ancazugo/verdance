@@ -100,7 +100,7 @@ The results are `database/T3_30_300_buildings.parquet` (one row per building, wi
 | `Tree_count` | Total tree count per census area |
 | `Heights` | A height for every building footprint, from an ordered chain of sources |
 | `Visibility` *(optional)* | Trees in line of sight from each building's windows |
-| `Spectral` *(optional)* | Spectral indices (NDVI, NDWI, …) per area via Google Earth Engine |
+| `Spectral` *(optional)* | Spectral indices (NDVI, NDWI, …) per area from Sentinel-2 images: the open archive on Amazon, with no account, or Google Earth Engine |
 | `Merge` | Evaluates the rule per building and consolidates every module's output |
 
 Full details under [Modules](https://sdgresearch.github.io/verdance/modules/).

@@ -28,14 +28,14 @@ cache (`~/.ivy2`, or `VERDANCE_IVY_DIR`), so it needs internet access.
 
 ## Google Earth Engine (optional)
 
-Some data sources are read from Earth Engine: the `Spectral` module,
+Some data sources are read from Earth Engine: `spectral.source: earth_engine`,
 `canopy_height_ee_path`, `data.buildings: open_buildings`, the remote building-height
 sources and terrain for Visibility. They need a Google Cloud project with Earth Engine
 enabled: authenticate once with `earthengine authenticate` (installed with verdance) and
 set `gee_project: <your-project>` in the config.
 
-Everything else — including the global open-data sources Overture, OpenStreetMap and the
-Meta canopy height model from AWS — needs no account.
+Everything else — including Overture, OpenStreetMap, and the Meta canopy height model and
+Sentinel-2 images on Amazon — needs no account.
 
 ## Settings from a `.env` file
 

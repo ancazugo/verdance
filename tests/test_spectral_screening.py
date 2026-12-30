@@ -15,6 +15,7 @@ import pytest
 from loguru import logger
 
 from verdance.optional import spectral
+from verdance.optional.spectral_settings import resolve
 from verdance.optional.spectral import (
     CLOUD_SCORE_COLLECTION,
     OBSERVATIONS_COLUMN,
@@ -65,9 +66,9 @@ class FakeImage:
     def bandNames(self):
         return FakeList(self.bands)
 
-    def rename(self, name):
-        (values,) = self.bands.values()
-        return FakeImage({name: values}, self.properties)
+    def rename(self, names):
+        names = [names] if isinstance(names, str) else names
+        return FakeImage(dict(zip(names, self.bands.values(), strict=True)), self.properties)
 
     def addBands(self, other):
         return FakeImage({**self.bands, **other.bands}, self.properties)
@@ -205,14 +206,30 @@ class FakeCollection:
     def median(self):
         return self._reduce(lambda stack: np.ma.median(stack, axis=0))
 
+    def mean(self):
+        return self._reduce(lambda stack: np.ma.mean(stack, axis=0))
+
+    def reduce(self, percent):
+        """A percentile, whose bands Earth Engine renames after it."""
+        image = self._reduce(lambda stack: np.ma.masked_invalid(np.nanpercentile(stack.filled(np.nan), percent, axis=0)))
+        return FakeImage({f"{name}_p{percent}": values for name, values in image.bands.items()})
+
     def count(self):
         return self._reduce(lambda stack: (~np.ma.getmaskarray(stack)).sum(axis=0).astype(float))
+
+
+class FakeReducer:
+    @staticmethod
+    def percentile(values):
+        (value,) = values
+        return value
 
 
 class FakeEE:
     """The `ee` surface the Spectral module touches."""
 
     Filter = FakeFilters
+    Reducer = FakeReducer
 
     def __init__(self, collections=None):
         self.collections = dict(collections or {})
@@ -471,7 +488,16 @@ def test_an_unknown_composite_is_refused(fake_ee):
         _Boundary(), SCENES, [("2023-10-01", "2024-04-01")], 10.0, cloud_mask="none"
     )
     with pytest.raises(ValueError, match="composite"):
-        spectral.composite_indices(collection, ["NDVI"], "mean")
+        spectral.composite_indices(collection, ["NDVI"], "average")
+
+
+@pytest.mark.parametrize("composite, share", [("mean", 0.5), ("p90", 0.9)])
+def test_mean_and_percentile_composites_keep_the_index_names(fake_ee, composite, share):
+    """Earth Engine calls the 90th percentile of NDVI `NDVI_p90`; the results call it NDVI."""
+    bands = _composite(*_two_scenes(), fake_ee, composite=composite, cloud_mask="none")
+    assert set(bands) == {"NDVI", "NDBI", spectral.OBSERVATIONS_COLUMN}
+    first, second = 0.20 / 0.40, 0.23 / 0.41
+    assert bands["NDVI"][0] == pytest.approx(first + share * (second - first))
 
 
 # --------------------------------------------------------------------------
@@ -634,8 +660,10 @@ def _config(tmp_path, spectral_block: str = ""):
 
 def test_spectral_defaults_screen_per_pixel(tmp_path):
     cfg = _config(tmp_path)
-    assert cfg.spectral.cloud_mask == "cloud_score_plus"
-    assert cfg.spectral.cloud_score_threshold == 0.6
+    # Left unset in the config: each source has its own way of finding cloud.
+    assert cfg.spectral.cloud_mask is None
+    assert [resolve(cfg.spectral, source=s).cloud_mask for s in ("aws", "earth_engine")] == ["scl", "cloud_score_plus"]
+    assert resolve(cfg.spectral, source="earth_engine").cloud_score_threshold == 0.6
     assert cfg.spectral.mask_shadows is True
     assert cfg.spectral.min_observations == 1
     assert cfg.spectral.season_start is None and cfg.spectral.years == []
@@ -652,7 +680,6 @@ def test_a_season_is_read_from_the_config(tmp_path):
 @pytest.mark.parametrize("block, message", [
     ("spectral: {season_start: '10-01'}\n", "together"),
     ("spectral: {season_start: '10-01', season_end: '03-31'}\n", "years"),
-    ("spectral: {years: [2023]}\n", "season_start"),
     ("spectral: {season_start: 'October', season_end: '03-31', years: [2023]}\n", "MM-DD"),
     ("spectral: {season_start: '10-01', season_end: '03-31', years: ['2023']}\n", "whole years"),
     ("spectral: {cloud_mask: guess}\n", "cloud_mask"),
@@ -720,6 +747,17 @@ def test_the_published_figure_carries_how_it_was_measured(tmp_path):
     assert record["min_observations"] == 2
     assert record["observed_dates"]["X"]["scenes"] == 2
     assert record["observations_col"] == OBSERVATIONS_COLUMN
+
+
+def test_the_published_figure_names_the_open_archive(tmp_path):
+    from verdance.merge import spectral_record
+
+    folder = tmp_path / "out" / "Spectral"
+    folder.mkdir(parents=True)
+    params = resolve(_config(tmp_path).spectral).params()
+    (folder / "_manifest.json").write_text(json.dumps({"succeeded": ["X"], "failed": [], "attempted": ["X"], "params": params}))
+    record = spectral_record(_config(tmp_path))
+    assert (record["source"], record["sensor"], record["scene_cloud_coverage"]) == ("aws", "Sentinel-2 L2A", 60.0)
 
 
 def test_a_run_that_recorded_nothing_claims_nothing(tmp_path):

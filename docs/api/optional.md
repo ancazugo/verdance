@@ -29,6 +29,18 @@ indices, tree-crown segmentation and the visibility engines.
 
 ## Spectral indices
 
+::: verdance.optional.spectral_settings
+    options:
+      heading_level: 3
+
+::: verdance.optional.spectral_archive
+    options:
+      heading_level: 3
+
+::: verdance.optional.spectral_raster
+    options:
+      heading_level: 3
+
 ::: verdance.optional.spectral
     options:
       heading_level: 3

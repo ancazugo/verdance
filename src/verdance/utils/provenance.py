@@ -67,7 +67,7 @@ PROCESS_PARAMS: dict[str, tuple[str, ...]] = {
     "Tree_count": (),
     "Visibility": ("buffer", "tree_area", "tree_height"),
     "Spectral": (
-        "windows", "imagery_ee_path", "cloud_coverage", "spectral_indexes", "composite",
+        "source", "windows", "imagery_ee_path", "cloud_coverage", "spectral_indexes", "composite",
         "cloud_mask", "cloud_score_band", "cloud_score_threshold", "mask_shadows", "min_observations",
     ),
 }

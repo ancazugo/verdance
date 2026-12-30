@@ -16,6 +16,7 @@ import rasterio
 pytest.importorskip("duckdb")
 
 from verdance.viz.catalog import build_catalog
+from verdance.viz.explain import explain
 from verdance.viz.raster_tiles import RasterTiles, parse_ramp
 from verdance.viz.server import make_handler
 from verdance.viz.store import connect, ensure_store, fingerprint, read_meta
@@ -181,6 +182,19 @@ def test_catalog_describes_the_satellite_layer_with_the_rasters_own_dates(server
     w, s, e, n = sat["bounds"]
     assert w < WEST[0] < e and s < WEST[1] < n
     assert "path" not in sat
+
+
+def test_the_page_says_a_map_came_from_the_open_archive(tmp_path):
+    from verdance.optional.spectral_settings import resolve
+    from verdance.viz.store import _satellite_meta
+
+    make_outputs(tmp_path, merged=True)
+    path = make_satellite(tmp_path)
+    cfg = make_config(tmp_path)
+    with rasterio.open(path, "r+") as dst:
+        dst.update_tags(verdance_spectral=json.dumps(resolve(cfg.spectral, max_cloud=40).params()))
+    explained = explain("NDVI", "Spectral", "pixel", _satellite_meta(build_catalog(cfg), ["NDVI"])["spectral"])
+    assert "Amazon" in explained["source"] and "more than 40% cloudy" in explained["how"]
 
 
 def test_satellite_statistics_count_the_downloaded_pixels(server):

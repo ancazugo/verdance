@@ -7,6 +7,7 @@ so a typo fails in seconds rather than part-way through a long Spark run.
 import math
 import re
 from dataclasses import fields
+from datetime import date
 from pathlib import Path
 
 import yaml
@@ -295,39 +296,12 @@ def _parse_local_target_section(t_raw: dict) -> LocalTargetConfig:
 
 
 def _parse_spectral_section(s_raw: dict) -> SpectralConfig:
-    """Parse and validate the `spectral` block, including the seasonal window."""
-    from ..optional.spectral import CLOUD_MASKS, parse_month_day
+    """Parse and validate the `spectral` block, including which images it selects."""
+    from ..optional.spectral_settings import resolve
 
     _reject_unknown(s_raw, {f.name for f in fields(SpectralConfig)}, "spectral")
-    cfg = SpectralConfig(**s_raw)
-    if cfg.cloud_mask not in CLOUD_MASKS:
-        raise ValueError(f"spectral.cloud_mask must be one of {list(CLOUD_MASKS)}, got {cfg.cloud_mask!r}")
-    if not _is_num(cfg.cloud_score_threshold) or not 0.0 <= cfg.cloud_score_threshold <= 1.0:
-        raise ValueError(
-            f"spectral.cloud_score_threshold must be between 0 and 1, got {cfg.cloud_score_threshold!r}"
-        )
-    if cfg.cloud_score_band not in ("cs", "cs_cdf"):
-        raise ValueError(f"spectral.cloud_score_band must be 'cs' or 'cs_cdf', got {cfg.cloud_score_band!r}")
-    if not isinstance(cfg.mask_shadows, bool):
-        raise ValueError(f"spectral.mask_shadows must be true or false, got {cfg.mask_shadows!r}")
-    for name in ("season_start", "season_end"):
-        if getattr(cfg, name) is not None:
-            parse_month_day(getattr(cfg, name), f"spectral.{name}")
-    if bool(cfg.season_start) != bool(cfg.season_end):
-        raise ValueError("spectral.season_start and season_end must be set together (both MM-DD, or neither)")
-    if cfg.season_start and not cfg.years:
-        raise ValueError(
-            "spectral.years must list the calendar years each season begins in, e.g. [2022, 2023] — "
-            "a season window without a year is not a date range"
-        )
-    if not isinstance(cfg.years, list) or any(
-        not isinstance(y, int) or isinstance(y, bool) for y in cfg.years
-    ):
-        raise ValueError(f"spectral.years must be a list of whole years, got {cfg.years!r}")
-    if cfg.years and not cfg.season_start:
-        raise ValueError("spectral.years needs spectral.season_start and season_end to say which part of each year")
-    if not isinstance(cfg.min_observations, int) or isinstance(cfg.min_observations, bool) or cfg.min_observations < 1:
-        raise ValueError(f"spectral.min_observations must be a whole number of observations >= 1, got {cfg.min_observations!r}")
+    cfg = SpectralConfig(**{k: str(v) if isinstance(v, date) else v for k, v in s_raw.items()})
+    resolve(cfg, loading=True)
     return cfg
 
 

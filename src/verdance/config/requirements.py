@@ -31,7 +31,7 @@ PROCESS_INPUTS: dict[str, tuple[str, ...]] = {
     "T300": ("census_boundaries", "buildings", "parks_sites", "parks_access", "roads"),
     "Tree_count": ("census_boundaries", "trees"),
     "Visibility": ("census_boundaries", "buildings", "trees"),
-    "Spectral": ("census_boundaries", "gee_boundaries_asset"),
+    "Spectral": ("census_boundaries",),
     "Merge": ("census_boundaries", "buildings"),
 }
 """Per process, the config keys it reads. A key naming a group in `_GROUPS` is
@@ -57,9 +57,6 @@ def missing_inputs(cfg: VerdanceConfig, process: str) -> list[str]:
                 alternatives = " or ".join(f"data.{alt}" for alt in _GROUPS[key])
                 missing.append(f"{alternatives} (a canopy source for {process})" if "canopy" in key
                                else f"{alternatives} (needed by {process})")
-        elif key == "gee_boundaries_asset":
-            if not cfg.gee_boundaries_asset:
-                missing.append(f"gee_boundaries_asset (needed by {process})")
         elif not getattr(cfg.data, key, None):
             missing.append(f"data.{key} (needed by {process})")
 

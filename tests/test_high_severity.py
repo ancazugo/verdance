@@ -439,8 +439,6 @@ def test_h11_h12_h13_validation_file_discovery_and_requirements(tmp_path):
         tree_segmentation=TreeSegmentationConfig(source="meta"),
     )
     assert missing_inputs(cfg_meta_trees, "Trees") == []
-    assert any("gee_boundaries_asset" in m for m in missing_inputs(cfg_meta_trees, "Spectral"))
-    cfg_meta_trees.gee_boundaries_asset = "projects/x/bounds"
     assert missing_inputs(cfg_meta_trees, "Spectral") == []
     cfg_chm_trees = VerdanceConfig(
         study_area_name="t", crs=CRS,

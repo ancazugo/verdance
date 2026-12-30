@@ -134,7 +134,7 @@ def _run(base, *args, extra="", census=None):
 
     cfg = base / "cfg.yaml"
     cfg.write_text(
-        f"study_area_name: T\ncrs: EPSG:27700\ngee_boundaries_asset: a/b\n"
+        f"study_area_name: T\ncrs: EPSG:27700\ngee_boundaries_asset: a/b\nspectral: {{source: earth_engine}}\n"
         f"data: {{census_boundaries: {census or base / 'database' / 'census_boundaries.parquet'}}}\n"
         f"columns: {{geo_levels: [DIST, TRACT]}}\noutput: {{base_dir: {base}}}\n{extra}"
     )
@@ -154,7 +154,7 @@ def test_grid_spectral_reads_the_raster_and_calls_no_earth_engine(study):
     out = pd.read_csv(base / "Spectral_h3_9" / "Spectral_D0.csv")
     assert list(out["h3_9"]) == ["c0", "c1"] and out["NDVI"].round(3).tolist() == [0.7, 0.7]
     status = read_module_status(base / "Spectral_h3_9")
-    assert status.succeeded == {"D0"} and status.params == PARAMS
+    assert status.succeeded == {"D0"} and status.params == {**PARAMS, "source": "earth_engine"}
     assert not (base / "Spectral").exists() or not list((base / "Spectral").glob("*.csv"))
 
 

@@ -5,6 +5,7 @@ verdance CLI — measure the 3-30-300 rule of urban greening.
 
 import inspect
 import concurrent.futures
+import json
 import math
 import time
 from datetime import date
@@ -19,7 +20,7 @@ from .config.loader import load_config
 from .dggs import RESOLUTION_RANGES, SYSTEM_NAMES, get_system
 from .utils.logging_config import setup_logger
 from .utils import provenance
-from .utils.manifest import write_run_manifest
+from .utils.manifest import read_module_status, write_run_manifest
 
 app = typer.Typer(help="verdance: 3-30-300 urban greening metrics")
 
@@ -68,6 +69,24 @@ def _warn_ignored_flags(process: str, process_fns: dict) -> None:
         logger.warning(f"{process} ignores these flags you set: {sorted('--' + f for f in ignored)}")
 
 
+# The satellite options, the same for `run` and `run-all`. Unset, the config's `spectral` section
+# decides, and then the source's own default.
+_SPECTRAL = {
+    "source": typer.Option(None, "--spectral_source", help="Satellite images from aws (the open archive on Amazon, no account; the default) or earth_engine; overrides spectral.source"),
+    "years": typer.Option([], "--years", help="Satellite images of this calendar year; repeat per year"),
+    "months": typer.Option([], "--months", help="Satellite images of this month only, 1 to 12, in each year or in the period; repeat per month"),
+    "season_start": typer.Option(None, "--season_start", help="First day of the season to use in each of --years, as MM-DD; after --season_end it runs into the next year"),
+    "season_end": typer.Option(None, "--season_end", help="Last day of the season, as MM-DD"),
+    "start_date": typer.Option(None, "--start_date", help="Satellite images from this day on, when no years are chosen (default: 2024-01-01)"),
+    "end_date": typer.Option(None, "--end_date", help="Satellite images up to the day before this one (default: 2025-01-01, or 2024-12-31 with earth_engine)"),
+    "max_cloud": typer.Option(None, "--max_cloud", "--cloud_coverage", help="Leave out satellite images with more than this percentage of cloud (default: 60 for aws, 10 for earth_engine)"),
+    "cloud_mask": typer.Option(None, "--cloud_mask", help="How cloudy pixels are found: scl (Sentinel-2's own classification, default for aws), cloud_score_plus (earth_engine only, its default) or none"),
+    "min_observations": typer.Option(None, "--min_observations", help="Fewest clear satellite images an area may be measured from; with fewer it is unknown"),
+    "composite": typer.Option(None, "--composite", help="What each pixel keeps of its clear values: median (default for aws), max (default for earth_engine), mean, or a percentile such as p90"),
+    "indexes": typer.Option([], "--spectral_indexes", help="Satellite index to compute; repeat per index (default: NDVI, NDWI and NDBI)"),
+}
+
+
 @app.command()
 def run(
     config: Path = typer.Option(..., "--config", "-c", exists=True, dir_okay=False, readable=True, help="Path to study-area YAML config file"),
@@ -87,12 +106,19 @@ def run(
     low_threshold: int = typer.Option(3, "--low_threshold", help="Min canopy height in metres for T30 / T30_buildings binarisation"),
     high_threshold: int = typer.Option(60, "--high_threshold", help="Max canopy height in metres for T30 / T30_buildings binarisation"),
     gee_scale: float = typer.Option(1.0, "--gee_scale", help="Download scale in metres for the T30 / T30_buildings Earth Engine canopy source (coarser scales store canopy fraction per pixel)"),
-    start_date: str = typer.Option("2024-01-01", "--start_date", help="Earth Engine imagery start date"),
-    end_date: str = typer.Option("2024-12-31", "--end_date", help="Earth Engine imagery end date"),
-    imagery_ee_path: str = typer.Option("COPERNICUS/S2_HARMONIZED", "--imagery_ee_path", help="Earth Engine imagery collection path"),
-    cloud_coverage: float = typer.Option(10.0, "--cloud_coverage", help="Max cloud coverage percentage"),
-    spectral_indexes: list[str] = typer.Option(["NDVI", "NDWI", "NDBI"], "--spectral_indexes", help="Spectral indices to compute"),
-    composite: str = typer.Option("max", "--composite", help="Spectral temporal composite over the date range: max (default) or median"),
+    spectral_source: Optional[str] = _SPECTRAL["source"],
+    years: list[int] = _SPECTRAL["years"],
+    months: list[int] = _SPECTRAL["months"],
+    season_start: Optional[str] = _SPECTRAL["season_start"],
+    season_end: Optional[str] = _SPECTRAL["season_end"],
+    start_date: Optional[str] = _SPECTRAL["start_date"],
+    end_date: Optional[str] = _SPECTRAL["end_date"],
+    cloud_coverage: Optional[float] = _SPECTRAL["max_cloud"],
+    cloud_mask: Optional[str] = _SPECTRAL["cloud_mask"],
+    min_observations: Optional[int] = _SPECTRAL["min_observations"],
+    composite: Optional[str] = _SPECTRAL["composite"],
+    spectral_indexes: list[str] = _SPECTRAL["indexes"],
+    imagery_ee_path: Optional[str] = typer.Option(None, "--imagery_ee_path", help="Spectral: Earth Engine image collection, e.g. a Landsat one; chooses Earth Engine as the source"),
     spectral_raster: bool = typer.Option(True, "--spectral_raster/--no-spectral_raster", help="Spectral: also save the composite as a 10 m raster (database/spectral_raster.tif) for the dashboard's satellite maps and the grid cells"),
     t3_buffers: list[int] = typer.Option([10, 25, 50, 75, 100], "--t3_buffers", help="T3 buffer sizes for Merge step"),
     rule_t3_buffer: int = typer.Option(50, "--rule_t3_buffer", help="Merge: T3 buffer (m) whose count must be >= 3 for the rule's '3'"),
@@ -115,7 +141,7 @@ def run(
     code of --geo_level (default: the coarsest level in config.columns.geo_levels)
     and write one CSV per code, aggregated at --sub_geo_level (default: the
     finest level; T30_buildings reports per building instead).
-    Spectral does the same via Google Earth Engine. Merge consolidates all
+    Spectral does the same from satellite images. Merge consolidates all
     module CSVs into `<output.base_dir>/database/T3_30_300_spectral.parquet`
     and must run last.
     """
@@ -148,10 +174,6 @@ def run(
         typer.echo(f"Error: --rule_t3_metric must be 'proximity' or 'visibility', got '{rule_t3_metric}'", err=True)
         raise typer.Exit(1)
 
-    if composite not in ("max", "median"):
-        typer.echo(f"Error: --composite must be 'max' or 'median', got '{composite}'", err=True)
-        raise typer.Exit(1)
-
     if n_workers < 1:
         typer.echo(f"Error: --n_workers must be >= 1, got {n_workers}", err=True)
         raise typer.Exit(1)
@@ -169,10 +191,6 @@ def run(
 
     if not math.isfinite(gee_scale) or gee_scale <= 0:
         typer.echo(f"Error: --gee_scale must be a finite number > 0, got {gee_scale}", err=True)
-        raise typer.Exit(1)
-
-    if not math.isfinite(cloud_coverage) or not (0.0 <= cloud_coverage <= 100.0):
-        typer.echo(f"Error: --cloud_coverage must be a finite number in [0, 100], got {cloud_coverage}", err=True)
         raise typer.Exit(1)
 
     if any(b < 0 for b in t3_buffers):
@@ -294,85 +312,32 @@ def run(
         return
 
     if process == "Spectral":
+        from .optional.spectral_settings import resolve
+
+        chosen = {
+            "source": spectral_source, "years": years, "months": months, "season_start": season_start, "season_end": season_end,
+            "start_date": start_date, "end_date": end_date, "max_cloud": cloud_coverage, "cloud_mask": cloud_mask,
+            "min_observations": min_observations, "composite": composite, "indexes": spectral_indexes,
+        }
+        try:
+            settings = resolve(cfg.spectral, imagery_ee_path=imagery_ee_path, **chosen)
+        except ValueError as e:
+            typer.echo(f"Error: {e}", err=True)
+            raise typer.Exit(1)
         if dggs is not None and not adds_cells:
-            if problem := _run_spectral_cells(cfg, dggs, dggs_resolution, geo_level or geo_levels[0], geo_code, rebuild_cache):
+            problem = _other_raster(cfg, settings, given=bool(imagery_ee_path or _spectral_args(chosen))) or _run_spectral_cells(
+                cfg, dggs, dggs_resolution, geo_level or geo_levels[0], geo_code, rebuild_cache
+            )
+            if problem:
                 typer.echo(f"Error: {problem}", err=True)
                 raise typer.Exit(1)
             return
 
-        from .optional.spectral import date_windows, process_geo_code as process_spectral, setup_gee
-        from .pipeline import setup_output_dirs
-
-        if not cfg.gee_boundaries_asset:
-            typer.echo("Error: Spectral requires gee_boundaries_asset in the config", err=True)
-            raise typer.Exit(1)
-        dirs = setup_output_dirs(cfg)
-        spectral_geo_level = geo_level or geo_levels[0]
-        if geo_code is not None:
-            codes = [geo_code]
-        else:
-            codes = list(_current_boundaries(cfg, dirs["database"])[spectral_geo_level].dropna().unique())
-        spec = cfg.spectral
-        windows = date_windows(
-            start_date, end_date,
-            season_start=spec.season_start, season_end=spec.season_end, years=spec.years,
+        succeeded, failed = _run_spectral(
+            cfg, settings, geo_level or geo_levels[0], sub_geo_level or geo_levels[-1], geo_code, spectral_raster, overwrite
         )
-        logger.info(
-            "Spectral: querying " + ", ".join(f"{opens}..{closes}" for opens, closes in windows)
-            + f" with per-pixel cloud mask '{spec.cloud_mask}'"
-        )
-        setup_gee(cfg.gee_project)
-        start = time.time()
-        succeeded, failed = [], []
-        observed: dict = {}
-        for code in tqdm(codes, desc="Regions"):
-            try:
-                res = process_spectral(
-                    code, spectral_geo_level, sub_geo_level or geo_levels[-1],
-                    imagery_ee_path, windows, cloud_coverage,
-                    spectral_indexes,
-                    output_dir=dirs["spectral"],
-                    composite=composite,
-                    gee_boundaries_asset=cfg.gee_boundaries_asset,
-                    overwrite=overwrite,
-                    cloud_mask=spec.cloud_mask,
-                    cloud_score_band=spec.cloud_score_band,
-                    cloud_score_threshold=spec.cloud_score_threshold,
-                    mask_shadows=spec.mask_shadows,
-                    min_observations=spec.min_observations,
-                    dates_out=observed,
-                )
-                (succeeded if res is not None else failed).append(code)
-            except Exception:
-                logger.exception(f"Spectral: error processing {code}")
-                failed.append(code)
-        params = provenance.module_params(cfg, "Spectral", {
-            "windows": [list(w) for w in windows], "imagery_ee_path": imagery_ee_path,
-            "cloud_coverage": cloud_coverage, "spectral_indexes": list(spectral_indexes),
-            "composite": composite, "cloud_mask": spec.cloud_mask,
-            "cloud_score_band": spec.cloud_score_band,
-            "cloud_score_threshold": spec.cloud_score_threshold,
-            "mask_shadows": spec.mask_shadows, "min_observations": spec.min_observations,
-        })
-        write_run_manifest(
-            dirs["spectral"], "Spectral", codes, succeeded, failed, cfg=cfg, duration_s=time.time() - start,
-            extra={
-                "geo_level": spectral_geo_level, "sub_geo_level": sub_geo_level or geo_levels[-1],
-                "inputs_key": provenance.inputs_key(cfg),
-                # The sensor, the windows and the compositing method, so a
-                # published index can say what it was measured from (plan item 9).
-                "params": params,
-                # What came back, as opposed to what was asked for.
-                "observed_dates": observed,
-            },
-            merge_existing=(geo_code is not None),
-        )
-        if geo_code is not None:
-            logger.info("Spectral: the satellite raster covers the whole study area, so a --geo_code run leaves it as it is")
-        elif spectral_raster:
-            _save_spectral_raster(cfg, dirs["database"], params, overwrite)
         if dggs is not None:
-            if problem := _run_spectral_cells(cfg, dggs, dggs_resolution, spectral_geo_level, geo_code, rebuild_cache):
+            if problem := _run_spectral_cells(cfg, dggs, dggs_resolution, geo_level or geo_levels[0], geo_code, rebuild_cache):
                 logger.warning(f"Spectral: no values for the config's {dggs} cells: {problem}")
         _exit_if_all_failed(process, succeeded, failed)
         return
@@ -477,6 +442,170 @@ def _exit_if_all_failed(process: str, succeeded: list, failed: list) -> None:
     if failed and not succeeded:
         typer.echo(f"Error: {process} failed for every region ({len(failed)}); the reasons are in the log above", err=True)
         raise typer.Exit(1)
+
+
+def _spectral_args(chosen: dict) -> tuple[str, ...]:
+    """The satellite options given to `run-all`, as arguments for its Spectral step."""
+    flags = {"source": "--spectral_source", "max_cloud": "--max_cloud", "indexes": "--spectral_indexes"}
+    args = []
+    for name, value in chosen.items():
+        for one in value if isinstance(value, list) else [] if value is None else [value]:
+            args += [flags.get(name, f"--{name}"), str(one)]
+    return tuple(args)
+
+
+def _images_to_use(cfg, settings) -> str:
+    """How many images the filters leave, asked of the open archive before anything is downloaded."""
+    if settings.source != "aws":
+        return "counted by Earth Engine during the run"
+    from .optional.spectral_archive import observed
+    from .optional.spectral_raster import find_scenes
+
+    try:
+        found = observed(find_scenes(_current_boundaries(cfg, Path(cfg.output.base_dir) / "database"), settings.params()))
+    except Exception as e:
+        return f"could not be counted ({e})"
+    if not found["scenes"]:
+        return "none match; widen the dates or raise spectral.max_cloud"
+    return (
+        f"{found['scenes']} from {found['days']} days, {found['first']} to {found['last']}, "
+        f"at most {settings.max_cloud:g}% cloudy"
+    )
+
+
+def _other_raster(cfg, settings, given: bool) -> str | None:
+    """Why a grid run cannot follow the settings, when the raster it reads was made with others.
+
+    Settings `given` on the command are refused rather than ignored; a config
+    changed since only gets a warning.
+    """
+    from .optional.spectral_raster import RASTER_NAME, raster_params
+
+    made = raster_params(Path(cfg.output.base_dir) / "database" / RASTER_NAME)
+    if made is None or made == json.loads(json.dumps(settings.params())):
+        return None
+    differs = f"database/{RASTER_NAME}, which grid cells are measured from, was made with other satellite settings"
+    if given:
+        return f"{differs}. Run Spectral with these settings without --dggs first"
+    logger.warning(f"Spectral: {differs} than the config's, and the cells follow the raster")
+    return None
+
+
+def _run_spectral(
+    cfg, settings, geo_level: str, sub_geo_level: str, geo_code: str | None, save_raster: bool, overwrite: bool
+) -> tuple[list, list]:
+    """Measure the satellite indices of every area, one CSV per region. Returns the regions that worked and failed."""
+    from .pipeline import setup_output_dirs
+
+    dirs = setup_output_dirs(cfg)
+    codes = [geo_code] if geo_code is not None else list(
+        _current_boundaries(cfg, dirs["database"])[geo_level].dropna().unique()
+    )
+    params, start = settings.params(), time.time()
+    logger.info(
+        f"Spectral: source {settings.source}, " + ", ".join(f"{opens}..{closes}" for opens, closes in settings.windows)
+        + f", at most {settings.max_cloud:g}% cloud, cloud mask '{settings.cloud_mask}', {settings.composite} composite"
+    )
+    if settings.source == "aws":
+        if cfg.spectral.source is None and cfg.gee_boundaries_asset:
+            logger.info(
+                "Spectral: images now come from the open archive by default, so values differ from runs made with "
+                "Earth Engine. Set spectral.source: earth_engine to measure as before"
+            )
+        if not save_raster:
+            logger.warning("Spectral: --no-spectral_raster is ignored, since areas are measured from the raster with this source")
+        measure = _spectral_from_archive
+    else:
+        measure = _spectral_from_earth_engine
+    succeeded, failed, dates = measure(cfg, settings, codes, geo_level, sub_geo_level, dirs, overwrite, geo_code is not None)
+    write_run_manifest(
+        dirs["spectral"], "Spectral", codes, succeeded, failed, cfg=cfg, duration_s=time.time() - start,
+        extra={
+            "geo_level": geo_level, "sub_geo_level": sub_geo_level,
+            "inputs_key": provenance.inputs_key(cfg),
+            # The source, the windows and the compositing method, so a
+            # published index can say what it was measured from (plan item 9).
+            "params": provenance.module_params(cfg, "Spectral", params),
+            # What came back, as opposed to what was asked for.
+            "observed_dates": dates,
+        },
+        merge_existing=(geo_code is not None),
+    )
+    if settings.source == "earth_engine":
+        if geo_code is not None:
+            logger.info("Spectral: the satellite raster covers the whole study area, so a --geo_code run leaves it as it is")
+        elif save_raster:
+            _save_spectral_raster(cfg, dirs["database"], params, overwrite)
+    return succeeded, failed
+
+
+def _spectral_from_archive(cfg, settings, codes, geo_level, sub_geo_level, dirs, overwrite, one_region):
+    """Save the raster from the open archive, then measure each region's areas from it."""
+    from .optional.spectral_raster import RASTER_NAME, download_spectral_raster, measure_areas, raster_dates
+    from .utils.data_processing import with_parent_code, write_csv_atomic
+    from .utils.manifest import _code_str
+
+    boundary = _current_boundaries(cfg, dirs["database"])
+    try:
+        # one region is measured from the raster of the whole study, made only if there is none like it
+        raster = download_spectral_raster(
+            boundary, dirs["database"] / RASTER_NAME, settings.params(), overwrite=overwrite and not one_region
+        )
+    except ValueError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(1)
+    except Exception:
+        logger.exception("Spectral: the satellite images could not be read, so nothing was measured. Run it again to retry")
+        raise typer.Exit(1)
+    succeeded, failed = [], []
+    for code in tqdm(codes, desc="Regions"):
+        key = _code_str(code)
+        path = dirs["spectral"] / f"Spectral_{key}.csv"
+        try:
+            # Always from the raster at hand: it takes seconds, and an earlier file may be of other settings
+            inside = boundary[boundary[geo_level].map(_code_str) == key]
+            if inside.empty:
+                raise ValueError(f"{geo_level} {code} is not in the boundary file")
+            table = measure_areas(raster, inside, sub_geo_level, settings.min_observations)
+            write_csv_atomic(with_parent_code(table, geo_level, code, sub_geo_level), path)
+            succeeded.append(code)
+        except Exception:
+            logger.exception(f"Spectral: error processing {code}")
+            failed.append(code)
+    dates = raster_dates(raster)
+    return succeeded, failed, {_code_str(c): dates for c in succeeded} if dates else {}
+
+
+def _spectral_from_earth_engine(cfg, settings, codes, geo_level, sub_geo_level, dirs, overwrite, one_region):
+    """Measure each region's areas inside Earth Engine."""
+    from .optional.spectral import process_geo_code as process_spectral, setup_gee
+
+    if not cfg.gee_boundaries_asset:
+        typer.echo(
+            "Error: Spectral requires gee_boundaries_asset in the config when it reads from Earth Engine. "
+            "Set spectral.source: aws to use the open archive, which needs no account", err=True,
+        )
+        raise typer.Exit(1)
+    earlier = read_module_status(dirs["spectral"]).params
+    if not overwrite and earlier and {"source": "earth_engine"} | earlier != json.loads(json.dumps(settings.params())):
+        logger.warning("Spectral: the earlier results are of other satellite settings, so --no-overwrite does not keep them")
+        overwrite = True
+    setup_gee(cfg.gee_project)
+    succeeded, failed, observed = [], [], {}
+    for code in tqdm(codes, desc="Regions"):
+        try:
+            res = process_spectral(
+                code, geo_level, sub_geo_level, settings.imagery_ee_path, settings.windows, settings.max_cloud,
+                settings.indexes, output_dir=dirs["spectral"], composite=settings.composite,
+                gee_boundaries_asset=cfg.gee_boundaries_asset, overwrite=overwrite, cloud_mask=settings.cloud_mask,
+                cloud_score_band=settings.cloud_score_band, cloud_score_threshold=settings.cloud_score_threshold,
+                mask_shadows=settings.mask_shadows, min_observations=settings.min_observations, dates_out=observed,
+            )
+            (succeeded if res is not None else failed).append(code)
+        except Exception:
+            logger.exception(f"Spectral: error processing {code}")
+            failed.append(code)
+    return succeeded, failed, observed
 
 
 def _save_spectral_raster(cfg, db_dir: Path, params: dict, overwrite: bool) -> None:
@@ -711,9 +840,18 @@ def run_all(
     grids: list[str] = typer.Option([], "--grids", help="Grids to add to the census results, e.g. h3_8; repeat per grid, or none for no grids (default: grids in the config, else h3_8 and h3_9)"),
     geo_level: Optional[str] = typer.Option(None, "--geo_level", help="Geography column the work is split by (default: the coarsest); choose a finer one when a region is too large for memory"),
     n_workers: int = typer.Option(1, "--n_workers", help="Parallel workers for tree segmentation"),
-    start_date: str = typer.Option("2024-01-01", "--start_date", help="Satellite images from this date"),
-    end_date: str = typer.Option("2024-12-31", "--end_date", help="Satellite images up to this date"),
-    cloud_coverage: float = typer.Option(10.0, "--cloud_coverage", help="Skip satellite scenes with more than this percentage of cloud"),
+    spectral_source: Optional[str] = _SPECTRAL["source"],
+    years: list[int] = _SPECTRAL["years"],
+    months: list[int] = _SPECTRAL["months"],
+    season_start: Optional[str] = _SPECTRAL["season_start"],
+    season_end: Optional[str] = _SPECTRAL["season_end"],
+    start_date: Optional[str] = _SPECTRAL["start_date"],
+    end_date: Optional[str] = _SPECTRAL["end_date"],
+    cloud_coverage: Optional[float] = _SPECTRAL["max_cloud"],
+    cloud_mask: Optional[str] = _SPECTRAL["cloud_mask"],
+    min_observations: Optional[int] = _SPECTRAL["min_observations"],
+    composite: Optional[str] = _SPECTRAL["composite"],
+    spectral_indexes: list[str] = _SPECTRAL["indexes"],
     force: bool = typer.Option(False, "--force", help="Run every step again, finished or not"),
     dry_run: bool = typer.Option(False, "--dry_run", help="List the steps and what would happen to each, and run nothing"),
 ):
@@ -726,22 +864,24 @@ def run_all(
     with `verdance run` are not recorded, so a first full run replaces them.
     Each step's log is in <output.base_dir>/logs/run_all/.
     """
-    from .optional.spectral import date_windows
+    from .optional.spectral_settings import resolve
     from .run_all import UNRECORDED, plan_steps, preview, run_steps, unrecorded_results
 
     cfg = _load_config_or_exit(config)
+    chosen = {
+        "source": spectral_source, "years": years, "months": months, "season_start": season_start, "season_end": season_end,
+        "start_date": start_date, "end_date": end_date, "max_cloud": cloud_coverage, "cloud_mask": cloud_mask,
+        "min_observations": min_observations, "composite": composite, "indexes": spectral_indexes,
+    }
     try:
-        if not 0 <= cloud_coverage <= 100:
-            raise ValueError(f"--cloud_coverage must be between 0 and 100, got {cloud_coverage}")
         if n_workers < 1:
             raise ValueError(f"--n_workers must be at least 1, got {n_workers}")
-        date_windows(start_date, end_date, season_start=cfg.spectral.season_start,
-                     season_end=cfg.spectral.season_end, years=cfg.spectral.years)
+        satellite = resolve(cfg.spectral, **chosen)
         steps = plan_steps(
             cfg, buffers=tuple(buffers), rule_t3_buffer=rule_t3_buffer, rule_t30_buffer=rule_t30_buffer,
             rule_t3_metric=rule_t3_metric, rule_distance=rule_distance,
             grids=[g for g in grids if g != "none"] if grids else None, geo_level=geo_level, n_workers=n_workers,
-            spectral_args=("--start_date", start_date, "--end_date", end_date, "--cloud_coverage", str(cloud_coverage)),
+            spectral=satellite, spectral_args=_spectral_args(chosen),
         )
     except ValueError as e:
         typer.echo(f"Error: {e}", err=True)
@@ -749,8 +889,11 @@ def run_all(
     if dry_run:
         if unrecorded_results(steps, cfg):
             typer.echo(UNRECORDED)
-        for name, text in preview(steps, cfg, force=force):
+        lines = preview(steps, cfg, force=force)
+        for name, text in lines:
             typer.echo(f"  {name:<20}  {text}")
+        if any(name == "Spectral" and text == "to run" for name, text in lines):
+            typer.echo(f"\nSatellite images: {_images_to_use(cfg, satellite)}")
         return
     raise typer.Exit(run_steps(steps, cfg, config, force=force))
 
@@ -902,12 +1045,14 @@ def validate(
     if not has_java:
         warnings.append("No Java found (JAVA_HOME unset/invalid and `java` not on PATH) — Spark processes will fail. Install JDK 17.")
 
-    # GEE-backed sources need authentication + a project
+    # Earth Engine sources need authentication and a project
+    from .optional.spectral_settings import resolve
+
     gee_height_sources = {s.source for s in cfg.heights.sources} & {"gba", "utglobus", "open_buildings_temporal", "ghs_built_h"}
     gee_sources = [n for n, v in [
         ("data.buildings: open_buildings", is_open_buildings(cfg.data.buildings)),
         ("data.canopy_height_ee_path", bool(cfg.data.canopy_height_ee_path)),
-        ("gee_boundaries_asset (Spectral)", bool(cfg.gee_boundaries_asset)),
+        ("satellite images", resolve(cfg.spectral, loading=True).source == "earth_engine"),
         (f"heights.sources ({sorted(gee_height_sources)})", bool(gee_height_sources)),
     ] if v]
     if gee_sources and not (cfg.gee_project or os.getenv("GEE_PROJECT_NAME")):

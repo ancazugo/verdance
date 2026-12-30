@@ -1,8 +1,9 @@
 """The Spectral composite saved as one 10 m GeoTIFF of the study area.
 
-Spectral averages a cloud-screened composite over each census unit inside Earth
-Engine. This module downloads that same composite as pixels, which is what the
-dashboard's satellite maps draw and what grid cells are measured from.
+The pixels come from the open Sentinel-2 archive (`spectral_archive`) or from
+Earth Engine. The dashboard's satellite maps draw them and grid cells are
+measured from them. So are areas, except with Earth Engine, which measures
+those itself.
 """
 
 import json
@@ -10,19 +11,23 @@ import math
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from datetime import date, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import geopandas as gpd
 import numpy as np
 import pandas as pd
+import pyproj
 import rasterio
+import shapely
 from affine import Affine
 from loguru import logger
 from rasterio.enums import Resampling
 from rasterio.features import geometry_mask
 from rasterio.windows import Window
 from shapely.geometry import box
+from tqdm import tqdm
 
 from .spectral import (
     OBSERVATIONS_COLUMN,
@@ -38,8 +43,13 @@ if TYPE_CHECKING:
 RASTER_NAME = "spectral_raster.tif"
 NODATA = -9999.0
 PIXEL_M = 10
+PAD_M = 1000
 PARAMS_TAG = "verdance_spectral"
 """GeoTIFF tag holding the settings the raster was made with, as JSON."""
+DATES_TAG = "verdance_spectral_dates"
+"""GeoTIFF tag holding the images behind an open-archive raster: how many, and their dates."""
+_BLOCK_MB = 2000  # what the clear values of one block may take in memory
+_READERS = 32  # images read at once; nearly all of that time is waiting for the network
 
 
 @dataclass(frozen=True)
@@ -52,6 +62,16 @@ class RasterGrid:
     height: int
 
 
+def _study_utm(boundary: gpd.GeoDataFrame) -> pyproj.CRS:
+    """The UTM zone of the study area's middle, also where it lies across the 180th meridian."""
+    lonlat = shapely.get_coordinates(boundary.to_crs(4326).geometry.values)
+    if np.ptp(lonlat[:, 0]) <= 180:
+        return boundary.estimate_utm_crs()
+    east = lonlat[:, 0] % 360
+    middle = ((east.min() + east.max()) / 2 + 180) % 360  # degrees from the start of zone 1
+    return pyproj.CRS.from_epsg((32600 if lonlat[:, 1].mean() >= 0 else 32700) + int(middle // 6) + 1)
+
+
 def raster_grid(boundary: gpd.GeoDataFrame, pad_m: float = 1000) -> RasterGrid:
     """10 m grid over the study area and `pad_m` around it, in its UTM zone.
 
@@ -59,7 +79,7 @@ def raster_grid(boundary: gpd.GeoDataFrame, pad_m: float = 1000) -> RasterGrid:
     are copied rather than resampled. The margin keeps grid cells on the edge
     of the study area whole.
     """
-    utm = boundary.estimate_utm_crs()
+    utm = _study_utm(boundary)
     minx, miny, maxx, maxy = boundary.to_crs(utm).total_bounds
     left, top = math.floor((minx - pad_m) / PIXEL_M) * PIXEL_M, math.ceil((maxy + pad_m) / PIXEL_M) * PIXEL_M
     width = math.ceil((maxx + pad_m - left) / PIXEL_M)
@@ -125,21 +145,32 @@ def fetch_window(image: "ee.Image", grid: RasterGrid, window: Window, min_px: in
     return np.stack([pixels[name] for name in pixels.dtype.names]).astype("float32")
 
 
-def raster_params(path: Path) -> dict | None:
-    """The settings a satellite raster was made with, or None if it is not one."""
+def _tag(path: Path, name: str) -> dict | None:
     path = Path(path)
     if not path.exists():
         return None
     try:
         with rasterio.open(path) as src:
-            return json.loads(src.tags()[PARAMS_TAG])
+            return json.loads(src.tags()[name])
     except (rasterio.errors.RasterioError, KeyError, ValueError):
         return None
 
 
+def raster_params(path: Path) -> dict | None:
+    """The settings a satellite raster was made with, or None if it is not one."""
+    params = _tag(path, PARAMS_TAG)
+    # rasters from before there was a choice of source are Earth Engine's
+    return None if params is None else {"source": "earth_engine"} | params
+
+
+def raster_dates(path: Path) -> dict | None:
+    """The images behind a raster made from the open archive: their number, days, first and last."""
+    return _tag(path, DATES_TAG)
+
+
 def _matches(path: Path, params: dict, grid: RasterGrid) -> bool:
     """Whether the raster at `path` was made with these settings over this grid."""
-    if raster_params(path) != json.loads(json.dumps(params, default=str)):
+    if raster_params(path) != {"source": "earth_engine"} | json.loads(json.dumps(params, default=str)):
         return False
     with rasterio.open(path) as src:
         return (src.transform, src.width, src.height) == (grid.transform, grid.width, grid.height) \
@@ -166,31 +197,19 @@ def _composite(boundary: gpd.GeoDataFrame, params: dict, pad_m: float) -> "ee.Im
     return composite_indices(collection, params["spectral_indexes"], params["composite"]).toFloat().unmask(NODATA)
 
 
-def download_spectral_raster(
-    boundary: gpd.GeoDataFrame, path: Path, params: dict, n_workers: int = 4, overwrite: bool = True
-) -> Path:
-    """Download the composite over the study area to a GeoTIFF: one band per index, then clear observations.
+def block_size(days: int, indexes: int) -> int:
+    """Side of the blocks an open-archive raster is made in: as large as the memory for all their days allows."""
+    side = math.sqrt(_BLOCK_MB * 1e6 / (4 * max(days, 1) * indexes * 2))  # twice, for the copy that is sorted
+    return min(max(int(side // 256) * 256, 256), 1024)
 
-    `params` are the Spectral run's own settings (`provenance.module_params`),
-    stored in the file. A pixel never seen clear has no index value and a count
-    of 0; ground outside the study area has no value in any band. With
-    `overwrite=False` a raster of the same settings and area is kept. If the
-    download fails, an existing raster stays only when it matches the settings.
-    """
-    path = Path(path)
-    pad_m = 1000
-    grid = raster_grid(boundary, pad_m)
-    if not overwrite and _matches(path, params, grid):
-        logger.info(f"Spectral: keeping {path.name}, already made with these settings")
-        return path
+
+def _write_raster(path, grid, params, windows, fetch, n_workers, tags=None) -> None:
+    """Fill a new raster window by window, and put it in place once it is whole. `tags` is called at the end."""
     bands = [*params["spectral_indexes"], OBSERVATIONS_COLUMN]
-    windows = grid_windows(grid, boundary, pad_m=pad_m)
-    logger.info(f"Spectral: downloading {grid.width} x {grid.height} pixels of 10 m in {len(windows)} tiles")
     tmp = path.with_name(f".{path.stem}.{os.getpid()}.tif")
+    path.parent.mkdir(parents=True, exist_ok=True)
     pool = ThreadPoolExecutor(max_workers=n_workers)
     try:
-        image = _composite(boundary, params, pad_m)
-        path.parent.mkdir(parents=True, exist_ok=True)
         with rasterio.open(
             tmp, "w", driver="GTiff", width=grid.width, height=grid.height, count=len(bands), dtype="float32",
             crs=grid.crs, transform=grid.transform, nodata=NODATA, tiled=True, blockxsize=256, blockysize=256,
@@ -198,20 +217,102 @@ def download_spectral_raster(
         ) as dst:
             dst.descriptions = bands
             dst.update_tags(**{PARAMS_TAG: json.dumps(params, default=str)})
-            pending = {pool.submit(fetch_window, image, grid, w): w for w in windows}
-            for done in as_completed(pending):
-                dst.write(done.result(), window=pending[done])
+            pending = {pool.submit(fetch, w): w for w in windows}
+            for done in tqdm(as_completed(pending), total=len(pending), desc="Satellite raster"):
+                # popped, so that a finished block does not stay in memory
+                dst.write(done.result(), window=pending.pop(done))
+            if tags:
+                dst.update_tags(**tags())
         with rasterio.open(tmp, "r+") as dst:
             dst.build_overviews([2, 4, 8, 16], Resampling.nearest)
         tmp.replace(path)
-    except BaseException:
-        if path.exists() and not _matches(path, params, grid):
-            path.unlink()
-            logger.warning(f"Spectral: removed {path.name}, which was made with other settings")
-        raise
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
         tmp.unlink(missing_ok=True)
+
+
+def find_scenes(boundary: gpd.GeoDataFrame, params: dict) -> list:
+    """The open archive's images of the study area that pass the run's filters."""
+    from .spectral_archive import search_scenes
+
+    utm = boundary.to_crs(_study_utm(boundary))
+    area = utm.geometry.buffer(max(PAD_M, 1)).union_all().simplify(100)
+    area = gpd.GeoSeries([area], crs=utm.crs).to_crs(4326).iloc[0]
+    west, _, east, _ = area.bounds
+    if east - west > 180:  # across the 180th meridian: a part on each side of it
+        whole = shapely.transform(area, lambda xy: np.column_stack([xy[:, 0] % 360, xy[:, 1]]))
+        beyond = whole.intersection(box(180, -90, 360, 90))
+        area = shapely.union_all([whole.intersection(box(0, -90, 180, 90)), shapely.affinity.translate(beyond, -360)])
+    return search_scenes(area, [tuple(w) for w in params["windows"]], params["cloud_coverage"])
+
+
+def _from_archive(boundary: gpd.GeoDataFrame, path: Path, params: dict, grid: RasterGrid) -> None:
+    from .spectral_archive import Problems, block_composite, by_day, index_functions, observed
+
+    index_functions(params["spectral_indexes"])  # refuse an index it cannot give before downloading
+    scenes = find_scenes(boundary, params)
+    if not scenes:
+        last = [(start, (date.fromisoformat(end) - timedelta(days=1)).isoformat()) for start, end in params["windows"]]
+        raise ValueError(
+            f"Spectral: the archive has no image of this area from {', '.join(f'{a} to {b}' for a, b in last)} "
+            f"with at most {params['cloud_coverage']:g}% cloud. Widen the dates or raise spectral.max_cloud"
+        )
+    days, dates = by_day(scenes), observed(scenes)
+    side = block_size(len(days), len(params["spectral_indexes"]))
+    windows = grid_windows(grid, boundary, tile_px=side, pad_m=PAD_M)
+    logger.info(
+        f"Spectral: reading {len(scenes)} images from {len(days)} days ({dates['first']} to {dates['last']}) "
+        f"over {grid.width} x {grid.height} pixels of 10 m, in {len(windows)} blocks"
+    )
+    problems = Problems(expected=len(scenes))
+    with ThreadPoolExecutor(max_workers=_READERS) as readers:
+        _write_raster(
+            path, grid, params, windows,
+            lambda window: block_composite(
+                days, grid, window, params["spectral_indexes"], params["composite"],
+                cloud_mask=params["cloud_mask"], mask_shadows=params["mask_shadows"], problems=problems, pool=readers,
+            ),
+            n_workers=2,
+            tags=lambda: {DATES_TAG: json.dumps(dates | ({"unread": len(problems.unread)} if problems.unread else {}))},
+        )
+    if problems.unread:
+        logger.warning(f"Spectral: {len(problems.unread)} of {len(scenes)} images could not be read and were left out")
+
+
+def _from_earth_engine(boundary: gpd.GeoDataFrame, path: Path, params: dict, grid: RasterGrid, n_workers: int) -> None:
+    windows = grid_windows(grid, boundary, pad_m=PAD_M)
+    logger.info(f"Spectral: downloading {grid.width} x {grid.height} pixels of 10 m in {len(windows)} tiles")
+    image = _composite(boundary, params, PAD_M)
+    _write_raster(path, grid, params, windows, lambda window: fetch_window(image, grid, window), n_workers)
+
+
+def download_spectral_raster(
+    boundary: gpd.GeoDataFrame, path: Path, params: dict, n_workers: int = 4, overwrite: bool = True
+) -> Path:
+    """Save the composite over the study area as a GeoTIFF: one band per index, then clear observations.
+
+    `params` are the Spectral run's own settings (`SpectralSettings.params`),
+    stored in the file. A pixel never seen clear has no index value and a count
+    of 0; ground outside the study area has no value in any band. With
+    `overwrite=False` a raster of the same settings and area is kept. If the
+    download fails, an existing raster stays, unless areas were already measured
+    with other settings, as Earth Engine does before this is called.
+    """
+    path = Path(path)
+    grid = raster_grid(boundary, PAD_M)
+    if not overwrite and _matches(path, params, grid):
+        logger.info(f"Spectral: keeping {path.name}, already made with these settings")
+        return path
+    try:
+        if params.get("source") == "aws":
+            _from_archive(boundary, path, params, grid)
+        else:
+            _from_earth_engine(boundary, path, params, grid, n_workers)
+    except BaseException:
+        if params.get("source") != "aws" and path.exists() and not _matches(path, params, grid):
+            path.unlink()
+            logger.warning(f"Spectral: removed {path.name}, which was made with other settings")
+        raise
     return path
 
 
@@ -263,3 +364,10 @@ def aggregate_to_cells(raster: Path, cells: gpd.GeoDataFrame, id_col: str, min_o
     out = pd.DataFrame(rows, columns=names)
     out.insert(0, id_col, cells[id_col].to_numpy())
     return mark_sparse_observations(out, [n for n in names if n != OBSERVATIONS_COLUMN], min_observations)
+
+
+def measure_areas(raster: Path, areas: gpd.GeoDataFrame, id_col: str, min_observations: int = 1) -> pd.DataFrame:
+    """Median satellite values of each area, as `aggregate_to_cells` gives; an area in several rows is one."""
+    parts = areas[[id_col, areas.geometry.name]]
+    whole = parts.set_geometry(parts.geometry.make_valid()).dissolve(by=id_col).reset_index()
+    return aggregate_to_cells(raster, whole, id_col, min_observations)

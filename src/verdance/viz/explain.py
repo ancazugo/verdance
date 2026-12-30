@@ -6,6 +6,7 @@ building's value and an area's average of it is added from the metric's *basis*.
 """
 
 import re
+from datetime import date, timedelta
 from functools import reduce
 
 from ..config.schema import WEIGHT_UNITS
@@ -186,18 +187,33 @@ def _rule_source(flag: str) -> str:
 def _satellite_how(spectral: dict | None, t: Texts, composite: bool = True) -> list[str]:
     if not spectral or not spectral.get("windows"):
         return []
-    ranges = [t("date.range", start=t.date(start), end=t.date(end)) for start, end in spectral["windows"]]
+    ranges = [t("date.range", start=t.date(start), end=t.date(_last_day(end))) for start, end in spectral["windows"]]
     dates = reduce(lambda first, then: t("date.and", first=first, then=then), ranges)
-    out = [t("satellite.dates", dates=dates)]
-    if composite and spectral.get("composite") in ("max", "median"):
-        out.append(t(f"satellite.{spectral['composite']}"))
+    out = [t("satellite.dates_cloudy" if spectral.get("cloud_mask") == "none" else "satellite.dates", dates=dates)]
+    if (cloudy := spectral.get("scene_cloud_coverage")) is not None and cloudy < 100:
+        out.append(t("satellite.max_cloud", percent=f"{cloudy:g}"))
+    kept = str(spectral.get("composite") or "")
+    if composite and kept in ("max", "median", "mean"):
+        out.append(t(f"satellite.{kept}"))
+    elif composite and (m := re.fullmatch(r"p(\d+)", kept)):
+        out.append(t("satellite.percentile", percent=int(m.group(1))))
     return out
+
+
+def _last_day(end: str) -> str:
+    """The last day of a period, whose record gives the day after it."""
+    try:
+        return (date.fromisoformat(end) - timedelta(days=1)).isoformat()
+    except ValueError:
+        return end
 
 
 def _satellite_source(spectral: dict | None, t: Texts) -> str:
     sensor = str((spectral or {}).get("sensor") or "")
     upper = sensor.upper()
     name = "Sentinel-2" if "S2" in upper else "Landsat" if "LANDSAT" in upper else sensor
+    if name and (spectral or {}).get("source") == "aws":
+        return t("source.satellite_open", sensor=name)
     return t("source.satellite", sensor=name) if name else t("source.satellite_unnamed")
 
 

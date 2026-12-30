@@ -18,6 +18,7 @@ from pathlib import Path
 import duckdb
 from loguru import logger
 
+from ..merge import spectral_facts
 from .catalog import BUILDING_KEY, CRITERIA_MET, RULE_FLAGS, T3_METRICS, Catalog, Source, UnitLayer, describe
 from .explain import SATELLITE, is_bookkeeping, metric_basis, metric_group
 
@@ -552,7 +553,7 @@ def _satellite_meta(catalog: Catalog, bands: list[str]) -> dict:
     from ..optional.spectral_raster import raster_params
 
     params = raster_params(catalog.satellite) or {}
-    spectral = params | {"sensor": params.get("imagery_ee_path")}
+    spectral = params | spectral_facts(params)
     with rasterio.open(catalog.satellite) as src:
         bounds = transform_bounds(src.crs, "EPSG:4326", *src.bounds)
     return {
