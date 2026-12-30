@@ -7,14 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-30
+
+Satellite images without an account, and more control over which ones are used.
+**`Spectral` now reads from Amazon's open archive by default, so its numbers are not
+comparable with earlier runs** unless you keep Earth Engine as the source.
+
 ### Upgrading from 0.6.0
 
+Output folders made with 0.6.0 can be kept. Only the satellite indices (`Spectral`) change.
+
 - **`Spectral` now reads images from the open archive on Amazon**, with no account, and keeps
-  each pixel's median instead of its maximum. Its numbers are not comparable with earlier
-  ones. To go on as before, set `spectral.source: earth_engine`; a config with
-  `cloud_mask: cloud_score_plus` or a run with `--imagery_ee_path` does so by itself.
+  each pixel's median instead of its maximum. To go on as before, set
+  `spectral.source: earth_engine`. A config with `cloud_mask: cloud_score_plus` or a
+  `cloud_score_*` setting, or a run with `--imagery_ee_path`, does so by itself.
+- **Use one source for all the areas and years you compare.**
 - **Dates on the command line now win over a season in the config.** Before, the config's
   season was used and the dates were ignored.
+- **`Spectral --dggs` stops with an error** when given satellite options that its raster was
+  not made with. Before, it ignored them.
 
 ### Added
 
@@ -325,7 +336,8 @@ import package, console command and PyPI name are all `verdance`.
 - A Docker image bundling Python 3.12, OpenJDK 17, the Sedona jars and DuckDB's
   spatial extension.
 
-[Unreleased]: https://github.com/sdgresearch/verdance/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/sdgresearch/verdance/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/sdgresearch/verdance/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/sdgresearch/verdance/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/sdgresearch/verdance/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/sdgresearch/verdance/compare/v0.3.0...v0.4.0

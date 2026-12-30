@@ -2,9 +2,8 @@
 
 ## Current state
 
-- **0.6.0 is the current release** (2026-12-24): the dashboard redesign with explanations, opacity and all ColorBrewer palettes; five languages; `verdance run-all`; satellite maps at 10 m; the `T30_buildings` fix. Everything on `master` is in it.
-- **On branch `feature/spectral-sources`, not released:** `Spectral` reads Sentinel-2 images from the open archive on Amazon by default, with no account, and years, months, cloud cover and compositing can be chosen in the config or on the command. Checked live on Cambridge (62 s) and Bogotá (74 s).
-- The full test suite also passes on the newest library versions (DuckDB 2.0, pandas 3.1, NumPy 2.5); live downloads with those versions were not tried.
+- **0.7.0 is being released** (2026-12-30): `Spectral` reads Sentinel-2 images from the open archive on Amazon by default, with no account, and years, months, cloud cover and compositing can be chosen in the config or on the command. Checked live on Cambridge (62 s) and Bogotá (74 s). Everything on `master` is in it; the tag `v0.7.0` goes on the merge commit of the release pull request.
+- The full test suite also passes on the newest library versions (DuckDB 2.0, pandas 3.1, NumPy 2.5); of the live downloads only `Spectral` was tried with them (same results as before).
 - Word list and how to add a language: `docs/development.md`.
 - Cambridge and Bogotá have run end to end on live data (Meta CHM v2, Overture, Earth Engine), so the Overture and Earth Engine readers are no longer untested. Both now have satellite maps and H3 8 and 9 results; both were run in full with `run-all` from 0.6.0 (21 steps each).
 - All nine sections of the [review plan](docs/superpowers/plans/2026-11-28-global-3-30-300-review.md) are merged. Section 7's boxes stay open: the apparatus is built, the field observations are not collected.
@@ -27,6 +26,6 @@
 
 ## Next steps
 
-1. Merge `feature/spectral-sources` and release it; the changed default for `Spectral` needs saying in the release notes.
+1. Tag and publish 0.7.0 if PyPI does not have it yet. Studies to compare with earlier results need `spectral.source: earth_engine` in their config; Cambridge's and Bogotá's name no source.
 2. Have a native speaker read each translation; corrections can go in a patch release.
 3. Bound T3 and Visibility for trees with no recorded height, as T30 now is, and collect field observations with `verdance sample`.
